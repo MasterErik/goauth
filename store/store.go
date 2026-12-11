@@ -158,12 +158,28 @@ type RefreshToken struct {
 	GraceUntil   *time.Time `column:"grace_until"`
 }
 
+// NewSigningKey — кандидат на создание строки auth.signing_keys
+// (этап 5: первый старт под advisory-lock, см. KeyStore.EnsureActiveSigningKey).
+type NewSigningKey struct {
+	KID           string
+	Alg           string
+	Status        string // пусто => "active"
+	NotBefore     time.Time
+	ExpiresAt     time.Time
+	PublicKey     string // PEM (PKIX)
+	PrivateKeyEnc []byte // AES-GCM конверт (internal/crypto)
+}
+
 // UserStore — пользователи. Все методы соблюдают soft-delete семантику:
 // удалённые (deleted_at IS NOT NULL) из выборок исключены.
 type UserStore interface {
 	CreateUser(ctx context.Context, u NewUser) (User, error)               // ErrEmailExists при дубле активного
 	UserByEmail(ctx context.Context, emailNormalized string) (User, error) // ErrNotFound; deleted исключён
 	UserBySub(ctx context.Context, sub string) (User, error)
+	// UserByID — пользователь по внутреннему id (этап 5: refresh-ротации
+	// брокера возвращают user_id, OP-адаптеру нужен sub по нему).
+	// ErrNotFound; deleted исключён.
+	UserByID(ctx context.Context, userID int64) (User, error)
 	SetEmailVerified(ctx context.Context, userID int64) error
 	UpdatePasswordHash(ctx context.Context, userID int64, phc string) error
 	SoftDeleteUser(ctx context.Context, userID int64) error // + отзыв сессий/семей в одной tx
@@ -195,6 +211,14 @@ type EphemeralStore interface {
 // KeyStore — ключи подписи JWT.
 type KeyStore interface {
 	ActiveSigningKey(ctx context.Context) (SigningKey, error) // ErrNoActiveKey
+	// SigningKeys — все ключи, валидные сейчас (active и retired с
+	// not_before <= now < expires_at), для JWKS (этап 5).
+	SigningKeys(ctx context.Context) ([]SigningKey, error)
+	// EnsureActiveSigningKey атомарно (pg_advisory_xact_lock в postgres-
+	// реализации) возвращает существующий активный ключ либо создаёт
+	// candidate первым стартом: параллельные вызовы дают ровно один
+	// активный ключ. Candidate используется только если активного нет.
+	EnsureActiveSigningKey(ctx context.Context, candidate NewSigningKey) (SigningKey, error)
 }
 
 // EmailTokenKind — вид одноразового email-токена (совпадает с CHECK в БД).
@@ -226,6 +250,10 @@ type RefreshStore interface {
 	// RevokeUserRefreshTokens отзывает все активные семьи пользователя
 	// (смена/сброс пароля, soft delete).
 	RevokeUserRefreshTokens(ctx context.Context, userID int64) error
+	// RevokeRefreshFamily отзывает все активные токены одной семьи
+	// (этап 5: reuse auth code => отзыв выданной семьи). Идемпотентно:
+	// неизвестная/полностью отозванная семья — не ошибка.
+	RevokeRefreshFamily(ctx context.Context, familyID string) error
 	// CleanupExpired — ленивая чистка: удаляет только expires_at <= now.
 	// Отозванные до expires_at не удаляются (детект reuse).
 	CleanupExpired(ctx context.Context) error

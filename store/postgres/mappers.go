@@ -63,6 +63,9 @@ const (
 
 	stClientByID       = "goauth.oidc.clientByID"
 	stSigningKeyActive = "goauth.oidc.signingKeyActive"
+	stSigningKeys      = "goauth.oidc.signingKeys"
+	stSigningKeyInsert = "goauth.oidc.signingKeyInsert"
+	stSigningKeyLock   = "goauth.oidc.signingKeyAdvisoryLock"
 	stAuthCodeInsert   = "goauth.oidc.authCodeInsert"
 	stAuthCodeConsume  = "goauth.oidc.authCodeConsume"
 	stStateInsert      = "goauth.oidc.ephemeralStateInsert"

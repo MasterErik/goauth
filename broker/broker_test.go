@@ -119,6 +119,17 @@ func (f *fakeStore) UserBySub(_ context.Context, sub string) (store.User, error)
 	return store.User{}, store.ErrNotFound
 }
 
+// UserByID — этап 5: интерфейс UserStore расширен.
+func (f *fakeStore) UserByID(_ context.Context, userID int64) (store.User, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	u, ok := f.users[userID]
+	if !ok || u.DeletedAt != nil {
+		return store.User{}, store.ErrNotFound
+	}
+	return u, nil
+}
+
 func (f *fakeStore) SetEmailVerified(_ context.Context, userID int64) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -242,6 +253,18 @@ func (f *fakeStore) RevokeUserRefreshTokens(_ context.Context, userID int64) err
 	f.revokedRefresh = append(f.revokedRefresh, userID)
 	for _, rt := range f.refresh {
 		if rt.userID == userID {
+			rt.revoked = true
+		}
+	}
+	return nil
+}
+
+// RevokeRefreshFamily — этап 5: интерфейс RefreshStore расширен.
+func (f *fakeStore) RevokeRefreshFamily(_ context.Context, familyID string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for _, rt := range f.refresh {
+		if rt.family == familyID {
 			rt.revoked = true
 		}
 	}

@@ -23,6 +23,26 @@
         LIMIT 1
     </select>
 
+    <!-- JWKS (этап 5): все валидные сейчас ключи, новые первыми. -->
+    <select id="signingKeys">
+        SELECT id, kid, alg, status, not_before, expires_at, public_key, private_key_enc
+        FROM auth.signing_keys
+        WHERE not_before &lt;= now() AND expires_at > now()
+        ORDER BY not_before DESC
+    </select>
+
+    <insert id="signingKeyInsert">
+        INSERT INTO auth.signing_keys (kid, alg, status, not_before, expires_at, public_key, private_key_enc)
+        VALUES (#{KID}, #{Alg}, #{Status}, #{NotBefore}, #{ExpiresAt}, #{PublicKey}, #{PrivateKeyEnc})
+        RETURNING id, kid, alg, status, not_before, expires_at, public_key, private_key_enc
+    </insert>
+
+    <!-- Advisory-lock первого старта (этап 5): ключ фиксирован для всех
+         процессов, лок действует до конца транзакции Ensure. -->
+    <select id="signingKeyAdvisoryLock">
+        SELECT pg_advisory_xact_lock(918273645) IS NOT NULL AS locked
+    </select>
+
     <insert id="authCodeInsert">
         INSERT INTO auth.oauth_codes (code_hash, client_id, sub, redirect_uri,
                                       code_challenge, code_challenge_method, nonce,

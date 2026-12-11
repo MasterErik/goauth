@@ -94,6 +94,16 @@ func (db *DB) UserBySub(ctx context.Context, sub string) (store.User, error) {
 	return user, nil
 }
 
+// UserByID — активный (не удалённый) пользователь по внутреннему id
+// (этап 5: sub по user_id из ротации refresh).
+func (db *DB) UserByID(ctx context.Context, userID int64) (store.User, error) {
+	user, err := query[store.User](ctx, db.engine, stUserById, struct{ ID int64 }{userID})
+	if err != nil {
+		return store.User{}, fmt.Errorf("postgres: user by id: %w", err)
+	}
+	return user, nil
+}
+
 // SetEmailVerified подтверждает email.
 func (db *DB) SetEmailVerified(ctx context.Context, userID int64) error {
 	if err := db.exec(ctx, db.engine, stSetEmailVerified, struct{ ID int64 }{userID}); err != nil {
@@ -184,6 +194,68 @@ func (db *DB) ActiveSigningKey(ctx context.Context) (store.SigningKey, error) {
 		return store.SigningKey{}, fmt.Errorf("postgres: active signing key: %w", err)
 	}
 	return key, nil
+}
+
+// SigningKeys — все валидные сейчас ключи (active+retired) для JWKS.
+func (db *DB) SigningKeys(ctx context.Context) ([]store.SigningKey, error) {
+	ctx, cancel := withTimeout(ctx)
+	defer cancel()
+	keys, err := juice.QueryListContext[store.SigningKey](juice.ContextWithManager(ctx, db.engine), stSigningKeys, nil)
+	if err != nil {
+		return nil, fmt.Errorf("postgres: signing keys: %w", mapErr(err))
+	}
+	return keys, nil
+}
+
+// EnsureActiveSigningKey: транзакция с pg_advisory_xact_lock (ключ —
+// 918273645 в маппере) — параллельные первые старты сериализуются; второй
+// видит уже созданный активный ключ и возвращает его, candidate
+// игнорируется. Partial unique index на status='active' дополнительно
+// страхует от гонок вне advisory-lock.
+func (db *DB) EnsureActiveSigningKey(ctx context.Context, candidate store.NewSigningKey) (store.SigningKey, error) {
+	if candidate.KID == "" || candidate.Alg == "" || candidate.PublicKey == "" || len(candidate.PrivateKeyEnc) == 0 {
+		return store.SigningKey{}, fmt.Errorf("postgres: ensure signing key: candidate kid/alg/public/private are required")
+	}
+	if candidate.NotBefore.IsZero() || candidate.ExpiresAt.IsZero() || !candidate.ExpiresAt.After(candidate.NotBefore) {
+		return store.SigningKey{}, fmt.Errorf("postgres: ensure signing key: candidate validity window is invalid")
+	}
+	tx := db.engine.ContextTx(ctx, nil)
+	if err := tx.Begin(); err != nil {
+		return store.SigningKey{}, fmt.Errorf("postgres: begin ensure signing key: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }() // после Commit ошибка rollback игнорируется
+
+	ctxLock, cancel := withTimeout(ctx)
+	_, err := juice.QueryContext[bool](juice.ContextWithManager(ctxLock, tx), stSigningKeyLock, nil)
+	cancel()
+	if err != nil {
+		return store.SigningKey{}, fmt.Errorf("postgres: signing key advisory lock: %w", mapErr(err))
+	}
+
+	ctxSel, cancel := withTimeout(ctx)
+	existing, err := juice.QueryContext[store.SigningKey](juice.ContextWithManager(ctxSel, tx), stSigningKeyActive, nil)
+	cancel()
+	if err == nil {
+		if err := tx.Commit(); err != nil {
+			return store.SigningKey{}, fmt.Errorf("postgres: commit ensure signing key: %w", err)
+		}
+		return existing, nil
+	}
+	if !errors.Is(err, sql.ErrNoRows) {
+		return store.SigningKey{}, fmt.Errorf("postgres: ensure signing key select: %w", mapErr(err))
+	}
+
+	candidate.Status = "active" // Ensure создаёт именно активный ключ
+	ctxIns, cancel := withTimeout(ctx)
+	created, err := juice.QueryContext[store.SigningKey](juice.ContextWithManager(ctxIns, tx), stSigningKeyInsert, candidate)
+	cancel()
+	if err != nil {
+		return store.SigningKey{}, fmt.Errorf("postgres: ensure signing key insert: %w", mapErr(err))
+	}
+	if err := tx.Commit(); err != nil {
+		return store.SigningKey{}, fmt.Errorf("postgres: commit ensure signing key: %w", err)
+	}
+	return created, nil
 }
 
 // --- SessionStore ------------------------------------------------------------
@@ -458,6 +530,17 @@ func (db *DB) RevokeUserRefreshTokens(ctx context.Context, userID int64) error {
 	defer cancel()
 	if _, err := juice.ExecContext(juice.ContextWithManager(ctx, db.engine), stRefreshRevokeByUser, struct{ UserID int64 }{userID}); err != nil {
 		return fmt.Errorf("postgres: revoke user refresh tokens: %w", mapErr(err))
+	}
+	return nil
+}
+
+// RevokeRefreshFamily отзывает все активные токены одной семьи
+// (этап 5: reuse auth code). Идемпотентно: ноль затронутых строк — не ошибка.
+func (db *DB) RevokeRefreshFamily(ctx context.Context, familyID string) error {
+	ctx, cancel := withTimeout(ctx)
+	defer cancel()
+	if _, err := juice.ExecContext(juice.ContextWithManager(ctx, db.engine), stRefreshRevokeFamily, struct{ FamilyID string }{familyID}); err != nil {
+		return fmt.Errorf("postgres: revoke refresh family: %w", mapErr(err))
 	}
 	return nil
 }

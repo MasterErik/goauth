@@ -30,7 +30,7 @@
                totp_failed_attempts, totp_locked_until,
                created_at, updated_at, deleted_at
         FROM auth.users
-        WHERE id = #{ID}
+        WHERE id = #{ID} AND deleted_at IS NULL
     </select>
 
     <insert id="createUser">

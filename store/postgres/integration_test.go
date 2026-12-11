@@ -603,3 +603,110 @@ func TestSetBackupCodeHashes(t *testing.T) {
 		t.Errorf("second new code: %v", err)
 	}
 }
+
+// UserByID (этап 5): находит активного, не находит soft-удалённого.
+func TestUserByID(t *testing.T) {
+	ctx := context.Background()
+	u := mustCreateUser(t, uniqueEmail("byid"))
+	got, err := testDB.UserByID(ctx, u.ID)
+	if err != nil {
+		t.Fatalf("user by id: %v", err)
+	}
+	if got.Sub != u.Sub {
+		t.Errorf("sub = %q, want %q", got.Sub, u.Sub)
+	}
+	if _, err := testDB.UserByID(ctx, u.ID+999999); !errors.Is(err, store.ErrNotFound) {
+		t.Errorf("missing id: got %v, want ErrNotFound", err)
+	}
+	if err := testDB.SoftDeleteUser(ctx, u.ID); err != nil {
+		t.Fatalf("soft delete: %v", err)
+	}
+	if _, err := testDB.UserByID(ctx, u.ID); !errors.Is(err, store.ErrNotFound) {
+		t.Errorf("deleted user by id: got %v, want ErrNotFound", err)
+	}
+}
+
+// EnsureActiveSigningKey (этап 5): параллельные первые старты дают ровно
+// один активный ключ (pg_advisory_xact_lock). Тест выполняется первым
+// среди касающихся signing_keys, если таблица пуста; чтобы не зависеть от
+// порядка, он чистит ключи в начале.
+func TestEnsureActiveSigningKeyParallel(t *testing.T) {
+	ctx := context.Background()
+	if _, err := testDB.pool.Exec(ctx, `DELETE FROM auth.signing_keys`); err != nil {
+		t.Fatalf("clean keys: %v", err)
+	}
+	const n = 8
+	kids := make([]string, n)
+	errs := make([]error, n)
+	var wg sync.WaitGroup
+	for i := 0; i < n; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			cand := store.NewSigningKey{
+				KID:           fmt.Sprintf("ensure-%d-%d", time.Now().UnixNano(), i),
+				Alg:           "RS256",
+				NotBefore:     time.Now().Add(-time.Minute),
+				ExpiresAt:     time.Now().Add(time.Hour),
+				PublicKey:     "pub",
+				PrivateKeyEnc: []byte{1, 2, 3},
+			}
+			key, err := testDB.EnsureActiveSigningKey(ctx, cand)
+			kids[i] = key.KID
+			errs[i] = err
+		}(i)
+	}
+	wg.Wait()
+	for i := 0; i < n; i++ {
+		if errs[i] != nil {
+			t.Fatalf("ensure %d: %v", i, errs[i])
+		}
+		if kids[i] == "" || kids[i] != kids[0] {
+			t.Fatalf("divergent kids: %v", kids)
+		}
+	}
+	keys, err := testDB.SigningKeys(ctx)
+	if err != nil {
+		t.Fatalf("signing keys: %v", err)
+	}
+	active := 0
+	for _, k := range keys {
+		if k.Status == "active" {
+			active++
+		}
+	}
+	if active != 1 || len(keys) != 1 {
+		t.Errorf("keys=%d active=%d, want exactly 1 active", len(keys), active)
+	}
+}
+
+// RevokeRefreshFamily (этап 5): отзывает только указанную семью,
+// идемпотентно.
+func TestRevokeRefreshFamily(t *testing.T) {
+	ctx := context.Background()
+	u := mustCreateUser(t, uniqueEmail("revfam"))
+	fam1, tok1, err := testDB.CreateRefreshFamily(ctx, u.ID, time.Hour)
+	if err != nil {
+		t.Fatalf("family1: %v", err)
+	}
+	fam2, tok2, err := testDB.CreateRefreshFamily(ctx, u.ID, time.Hour)
+	if err != nil {
+		t.Fatalf("family2: %v", err)
+	}
+	if err := testDB.RevokeRefreshFamily(ctx, fam1); err != nil {
+		t.Fatalf("revoke family1: %v", err)
+	}
+	if err := testDB.RevokeRefreshFamily(ctx, fam1); err != nil {
+		t.Fatalf("revoke family1 again (idempotent): %v", err)
+	}
+	if err := testDB.RevokeRefreshFamily(ctx, "no-such-family"); err != nil {
+		t.Fatalf("revoke missing family: %v", err)
+	}
+	if _, _, err := testDB.RotateRefreshToken(ctx, tok1, time.Hour, 0); !errors.Is(err, store.ErrTokenReuse) {
+		t.Errorf("revoked family token: got %v, want ErrTokenReuse", err)
+	}
+	if _, _, err := testDB.RotateRefreshToken(ctx, tok2, time.Hour, 0); err != nil {
+		t.Errorf("other family token must rotate: %v", err)
+	}
+	_ = fam2
+}

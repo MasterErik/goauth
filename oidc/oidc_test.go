@@ -1,0 +1,909 @@
+// Тесты oidc: discovery/JWKS, полный authorize→token флоу через
+// fake/stub login (Storage.PasswordLogin), reuse кода, refresh
+// rotation+grace, PKCE, TOTP-шаг, end_session, параллельный первый
+// старт ключа. Провайдер — настоящий zitadel OP поверх адаптера.
+package oidc
+
+import (
+	"context"
+	"crypto"
+	"crypto/rsa"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/json"
+	"io"
+	"math/big"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"goauth/broker"
+	icrypto "goauth/internal/crypto"
+	"goauth/internal/totp"
+	"goauth/store"
+)
+
+const (
+	testIssuer    = "https://auth.example.com"
+	testAudience  = "https://api.example.com"
+	testClientID  = "test-client"
+	testRedirect  = "https://app.example/cb"
+	testPostOut   = "https://app.example/logged-out"
+	testEmail     = "user@example.com"
+	testPassword  = "correct horse battery staple"
+	testState     = "state-123"
+	testNonce     = "nonce-abc"
+	testVerifier  = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"
+	defaultScopes = "openid email offline_access"
+)
+
+type testEnv struct {
+	fake      *fakeStore
+	storage   *Storage
+	brokerSvc *broker.AuthService
+	keyring   *icrypto.Keyring
+	hasher    *icrypto.PasswordHasher
+	srv       *httptest.Server
+	client    *http.Client
+	user      store.User
+	endpoints map[string]string
+}
+
+func testKeyring(t *testing.T) *icrypto.Keyring {
+	t.Helper()
+	kr, err := icrypto.NewKeyring(map[string][]byte{"k1": []byte("01234567890123456789012345678901")}, "k1")
+	if err != nil {
+		t.Fatalf("keyring: %v", err)
+	}
+	return kr
+}
+
+func testHasher(t *testing.T) *icrypto.PasswordHasher {
+	t.Helper()
+	h, err := icrypto.NewPasswordHasher(icrypto.PasswordParams{
+		Memory: 1024, Iterations: 1, Parallelism: 1, SaltLen: 16, KeyLen: 32,
+	}, 2)
+	if err != nil {
+		t.Fatalf("hasher: %v", err)
+	}
+	return h
+}
+
+func setupEnv(t *testing.T, refreshGrace time.Duration) *testEnv {
+	t.Helper()
+	fake := newFakeStore()
+	fake.clients[testClientID] = store.Client{
+		ClientID:               testClientID,
+		RedirectURIs:           []string{testRedirect},
+		PostLogoutRedirectURIs: []string{testPostOut},
+	}
+
+	kr := testKeyring(t)
+	hasher := testHasher(t)
+	phc, err := hasher.Hash(context.Background(), testPassword)
+	if err != nil {
+		t.Fatalf("hash pw: %v", err)
+	}
+	email := testEmail
+	user := fake.addUserDirect(store.User{
+		EmailNormalized: &email, EmailVerified: true, PasswordHash: &phc,
+	})
+
+	bcfg := broker.DefaultConfig()
+	bcfg.BaseURL = testIssuer
+	bcfg.Mailer = fakeMailer{}
+	bcfg.Users = fake
+	bcfg.Sessions = fake
+	bcfg.Refresh = fake
+	bcfg.EmailTokens = fake
+	bcfg.Totp = fake
+	bcfg.BackupCodes = fake
+	bcfg.Hasher = hasher
+	bcfg.Keyring = kr
+	if refreshGrace > 0 {
+		bcfg.RefreshGrace = refreshGrace
+	}
+	svc, err := broker.NewAuthService(bcfg)
+	if err != nil {
+		t.Fatalf("broker: %v", err)
+	}
+
+	provider, storage, err := NewProvider(context.Background(), Config{
+		Issuer:       testIssuer,
+		Audience:     testAudience,
+		LoginURL:     "/login",
+		Broker:       svc,
+		Users:        fake,
+		Clients:      fake,
+		Keys:         fake,
+		Ephemeral:    fake,
+		Sessions:     fake,
+		Refresh:      fake,
+		Keyring:      kr,
+		RefreshGrace: bcfg.RefreshGrace,
+	})
+	if err != nil {
+		t.Fatalf("provider: %v", err)
+	}
+	srv := httptest.NewServer(provider)
+	t.Cleanup(srv.Close)
+
+	env := &testEnv{
+		fake: fake, storage: storage, brokerSvc: svc, keyring: kr,
+		hasher: hasher, srv: srv, user: user,
+		client: &http.Client{CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			return http.ErrUseLastResponse
+		}},
+	}
+	env.endpoints = env.discovery(t)
+	return env
+}
+
+func (e *testEnv) discovery(t *testing.T) map[string]string {
+	t.Helper()
+	resp, err := e.client.Get(e.srv.URL + "/.well-known/openid-configuration")
+	if err != nil {
+		t.Fatalf("discovery: %v", err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	var doc map[string]any
+	if err := json.NewDecoder(resp.Body).Decode(&doc); err != nil {
+		t.Fatalf("discovery decode: %v", err)
+	}
+	out := map[string]string{}
+	for _, k := range []string{"authorization_endpoint", "token_endpoint", "userinfo_endpoint", "revocation_endpoint", "end_session_endpoint", "jwks_uri", "introspection_endpoint"} {
+		v, _ := doc[k].(string)
+		out[k] = pathOf(t, v)
+	}
+	return out
+}
+
+func pathOf(t *testing.T, abs string) string {
+	t.Helper()
+	u, err := url.Parse(abs)
+	if err != nil || u.Path == "" {
+		t.Fatalf("bad endpoint %q: %v", abs, err)
+	}
+	return u.Path
+}
+
+func (e *testEnv) authorize(t *testing.T, scopes, challenge, method string) (requestID string, resp *http.Response) {
+	t.Helper()
+	q := url.Values{}
+	q.Set("client_id", testClientID)
+	q.Set("redirect_uri", testRedirect)
+	q.Set("response_type", "code")
+	q.Set("scope", scopes)
+	q.Set("state", testState)
+	q.Set("nonce", testNonce)
+	if challenge != "" {
+		q.Set("code_challenge", challenge)
+		q.Set("code_challenge_method", method)
+	}
+	resp, err := e.client.Get(e.srv.URL + e.endpoints["authorization_endpoint"] + "?" + q.Encode())
+	if err != nil {
+		t.Fatalf("authorize: %v", err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	loc := resp.Header.Get("Location")
+	if !strings.HasPrefix(loc, "/login?request_id=") {
+		return "", resp
+	}
+	u, err := url.Parse(loc)
+	if err != nil {
+		t.Fatalf("login url parse: %v", err)
+	}
+	return u.Query().Get("request_id"), resp
+}
+
+func (e *testEnv) login(t *testing.T, requestID string) LoginOutcome {
+	t.Helper()
+	out, err := e.storage.PasswordLogin(context.Background(), requestID, testEmail, testPassword)
+	if err != nil {
+		t.Fatalf("password login: %v", err)
+	}
+	if !out.Done || out.Result.SessionToken == "" {
+		t.Fatalf("login not done: %+v", out)
+	}
+	return out
+}
+
+// callbackCode проходит /authorize/callback и возвращает code из редиректа.
+func (e *testEnv) callbackCode(t *testing.T, requestID string) string {
+	t.Helper()
+	cbPath := e.endpoints["authorization_endpoint"] + "/callback"
+	resp, err := e.client.Get(e.srv.URL + cbPath + "?id=" + url.QueryEscape(requestID))
+	if err != nil {
+		t.Fatalf("callback: %v", err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode != http.StatusFound {
+		body, _ := io.ReadAll(resp.Body)
+		t.Fatalf("callback status %d: %s", resp.StatusCode, body)
+	}
+	loc := resp.Header.Get("Location")
+	u, err := url.Parse(loc)
+	if err != nil {
+		t.Fatalf("callback location: %v", err)
+	}
+	if u.Query().Get("state") != testState {
+		t.Fatalf("callback state = %q, want %q (loc %s)", u.Query().Get("state"), testState, loc)
+	}
+	code := u.Query().Get("code")
+	if code == "" {
+		t.Fatalf("callback without code: %s", loc)
+	}
+	return code
+}
+
+type tokenResponse struct {
+	AccessToken  string `json:"access_token"`
+	IDToken      string `json:"id_token"`
+	RefreshToken string `json:"refresh_token"`
+	TokenType    string `json:"token_type"`
+	ExpiresIn    int    `json:"expires_in"`
+	Scope        string `json:"scope"`
+	Error        string `json:"error"`
+	Description  string `json:"error_description"`
+}
+
+func (e *testEnv) postToken(t *testing.T, form url.Values) (int, tokenResponse) {
+	t.Helper()
+	resp, err := e.client.PostForm(e.srv.URL+e.endpoints["token_endpoint"], form)
+	if err != nil {
+		t.Fatalf("token post: %v", err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	var tr tokenResponse
+	body, _ := io.ReadAll(resp.Body)
+	if err := json.Unmarshal(body, &tr); err != nil {
+		t.Fatalf("token decode (%d): %v: %s", resp.StatusCode, err, body)
+	}
+	return resp.StatusCode, tr
+}
+
+func (e *testEnv) exchangeCode(t *testing.T, code, verifier string) (int, tokenResponse) {
+	t.Helper()
+	form := url.Values{}
+	form.Set("grant_type", "authorization_code")
+	form.Set("code", code)
+	form.Set("redirect_uri", testRedirect)
+	form.Set("client_id", testClientID)
+	if verifier != "" {
+		form.Set("code_verifier", verifier)
+	}
+	return e.postToken(t, form)
+}
+
+func (e *testEnv) refreshGrant(t *testing.T, refresh string) (int, tokenResponse) {
+	t.Helper()
+	form := url.Values{}
+	form.Set("grant_type", "refresh_token")
+	form.Set("refresh_token", refresh)
+	form.Set("client_id", testClientID)
+	return e.postToken(t, form)
+}
+
+// fullFlow: authorize → stub login → callback → code exchange.
+func (e *testEnv) fullFlow(t *testing.T, scopes string) tokenResponse {
+	t.Helper()
+	rid, resp := e.authorize(t, scopes, s256(testVerifier), "S256")
+	if resp.StatusCode != http.StatusFound || rid == "" {
+		t.Fatalf("authorize status %d loc=%q", resp.StatusCode, resp.Header.Get("Location"))
+	}
+	e.login(t, rid)
+	code := e.callbackCode(t, rid)
+	status, tr := e.exchangeCode(t, code, testVerifier)
+	if status != http.StatusOK {
+		t.Fatalf("exchange status %d: %+v", status, tr)
+	}
+	if tr.AccessToken == "" || tr.IDToken == "" {
+		t.Fatalf("tokens missing: %+v", tr)
+	}
+	return tr
+}
+
+func s256(verifier string) string {
+	// Эквивалент oidc.NewSHACodeChallenge: base64url(sha256(verifier)).
+	sum := sha256.Sum256([]byte(verifier))
+	return base64.RawURLEncoding.EncodeToString(sum[:])
+}
+
+type jwtParts struct {
+	Header  map[string]any
+	Claims  map[string]any
+	signing string
+	sig     []byte
+}
+
+func parseJWT(t *testing.T, raw string) jwtParts {
+	t.Helper()
+	parts := strings.Split(raw, ".")
+	if len(parts) != 3 {
+		t.Fatalf("jwt parts=%d", len(parts))
+	}
+	decode := func(s string) map[string]any {
+		b, err := base64.RawURLEncoding.DecodeString(s)
+		if err != nil {
+			t.Fatalf("jwt decode: %v", err)
+		}
+		var m map[string]any
+		if err := json.Unmarshal(b, &m); err != nil {
+			t.Fatalf("jwt json: %v", err)
+		}
+		return m
+	}
+	sig, err := base64.RawURLEncoding.DecodeString(parts[2])
+	if err != nil {
+		t.Fatalf("jwt sig decode: %v", err)
+	}
+	return jwtParts{Header: decode(parts[0]), Claims: decode(parts[1]), signing: parts[0] + "." + parts[1], sig: sig}
+}
+
+func (e *testEnv) jwks(t *testing.T) []map[string]any {
+	t.Helper()
+	resp, err := e.client.Get(e.srv.URL + e.endpoints["jwks_uri"])
+	if err != nil {
+		t.Fatalf("jwks: %v", err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	var doc struct {
+		Keys []map[string]any `json:"keys"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&doc); err != nil {
+		t.Fatalf("jwks decode: %v", err)
+	}
+	return doc.Keys
+}
+
+func verifyJWTSignature(t *testing.T, jwt jwtParts, keys []map[string]any) {
+	t.Helper()
+	kid, _ := jwt.Header["kid"].(string)
+	for _, k := range keys {
+		if k["kid"] != kid {
+			continue
+		}
+		if k["alg"] != "RS256" || k["kty"] != "RSA" || k["use"] != "sig" {
+			t.Fatalf("jwks key alg/kty/use: %v", k)
+		}
+		nBytes, err := base64.RawURLEncoding.DecodeString(k["n"].(string))
+		if err != nil {
+			t.Fatalf("jwks n: %v", err)
+		}
+		eBytes, err := base64.RawURLEncoding.DecodeString(k["e"].(string))
+		if err != nil {
+			t.Fatalf("jwks e: %v", err)
+		}
+		e := 0
+		for _, b := range eBytes {
+			e = e<<8 | int(b)
+		}
+		pub := &rsa.PublicKey{N: new(big.Int).SetBytes(nBytes), E: e}
+		sum := sha256.Sum256([]byte(jwt.signing))
+		if err := rsa.VerifyPKCS1v15(pub, crypto.SHA256, sum[:], jwt.sig); err != nil {
+			t.Fatalf("signature verify: %v", err)
+		}
+		return
+	}
+	t.Fatalf("kid %q not in JWKS", kid)
+}
+
+func claimStr(c map[string]any, k string) string {
+	v, _ := c[k].(string)
+	return v
+}
+func claimFloat(c map[string]any, k string) float64 {
+	v, _ := c[k].(float64)
+	return v
+}
+func claimList(c map[string]any, k string) []string {
+	switch v := c[k].(type) {
+	case string:
+		return []string{v}
+	case []any:
+		out := []string{}
+		for _, x := range v {
+			if s, ok := x.(string); ok {
+				out = append(out, s)
+			}
+		}
+		return out
+	}
+	return nil
+}
+
+// --- discovery / JWKS / issuer ---
+
+func TestDiscoveryContentAndIssuerNotFromHost(t *testing.T) {
+	env := setupEnv(t, 0)
+	req, err := http.NewRequest(http.MethodGet, env.srv.URL+"/.well-known/openid-configuration", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Host = "evil.example.com"
+	req.Header.Set("Forwarded", "host=evil2.example.com")
+	req.Header.Set("X-Forwarded-Host", "evil3.example.com")
+	resp, err := env.client.Do(req)
+	if err != nil {
+		t.Fatalf("discovery spoofed host: %v", err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	var doc map[string]any
+	if err := json.NewDecoder(resp.Body).Decode(&doc); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if doc["issuer"] != testIssuer {
+		t.Errorf("issuer = %v, want config %q (Host игнорируется)", doc["issuer"], testIssuer)
+	}
+	for _, k := range []string{"authorization_endpoint", "token_endpoint", "jwks_uri", "userinfo_endpoint", "end_session_endpoint"} {
+		v, _ := doc[k].(string)
+		if !strings.HasPrefix(v, testIssuer) {
+			t.Errorf("%s = %q, want prefix %q", k, v, testIssuer)
+		}
+	}
+	algs := claimList(doc, "id_token_signing_alg_values_supported")
+	if len(algs) != 1 || algs[0] != "RS256" {
+		t.Errorf("id_token_signing_alg_values_supported = %v, want [RS256]", algs)
+	}
+	methods := claimList(doc, "code_challenge_methods_supported")
+	found := false
+	for _, m := range methods {
+		if m == "S256" {
+			found = true
+		}
+	}
+	if !found {
+		t.Errorf("code_challenge_methods_supported = %v, want S256", methods)
+	}
+}
+
+// --- основной флоу ---
+
+func TestAuthorizeTokenFlow(t *testing.T) {
+	env := setupEnv(t, 0)
+	tr := env.fullFlow(t, defaultScopes)
+	if tr.RefreshToken == "" {
+		t.Fatal("refresh_token missing with offline_access")
+	}
+	if tr.ExpiresIn < 880 || tr.ExpiresIn > 900 {
+		t.Errorf("expires_in = %d, want ~900 (15m)", tr.ExpiresIn)
+	}
+
+	keys := env.jwks(t)
+	if len(keys) != 1 {
+		t.Fatalf("jwks keys=%d, want 1", len(keys))
+	}
+	for _, priv := range []string{"d", "p", "q", "dp", "dq", "qi"} {
+		if _, ok := keys[0][priv]; ok {
+			t.Errorf("JWKS leaks private component %q", priv)
+		}
+	}
+	if keys[0]["kid"] == nil || keys[0]["kid"] == "" {
+		t.Error("JWKS kid empty")
+	}
+
+	at := parseJWT(t, tr.AccessToken)
+	verifyJWTSignature(t, at, keys)
+	if at.Header["alg"] != "RS256" {
+		t.Errorf("access alg=%v, want RS256", at.Header["alg"])
+	}
+	// Отступление zitadel: typ=JWT (SignerFromKey хардкодит), не at+jwt.
+	if at.Header["typ"] != "JWT" {
+		t.Errorf("access typ=%v (ожидается документированный JWT zitadel)", at.Header["typ"])
+	}
+	if claimStr(at.Claims, "iss") != testIssuer {
+		t.Errorf("access iss=%q", claimStr(at.Claims, "iss"))
+	}
+	if got := claimList(at.Claims, "aud"); len(got) != 1 || got[0] != testAudience {
+		t.Errorf("access aud=%v, want [%s]", got, testAudience)
+	}
+	if claimStr(at.Claims, "sub") != env.user.Sub {
+		t.Errorf("access sub=%q, want %q", claimStr(at.Claims, "sub"), env.user.Sub)
+	}
+	ttl := claimFloat(at.Claims, "exp") - claimFloat(at.Claims, "iat")
+	if ttl < 880 || ttl > 900 {
+		t.Errorf("access exp-iat=%v, want ~900s (15m)", ttl)
+	}
+	if claimStr(at.Claims, "client_id") != testClientID {
+		t.Errorf("access client_id=%q", claimStr(at.Claims, "client_id"))
+	}
+
+	idt := parseJWT(t, tr.IDToken)
+	verifyJWTSignature(t, idt, keys)
+	if claimStr(idt.Claims, "iss") != testIssuer {
+		t.Errorf("id iss=%q", claimStr(idt.Claims, "iss"))
+	}
+	if claimStr(idt.Claims, "nonce") != testNonce {
+		t.Errorf("id nonce=%q, want %q", claimStr(idt.Claims, "nonce"), testNonce)
+	}
+	amr := claimList(idt.Claims, "amr")
+	if len(amr) != 1 || amr[0] != "pwd" {
+		t.Errorf("id amr=%v, want [pwd]", amr)
+	}
+
+	// userinfo: email только из-за scope email.
+	req, _ := http.NewRequest(http.MethodGet, env.srv.URL+env.endpoints["userinfo_endpoint"], nil)
+	req.Header.Set("Authorization", "Bearer "+tr.AccessToken)
+	uresp, err := env.client.Do(req)
+	if err != nil {
+		t.Fatalf("userinfo: %v", err)
+	}
+	defer func() { _ = uresp.Body.Close() }()
+	var ui map[string]any
+	if err := json.NewDecoder(uresp.Body).Decode(&ui); err != nil {
+		t.Fatalf("userinfo decode: %v", err)
+	}
+	if ui["sub"] != env.user.Sub || ui["email"] != testEmail || ui["email_verified"] != true {
+		t.Errorf("userinfo = %v", ui)
+	}
+
+	// introspection с basic auth публичного клиента.
+	form := url.Values{"token": {tr.AccessToken}}
+	ireq, _ := http.NewRequest(http.MethodPost, env.srv.URL+env.endpoints["introspection_endpoint"], strings.NewReader(form.Encode()))
+	ireq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	ireq.SetBasicAuth(testClientID, "ignored-public-secret")
+	iresp, err := env.client.Do(ireq)
+	if err != nil {
+		t.Fatalf("introspect: %v", err)
+	}
+	defer func() { _ = iresp.Body.Close() }()
+	var intro map[string]any
+	_ = json.NewDecoder(iresp.Body).Decode(&intro)
+	if intro["active"] != true {
+		t.Errorf("introspection = %v (status %d)", intro, iresp.StatusCode)
+	}
+}
+
+// --- reuse кода ---
+
+func TestCodeReuseRevokesFamily(t *testing.T) {
+	env := setupEnv(t, 0)
+	rid, resp := env.authorize(t, defaultScopes, s256(testVerifier), "S256")
+	if rid == "" {
+		t.Fatalf("authorize status %d", resp.StatusCode)
+	}
+	out := env.login(t, rid)
+	_ = out
+	code := env.callbackCode(t, rid)
+	status, tr := env.exchangeCode(t, code, testVerifier)
+	if status != http.StatusOK || tr.RefreshToken == "" {
+		t.Fatalf("first exchange: %d %+v", status, tr)
+	}
+	family := env.fake.familyOf(tr.RefreshToken)
+	if family == "" {
+		t.Fatal("issued refresh token not in fake store")
+	}
+	// Повторное предъявление использованного кода.
+	status, tr2 := env.exchangeCode(t, code, testVerifier)
+	if status == http.StatusOK {
+		t.Fatalf("code reuse unexpectedly succeeded: %+v", tr2)
+	}
+	if tr2.Error != "invalid_grant" {
+		t.Errorf("reuse error=%q, want invalid_grant (%+v)", tr2.Error, tr2)
+	}
+	if !env.fake.familyAllRevoked(family) {
+		t.Errorf("family %q not fully revoked after code reuse", family)
+	}
+	// Выданный refresh мёртв.
+	status, _ = env.refreshGrant(t, tr.RefreshToken)
+	if status == http.StatusOK {
+		t.Error("refresh after code-reuse family revoke unexpectedly succeeded")
+	}
+}
+
+// --- PKCE ---
+
+func TestPKCEEnforced(t *testing.T) {
+	env := setupEnv(t, 0)
+	for name, tc := range map[string][2]string{
+		"missing":   {"", ""},
+		"plain":     {testVerifier, "plain"},
+		"wrongcase": {s256(testVerifier), "s256"},
+	} {
+		rid, resp := env.authorize(t, "openid", tc[0], tc[1])
+		if rid != "" {
+			t.Errorf("%s: unexpectedly redirected to login (rid=%q)", name, rid)
+		}
+		if resp.StatusCode == http.StatusFound && strings.Contains(resp.Header.Get("Location"), "/login") {
+			t.Errorf("%s: redirected to login despite bad PKCE", name)
+		}
+	}
+
+	// Неверный verifier на /token.
+	rid, _ := env.authorize(t, "openid offline_access", s256(testVerifier), "S256")
+	if rid == "" {
+		t.Fatal("valid authorize failed")
+	}
+	env.login(t, rid)
+	code := env.callbackCode(t, rid)
+	status, tr := env.exchangeCode(t, code, "wrong-verifier-wrong-verifier-wrong")
+	if status == http.StatusOK {
+		t.Errorf("wrong verifier unexpectedly succeeded: %+v", tr)
+	}
+	if tr.Error != "invalid_grant" {
+		t.Errorf("wrong verifier error=%q, want invalid_grant", tr.Error)
+	}
+}
+
+// --- refresh rotation / grace / reuse ---
+
+func TestRefreshRotationAndGrace(t *testing.T) {
+	env := setupEnv(t, 0) // grace 10s (дефолт)
+	tr := env.fullFlow(t, defaultScopes)
+	status, tr2 := env.refreshGrant(t, tr.RefreshToken)
+	if status != http.StatusOK || tr2.RefreshToken == "" || tr2.RefreshToken == tr.RefreshToken {
+		t.Fatalf("refresh: %d %+v", status, tr2)
+	}
+	// Reuse старого в пределах grace — store разрешает ещё одну ротацию.
+	status, tr3 := env.refreshGrant(t, tr.RefreshToken)
+	if status != http.StatusOK {
+		t.Fatalf("grace reuse: %d %+v", status, tr3)
+	}
+	if tr3.RefreshToken == "" || tr3.RefreshToken == tr2.RefreshToken {
+		t.Errorf("grace rotation token bad: %q", tr3.RefreshToken)
+	}
+}
+
+func TestRefreshReuseAfterGraceRevokesFamily(t *testing.T) {
+	env := setupEnv(t, 120*time.Millisecond)
+	tr := env.fullFlow(t, defaultScopes)
+	status, tr2 := env.refreshGrant(t, tr.RefreshToken)
+	if status != http.StatusOK {
+		t.Fatalf("refresh: %d %+v", status, tr2)
+	}
+	family := env.fake.familyOf(tr2.RefreshToken)
+	time.Sleep(250 * time.Millisecond) // grace вышел
+	status, tr3 := env.refreshGrant(t, tr.RefreshToken)
+	if status == http.StatusOK {
+		t.Fatalf("reuse after grace unexpectedly succeeded: %+v", tr3)
+	}
+	if !env.fake.familyAllRevoked(family) {
+		t.Errorf("family not revoked after reuse-after-grace")
+	}
+	status, _ = env.refreshGrant(t, tr2.RefreshToken)
+	if status == http.StatusOK {
+		t.Error("newest token alive after family revoke")
+	}
+}
+
+// --- без offline_access refresh не выдаётся и не осиротевает ---
+
+func TestNoOfflineAccessNoOrphanRefresh(t *testing.T) {
+	env := setupEnv(t, 0)
+	tr := env.fullFlow(t, "openid email")
+	if tr.RefreshToken != "" {
+		t.Fatalf("refresh issued without offline_access: %q", tr.RefreshToken)
+	}
+	if env.fake.refreshTokenCount() != 1 {
+		t.Fatalf("refresh tokens=%d, want 1 (login family, отозванная)", env.fake.refreshTokenCount())
+	}
+	for _, rt := range env.fake.refresh {
+		if !rt.revoked {
+			t.Error("orphan refresh token not revoked")
+		}
+	}
+}
+
+// --- TOTP-шаг ---
+
+func TestTOTPLoginFlow(t *testing.T) {
+	env := setupEnv(t, 0)
+	ctx := context.Background()
+	enr, err := env.brokerSvc.BeginTOTPEnrollment(ctx, env.user.Sub)
+	if err != nil {
+		t.Fatalf("begin enrollment: %v", err)
+	}
+	code1, err := totp.CodeAt(enr.Secret, totp.Timestep(time.Now()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := env.brokerSvc.ConfirmTOTPEnrollment(ctx, env.user.Sub, code1); err != nil {
+		t.Fatalf("confirm enrollment: %v", err)
+	}
+
+	rid, _ := env.authorize(t, defaultScopes, s256(testVerifier), "S256")
+	if rid == "" {
+		t.Fatal("authorize failed")
+	}
+	out, err := env.storage.PasswordLogin(ctx, rid, testEmail, testPassword)
+	if err != nil {
+		t.Fatalf("password login: %v", err)
+	}
+	if !out.TOTPRequired || out.Done {
+		t.Fatalf("want TOTPRequired, got %+v", out)
+	}
+	if env.fake.sessionCount() != 0 {
+		t.Fatal("session created before TOTP")
+	}
+	if _, err := env.storage.TOTPLogin(ctx, rid, "000000"); err == nil {
+		t.Fatal("wrong TOTP code accepted")
+	}
+	if env.fake.sessionCount() != 0 {
+		t.Fatal("session created after wrong TOTP")
+	}
+	// Следующий шаг: confirm уже потребил текущий timestep.
+	code2, err := totp.CodeAt(enr.Secret, totp.Timestep(time.Now())+1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	out2, err := env.storage.TOTPLogin(ctx, rid, code2)
+	if err != nil {
+		t.Fatalf("totp login: %v", err)
+	}
+	if !out2.Done {
+		t.Fatalf("totp login not done: %+v", out2)
+	}
+	code := env.callbackCode(t, rid)
+	status, tr := env.exchangeCode(t, code, testVerifier)
+	if status != http.StatusOK {
+		t.Fatalf("exchange: %d %+v", status, tr)
+	}
+	idt := parseJWT(t, tr.IDToken)
+	amr := claimList(idt.Claims, "amr")
+	hasOTP := false
+	for _, v := range amr {
+		if v == "otp" {
+			hasOTP = true
+		}
+	}
+	if !hasOTP {
+		t.Errorf("id_token amr=%v, want otp (2FA учтён)", amr)
+	}
+}
+
+// --- end_session ---
+
+func TestEndSessionRevokes(t *testing.T) {
+	env := setupEnv(t, 0)
+	tr := env.fullFlow(t, defaultScopes)
+	if env.fake.sessionCount() == 0 {
+		t.Fatal("expected a login session")
+	}
+	q := url.Values{}
+	q.Set("id_token_hint", tr.IDToken)
+	q.Set("client_id", testClientID)
+	q.Set("post_logout_redirect_uri", testPostOut)
+	q.Set("state", "logout-state")
+	resp, err := env.client.Get(env.srv.URL + env.endpoints["end_session_endpoint"] + "?" + q.Encode())
+	if err != nil {
+		t.Fatalf("end_session: %v", err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	loc := resp.Header.Get("Location")
+	if resp.StatusCode != http.StatusFound || !strings.HasPrefix(loc, testPostOut) || !strings.Contains(loc, "state=logout-state") {
+		t.Fatalf("end_session status=%d loc=%q", resp.StatusCode, loc)
+	}
+	if env.fake.sessionCount() != 0 {
+		t.Error("user sessions not revoked by end_session")
+	}
+	status, _ := env.refreshGrant(t, tr.RefreshToken)
+	if status == http.StatusOK {
+		t.Error("refresh token alive after end_session")
+	}
+	// Незарегистрированный post_logout_redirect_uri отклоняется.
+	q2 := url.Values{}
+	q2.Set("client_id", testClientID)
+	q2.Set("post_logout_redirect_uri", "https://evil.example/out")
+	resp2, err := env.client.Get(env.srv.URL + env.endpoints["end_session_endpoint"] + "?" + q2.Encode())
+	if err != nil {
+		t.Fatalf("end_session evil: %v", err)
+	}
+	defer func() { _ = resp2.Body.Close() }()
+	if loc2 := resp2.Header.Get("Location"); strings.Contains(loc2, "evil.example") {
+		t.Errorf("redirect to unregistered post_logout uri: %q", loc2)
+	}
+}
+
+// --- параллельный первый старт ключа ---
+
+func TestParallelFirstStartSingleActiveKey(t *testing.T) {
+	fake := newFakeStore()
+	kr := testKeyring(t)
+	storage, err := NewStorage(Config{
+		Issuer: testIssuer, Users: fake, Clients: fake, Keys: fake,
+		Ephemeral: fake, Refresh: fake, Keyring: kr,
+	})
+	if err != nil {
+		t.Fatalf("storage: %v", err)
+	}
+	const n = 16
+	kids := make([]string, n)
+	errs := make([]error, n)
+	var wg sync.WaitGroup
+	for i := 0; i < n; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			if err := storage.EnsureSigningKey(context.Background()); err != nil {
+				errs[i] = err
+				return
+			}
+			k, err := storage.SigningKey(context.Background())
+			if err != nil {
+				errs[i] = err
+				return
+			}
+			kids[i] = k.ID()
+		}(i)
+	}
+	wg.Wait()
+	for i := 0; i < n; i++ {
+		if errs[i] != nil {
+			t.Fatalf("goroutine %d: %v", i, errs[i])
+		}
+		if kids[i] == "" || kids[i] != kids[0] {
+			t.Fatalf("divergent kids: %v", kids)
+		}
+	}
+	if got := fake.keyCreateCount(); got != 1 {
+		t.Errorf("keys created=%d, want exactly 1", got)
+	}
+	keys, err := fake.SigningKeys(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(keys) != 1 || keys[0].Status != "active" {
+		t.Errorf("keys=%+v, want one active", keys)
+	}
+}
+
+// --- валидация конфига ---
+
+func TestConfigValidation(t *testing.T) {
+	fake := newFakeStore()
+	base := func() Config {
+		return Config{Issuer: testIssuer, Users: fake, Clients: fake, Keys: fake,
+			Ephemeral: fake, Refresh: fake, Keyring: testKeyring(t)}
+	}
+	if _, err := NewStorage(base()); err != nil {
+		t.Fatalf("valid config rejected: %v", err)
+	}
+	cases := map[string]func(*Config){
+		"empty issuer":      func(c *Config) { c.Issuer = "" },
+		"http issuer":       func(c *Config) { c.Issuer = "http://auth.example.com" },
+		"code ttl too long": func(c *Config) { c.CodeTTL = 61 * time.Second },
+		"code ttl negative": func(c *Config) { c.CodeTTL = -time.Second },
+		"nil users":         func(c *Config) { c.Users = nil },
+		"nil keyring":       func(c *Config) { c.Keyring = nil },
+		"weak key":          func(c *Config) { c.SigningKeyBits = 1024 },
+	}
+	for name, mutate := range cases {
+		cfg := base()
+		mutate(&cfg)
+		if _, err := NewStorage(cfg); err == nil {
+			t.Errorf("%s: unexpectedly accepted", name)
+		}
+	}
+	cfg := base()
+	cfg.Issuer = "http://auth.example.com"
+	cfg.AllowInsecure = true
+	if _, err := NewStorage(cfg); err != nil {
+		t.Errorf("http issuer with AllowInsecure rejected: %v", err)
+	}
+}
+
+// --- незарегистрированный redirect_uri не получает редирект ---
+
+func TestAuthorizeBadRedirectURI(t *testing.T) {
+	env := setupEnv(t, 0)
+	q := url.Values{}
+	q.Set("client_id", testClientID)
+	q.Set("redirect_uri", "https://evil.example/cb")
+	q.Set("response_type", "code")
+	q.Set("scope", "openid")
+	q.Set("code_challenge", s256(testVerifier))
+	q.Set("code_challenge_method", "S256")
+	resp, err := env.client.Get(env.srv.URL + env.endpoints["authorization_endpoint"] + "?" + q.Encode())
+	if err != nil {
+		t.Fatalf("authorize evil redirect: %v", err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	loc := resp.Header.Get("Location")
+	if strings.Contains(loc, "evil.example") {
+		t.Errorf("redirected to unregistered uri: %q (status %d)", loc, resp.StatusCode)
+	}
+}

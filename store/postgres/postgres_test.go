@@ -29,7 +29,7 @@ func TestMappersCompile(t *testing.T) {
 		stRefreshInsert, stRefreshByHashLock, stRefreshMarkReplaced,
 		stRefreshRevokeByHash, stRefreshRevokeFamily, stRefreshRevokeByUser,
 		stRefreshCleanup,
-		stClientByID, stSigningKeyActive, stAuthCodeInsert, stAuthCodeConsume,
+		stClientByID, stSigningKeyActive, stSigningKeys, stSigningKeyInsert, stSigningKeyLock, stAuthCodeInsert, stAuthCodeConsume,
 		stStateInsert, stStateConsume,
 	}
 	for _, id := range ids {
