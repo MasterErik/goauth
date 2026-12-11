@@ -574,3 +574,32 @@ func TestTOTPState(t *testing.T) {
 		t.Errorf("totp state: enabled=%v enc=%v", got.TotpEnabled, got.TotpSecretEnc)
 	}
 }
+
+// SetBackupCodeHashes (этап 4): атомарная замена набора — старые хэши
+// перестают приниматься, новые принимаются один раз.
+func TestSetBackupCodeHashes(t *testing.T) {
+	ctx := context.Background()
+	u := mustCreateUser(t, uniqueEmail("backupset"))
+
+	h1 := store.HashToken("old-backup-code")
+	h2 := store.HashToken("new-backup-code-1")
+	h3 := store.HashToken("new-backup-code-2")
+	if err := testDB.SetBackupCodeHashes(ctx, u.ID, [][]byte{h1}); err != nil {
+		t.Fatalf("set old: %v", err)
+	}
+	if err := testDB.SetBackupCodeHashes(ctx, u.ID, [][]byte{h2, h3}); err != nil {
+		t.Fatalf("set new: %v", err)
+	}
+	if err := testDB.ConsumeBackupCode(ctx, u.ID, h1); !errors.Is(err, store.ErrNotFound) {
+		t.Errorf("replaced code: got %v, want ErrNotFound", err)
+	}
+	if err := testDB.ConsumeBackupCode(ctx, u.ID, h2); err != nil {
+		t.Errorf("new code: %v", err)
+	}
+	if err := testDB.ConsumeBackupCode(ctx, u.ID, h2); !errors.Is(err, store.ErrNotFound) {
+		t.Errorf("new code reuse: got %v, want ErrNotFound", err)
+	}
+	if err := testDB.ConsumeBackupCode(ctx, u.ID, h3); err != nil {
+		t.Errorf("second new code: %v", err)
+	}
+}

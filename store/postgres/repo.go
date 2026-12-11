@@ -544,3 +544,36 @@ func (db *DB) EnableTOTP(ctx context.Context, userID int64) error {
 	}
 	return nil
 }
+
+// SetBackupCodeHashes атомарно заменяет весь набор резервных кодов
+// пользователя в одной транзакции: старые строки удаляются, новые хэши
+// вставляются. Пустой набор означает просто очистку.
+func (db *DB) SetBackupCodeHashes(ctx context.Context, userID int64, hashes [][]byte) error {
+	tx := db.engine.ContextTx(ctx, nil)
+	if err := tx.Begin(); err != nil {
+		return fmt.Errorf("postgres: begin set backup codes: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }() // после Commit ошибка rollback игнорируется
+
+	ctxDel, cancel := withTimeout(ctx)
+	_, err := juice.ExecContext(juice.ContextWithManager(ctxDel, tx), stBackupCodeDeleteByUser, struct{ UserID int64 }{userID})
+	cancel()
+	if err != nil {
+		return fmt.Errorf("postgres: delete backup codes: %w", mapErr(err))
+	}
+	for _, h := range hashes {
+		ctxIns, cancel := withTimeout(ctx)
+		_, err := juice.QueryContext[int64](juice.ContextWithManager(ctxIns, tx), stBackupCodeInsert, struct {
+			UserID   int64
+			CodeHash []byte
+		}{userID, h})
+		cancel()
+		if err != nil {
+			return fmt.Errorf("postgres: insert backup code: %w", mapErr(err))
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("postgres: commit set backup codes: %w", err)
+	}
+	return nil
+}

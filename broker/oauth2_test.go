@@ -1,0 +1,629 @@
+package broker
+
+import (
+	"context"
+	stdcrypto "crypto"
+	"crypto/rand"
+	"crypto/rsa"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"math/big"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"goauth/internal/totp"
+)
+
+// Fake upstream-провайдер: OIDC (token с id_token + JWKS + userinfo)
+// или plain OAuth2 (только userinfo, facebook-style).
+
+type fakeProvider struct {
+	srv *httptest.Server
+
+	key      *rsa.PrivateKey // JWKS публика от этого ключа
+	signKey  *rsa.PrivateKey // ключ подписи id_token (обычно = key)
+	otherKey *rsa.PrivateKey
+	kid      string
+
+	now func() time.Time
+
+	// Настраиваемые claims.
+	subject       string
+	email         string
+	emailVerified bool
+	expOffset     time.Duration
+	aud           string // пусто => clientID
+	issOverride   string
+	nonceOverride string // пусто => expectedNonce из cookie
+	signWithOther bool
+	audList       bool // aud как JSON-массив
+
+	mu            sync.Mutex
+	tokenHits     int
+	userinfoHits  int
+	verifierSeen  string
+	expectedNonce string // выставляет тест после BeginOAuthFlow
+}
+
+func newFakeProvider(t *testing.T, key *rsa.PrivateKey, now func() time.Time) *fakeProvider {
+	t.Helper()
+	other, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatalf("other key: %v", err)
+	}
+	p := &fakeProvider{
+		key: key, otherKey: other, kid: "test-kid-1", now: now,
+		subject: "upstream-sub-1", email: "victim@example.com", emailVerified: true,
+		expOffset: 5 * time.Minute,
+	}
+	mux := http.NewServeMux()
+	mux.HandleFunc("/token", p.handleToken)
+	mux.HandleFunc("/jwks", p.handleJWKS)
+	mux.HandleFunc("/userinfo", p.handleUserInfo)
+	p.srv = httptest.NewServer(mux)
+	t.Cleanup(p.srv.Close)
+	return p
+}
+
+func (p *fakeProvider) setExpectedNonce(n string) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.expectedNonce = n
+}
+
+func (p *fakeProvider) hits() (token, userinfo int) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.tokenHits, p.userinfoHits
+}
+
+func (p *fakeProvider) verifier() string {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.verifierSeen
+}
+
+func b64url(b []byte) string { return base64.RawURLEncoding.EncodeToString(b) }
+
+func (p *fakeProvider) iss() string {
+	if p.issOverride != "" {
+		return p.issOverride
+	}
+	return p.srv.URL
+}
+
+func (p *fakeProvider) audience() string {
+	if p.aud != "" {
+		return p.aud
+	}
+	return "oauth-client-1"
+}
+
+func (p *fakeProvider) handleToken(w http.ResponseWriter, r *http.Request) {
+	p.mu.Lock()
+	p.tokenHits++
+	p.mu.Unlock()
+	if err := r.ParseForm(); err != nil {
+		http.Error(w, "bad form", http.StatusBadRequest)
+		return
+	}
+	if r.Form.Get("grant_type") != "authorization_code" || r.Form.Get("code") != "good-code" {
+		http.Error(w, "bad grant", http.StatusBadRequest)
+		return
+	}
+	p.mu.Lock()
+	p.verifierSeen = r.Form.Get("code_verifier")
+	p.mu.Unlock()
+	key := p.key
+	if p.signWithOther {
+		key = p.otherKey
+	}
+	nonce := p.expectedNonce
+	if p.nonceOverride != "" {
+		nonce = p.nonceOverride
+	}
+	now := p.now()
+	header := map[string]any{"alg": "RS256", "typ": "JWT", "kid": p.kid}
+	audVal := any(p.audience())
+	if p.audList {
+		audVal = []string{p.audience(), "other-aud"}
+	}
+	claims := map[string]any{
+		"iss": p.iss(), "aud": audVal, "sub": p.subject,
+		"email": p.email, "email_verified": p.emailVerified,
+		"nonce": nonce, "exp": now.Add(p.expOffset).Unix(), "iat": now.Unix(),
+	}
+	hb, _ := json.Marshal(header)
+	cb, _ := json.Marshal(claims)
+	signing := b64url(hb) + "." + b64url(cb)
+	sum := sha256.Sum256([]byte(signing))
+	sig, err := rsa.SignPKCS1v15(rand.Reader, key, stdcrypto.SHA256, sum[:])
+	if err != nil {
+		http.Error(w, "sign failed", http.StatusInternalServerError)
+		return
+	}
+	idToken := signing + "." + b64url(sig)
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(map[string]any{
+		"access_token": "access-token-1", "token_type": "Bearer",
+		"expires_in": 3600, "id_token": idToken,
+	})
+}
+
+func (p *fakeProvider) handleJWKS(w http.ResponseWriter, _ *http.Request) {
+	pub := p.key.Public().(*rsa.PublicKey)
+	n := b64url(pub.N.Bytes())
+	e := b64url(big.NewInt(int64(pub.E)).Bytes())
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(map[string]any{
+		"keys": []map[string]any{{
+			"kty": "RSA", "kid": p.kid, "use": "sig", "alg": "RS256", "n": n, "e": e,
+		}},
+	})
+}
+
+func (p *fakeProvider) handleUserInfo(w http.ResponseWriter, r *http.Request) {
+	p.mu.Lock()
+	p.userinfoHits++
+	p.mu.Unlock()
+	if r.Header.Get("Authorization") == "" {
+		http.Error(w, "no token", http.StatusUnauthorized)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(map[string]any{
+		"sub": p.subject, "id": p.subject,
+		"email": p.email, "email_verified": p.emailVerified,
+	})
+}
+
+// plain-провайдер (facebook-style): /token без id_token.
+func newPlainProvider(t *testing.T, now func() time.Time) *fakeProvider {
+	t.Helper()
+	p := &fakeProvider{now: now, subject: "fb-12345", email: "fbuser@example.com", emailVerified: true}
+	mux := http.NewServeMux()
+	mux.HandleFunc("/token", func(w http.ResponseWriter, r *http.Request) {
+		p.mu.Lock()
+		p.tokenHits++
+		p.mu.Unlock()
+		_ = r.ParseForm()
+		p.mu.Lock()
+		p.verifierSeen = r.Form.Get("code_verifier")
+		p.mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"access_token": "fb-access", "token_type": "Bearer", "expires_in": 3600,
+		})
+	})
+	mux.HandleFunc("/userinfo", p.handleUserInfo)
+	p.srv = httptest.NewServer(mux)
+	t.Cleanup(p.srv.Close)
+	return p
+}
+
+func oauthEnv(t *testing.T, prov *fakeProvider, clock *testClock) *testEnv {
+	t.Helper()
+	e := newTestEnv(t)
+	// Пересобираем сервис с провайдером (newTestEnv провайдеров не знает).
+	cfg := DefaultConfig()
+	cfg.BaseURL = "https://auth.example.com"
+	cfg.Mailer = e.mail
+	cfg.Users, cfg.Sessions, cfg.Refresh, cfg.EmailTokens, cfg.Totp = e.fake, e.fake, e.fake, e.fake, e.fake
+	cfg.BackupCodes, cfg.Federated = e.fake, e.fake
+	cfg.Hasher = fastHasher(t, 64)
+	cfg.Keyring = testKeyring(t)
+	cfg.Now = clock.Now
+	cfg.Providers = map[string]OAuthProvider{
+		"google": {
+			ClientID: "oauth-client-1", ClientSecret: "oauth-secret",
+			RedirectURL: "https://auth.example.com/oauth2/google/callback",
+			AuthURL:     prov.srv.URL + "/authorize", TokenURL: prov.srv.URL + "/token",
+			Issuer: prov.srv.URL, UserInfoURL: prov.srv.URL + "/userinfo",
+			JWKSURL: prov.srv.URL + "/jwks",
+			Scopes:  []string{"openid", "email"}, OIDC: true, TrustEmailForLinking: true,
+		},
+		"facebook": {
+			ClientID: "fb-client", ClientSecret: "fb-secret",
+			RedirectURL: "https://auth.example.com/oauth2/facebook/callback",
+			AuthURL:     prov.srv.URL + "/authorize", TokenURL: prov.srv.URL + "/token",
+			UserInfoURL: prov.srv.URL + "/userinfo",
+			Scopes:      []string{"email"}, OIDC: false, TrustEmailForLinking: true,
+		},
+	}
+	svc, err := NewAuthService(cfg)
+	if err != nil {
+		t.Fatalf("oauth svc: %v", err)
+	}
+	e.svc = svc
+	e.clock = clock
+	return e
+}
+
+// beginAndCallback: Begin -> (подставить nonce провайдеру) -> callback.
+func beginAndCallback(t *testing.T, e *testEnv, prov *fakeProvider, providerID string) (LoginResult, string, string, error) {
+	t.Helper()
+	ctx := context.Background()
+	authURL, cookieVal, err := e.svc.BeginOAuthFlow(ctx, providerID)
+	if err != nil {
+		t.Fatalf("begin: %v", err)
+	}
+	payload, err := e.svc.decryptState(cookieVal)
+	if err != nil {
+		t.Fatalf("decrypt state: %v", err)
+	}
+	prov.setExpectedNonce(payload.Nonce)
+	res, err := e.svc.HandleOAuthCallback(ctx, providerID, "good-code", payload.State, cookieVal)
+	return res, authURL, payload.Verifier, err
+}
+
+func testRSAKey(t *testing.T) *rsa.PrivateKey {
+	t.Helper()
+	k, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatalf("rsa key: %v", err)
+	}
+	return k
+}
+
+func TestOAuthGoogleNewAccountAndReturning(t *testing.T) {
+	key := testRSAKey(t)
+	clock := &testClock{t: time.Unix(1_700_000_000, 0).UTC()}
+	prov := newFakeProvider(t, key, clock.Now)
+	e := oauthEnv(t, prov, clock)
+	ctx := context.Background()
+
+	res, authURL, verifier, err := beginAndCallback(t, e, prov, "google")
+	if err != nil {
+		t.Fatalf("callback: %v", err)
+	}
+	if res.Status != LoginSuccess || res.SessionToken == "" || res.RefreshToken == "" {
+		t.Fatalf("result: %+v", res)
+	}
+	// PKCE: verifier доехал до /token, challenge в authURL = S256(verifier).
+	if prov.verifier() != verifier {
+		t.Errorf("verifier at token endpoint = %q, want cookie verifier", prov.verifier())
+	}
+	u, err := url.Parse(authURL)
+	if err != nil {
+		t.Fatalf("auth url: %v", err)
+	}
+	q := u.Query()
+	sum := sha256.Sum256([]byte(verifier))
+	if q.Get("code_challenge") != b64url(sum[:]) || q.Get("code_challenge_method") != "S256" {
+		t.Errorf("pkce params: challenge=%q method=%q", q.Get("code_challenge"), q.Get("code_challenge_method"))
+	}
+	if q.Get("state") == "" || q.Get("nonce") == "" {
+		t.Errorf("state/nonce missing in auth url: %s", authURL)
+	}
+	stored, ok := e.fake.userByEmailDirect("victim@example.com")
+	if !ok {
+		t.Fatal("oauth user must be created")
+	}
+	if !stored.EmailVerified {
+		t.Error("google-verified email on new account must set local verified=true")
+	}
+	if res.User.UserID != stored.ID {
+		t.Errorf("result user %d, stored %d", res.User.UserID, stored.ID)
+	}
+
+	// Возвращающийся пользователь по привязке (provider,subject).
+	res2, _, _, err := beginAndCallback(t, e, prov, "google")
+	if err != nil {
+		t.Fatalf("callback2: %v", err)
+	}
+	if res2.User.UserID != stored.ID {
+		t.Errorf("returning user mismatch: %d vs %d", res2.User.UserID, stored.ID)
+	}
+	if len(e.fake.links) != 1 {
+		t.Errorf("links: %v, want exactly 1", e.fake.links)
+	}
+	_ = ctx
+}
+
+func TestOAuthLinkHappyPath(t *testing.T) {
+	key := testRSAKey(t)
+	clock := &testClock{t: time.Unix(1_700_000_000, 0).UTC()}
+	prov := newFakeProvider(t, key, clock.Now)
+	prov.email = "local@example.com"
+	e := oauthEnv(t, prov, clock)
+	local := e.registerConfirmed(t, "local@example.com", "password-123")
+
+	res, _, _, err := beginAndCallback(t, e, prov, "google")
+	if err != nil {
+		t.Fatalf("callback: %v", err)
+	}
+	if res.User.UserID != local.ID {
+		t.Fatalf("linked user = %d, want local %d", res.User.UserID, local.ID)
+	}
+	if len(e.fake.links) != 1 || e.fake.links[0] != "google:upstream-sub-1" {
+		t.Fatalf("links: %v", e.fake.links)
+	}
+}
+
+func TestOAuthPreHijackUnverifiedLocalDenied(t *testing.T) {
+	key := testRSAKey(t)
+	clock := &testClock{t: time.Unix(1_700_000_000, 0).UTC()}
+	prov := newFakeProvider(t, key, clock.Now)
+	prov.email = "hijack@example.com"
+	e := oauthEnv(t, prov, clock)
+	ctx := context.Background()
+	// Атакующий зарегистрировал (не подтвердил) email жертвы.
+	if err := e.svc.Register(ctx, "hijack@example.com", "attacker-password"); err != nil {
+		t.Fatalf("register: %v", err)
+	}
+
+	res, _, _, err := beginAndCallback(t, e, prov, "google")
+	if !errors.Is(err, ErrOAuthLinkingDenied) {
+		t.Fatalf("callback: res=%+v err=%v, want ErrOAuthLinkingDenied", res, err)
+	}
+	if len(e.fake.links) != 0 {
+		t.Fatalf("no link may be written: %v", e.fake.links)
+	}
+	if e.fake.sessionCount() != 0 {
+		t.Fatal("no session may be created on denied linking")
+	}
+}
+
+func TestOAuthLinkingDeniedProviderUnverified(t *testing.T) {
+	key := testRSAKey(t)
+	clock := &testClock{t: time.Unix(1_700_000_000, 0).UTC()}
+	prov := newFakeProvider(t, key, clock.Now)
+	prov.email = "local2@example.com"
+	prov.emailVerified = false
+	e := oauthEnv(t, prov, clock)
+	e.registerConfirmed(t, "local2@example.com", "password-123")
+
+	if _, _, _, err := beginAndCallback(t, e, prov, "google"); !errors.Is(err, ErrOAuthLinkingDenied) {
+		t.Fatalf("callback err=%v, want ErrOAuthLinkingDenied", err)
+	}
+	if e.fake.sessionCount() != 0 {
+		t.Fatal("no session on denied linking")
+	}
+}
+
+func TestOAuthFacebookNotTrustedForLinking(t *testing.T) {
+	clock := &testClock{t: time.Unix(1_700_000_000, 0).UTC()}
+	prov := newPlainProvider(t, clock.Now)
+	prov.email = "local3@example.com"
+	prov.emailVerified = true // facebook claim говорит verified — всё равно нельзя
+	e := oauthEnv(t, prov, clock)
+	e.registerConfirmed(t, "local3@example.com", "password-123")
+
+	if _, _, _, err := beginAndCallback(t, e, prov, "facebook"); !errors.Is(err, ErrOAuthLinkingDenied) {
+		t.Fatalf("callback err=%v, want ErrOAuthLinkingDenied", err)
+	}
+	if len(e.fake.links) != 0 || e.fake.sessionCount() != 0 {
+		t.Fatal("facebook linking must not write link/session")
+	}
+}
+
+func TestOAuthFacebookNewAccountUnverified(t *testing.T) {
+	clock := &testClock{t: time.Unix(1_700_000_000, 0).UTC()}
+	prov := newPlainProvider(t, clock.Now)
+	e := oauthEnv(t, prov, clock)
+
+	res, _, _, err := beginAndCallback(t, e, prov, "facebook")
+	if err != nil {
+		t.Fatalf("callback: %v", err)
+	}
+	if res.Status != LoginSuccess {
+		t.Fatalf("result: %+v", res)
+	}
+	stored, ok := e.fake.userByEmailDirect("fbuser@example.com")
+	if !ok {
+		t.Fatal("facebook new account must be created")
+	}
+	if stored.EmailVerified {
+		t.Error("facebook email must not mark local verified on new account")
+	}
+}
+
+func TestOAuthStateCookieCSRFAndTamper(t *testing.T) {
+	key := testRSAKey(t)
+	clock := &testClock{t: time.Unix(1_700_000_000, 0).UTC()}
+	prov := newFakeProvider(t, key, clock.Now)
+	e := oauthEnv(t, prov, clock)
+	ctx := context.Background()
+
+	// Атрибуты cookie.
+	c := NewOAuthStateCookie("value", 10*time.Minute)
+	if !strings.HasPrefix(c.Name, "__Host-") || !c.HttpOnly || !c.Secure || c.SameSite != http.SameSiteLaxMode || c.Path != "/" {
+		t.Fatalf("state cookie attrs: %+v", c)
+	}
+
+	_, cookieVal, err := e.svc.BeginOAuthFlow(ctx, "google")
+	if err != nil {
+		t.Fatalf("begin: %v", err)
+	}
+	payload, err := e.svc.decryptState(cookieVal)
+	if err != nil {
+		t.Fatalf("decrypt: %v", err)
+	}
+	prov.setExpectedNonce(payload.Nonce)
+
+	// Чужой state (login-CSRF): провайдер не дёргаем.
+	if _, err := e.svc.HandleOAuthCallback(ctx, "google", "good-code", "attacker-state", cookieVal); !errors.Is(err, ErrOAuthStateInvalid) {
+		t.Errorf("wrong state: %v, want ErrOAuthStateInvalid", err)
+	}
+	if th, _ := prov.hits(); th != 0 {
+		t.Errorf("token endpoint hits = %d, want 0 on state mismatch", th)
+	}
+
+	// Подделанная cookie: первый символ base64url всегда 'A' (version=1),
+	// поэтому меняем символ в середине.
+	tb := []byte(cookieVal)
+	mid := len(tb) / 2
+	if tb[mid] == 'A' {
+		tb[mid] = 'B'
+	} else {
+		tb[mid] = 'A'
+	}
+	tampered := string(tb)
+	if _, err := e.svc.HandleOAuthCallback(ctx, "google", "good-code", payload.State, tampered); !errors.Is(err, ErrOAuthStateInvalid) {
+		t.Errorf("tampered cookie: %v, want ErrOAuthStateInvalid", err)
+	}
+	if th, _ := prov.hits(); th != 0 {
+		t.Errorf("token endpoint hits = %d, want 0 on tampered cookie", th)
+	}
+
+	// Истёкшая cookie (TTL 10 мин, сдвигаем часы).
+	clock.Advance(11 * time.Minute)
+	if _, err := e.svc.HandleOAuthCallback(ctx, "google", "good-code", payload.State, cookieVal); !errors.Is(err, ErrOAuthStateInvalid) {
+		t.Errorf("expired cookie: %v, want ErrOAuthStateInvalid", err)
+	}
+	if th, _ := prov.hits(); th != 0 {
+		t.Errorf("token endpoint hits = %d, want 0 on expired cookie", th)
+	}
+}
+
+func TestOAuthIDTokenValidation(t *testing.T) {
+	key := testRSAKey(t)
+	cases := []struct {
+		name   string
+		mutate func(p *fakeProvider)
+	}{
+		{"nonce mismatch", func(p *fakeProvider) { p.nonceOverride = "wrong-nonce" }},
+		{"expired", func(p *fakeProvider) { p.expOffset = -time.Minute }},
+		{"wrong aud", func(p *fakeProvider) { p.aud = "someone-else" }},
+		{"wrong iss", func(p *fakeProvider) { p.issOverride = "https://evil.example" }},
+		{"bad signature", func(p *fakeProvider) { p.signWithOther = true }},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			clock := &testClock{t: time.Unix(1_700_000_000, 0).UTC()}
+			prov := newFakeProvider(t, key, clock.Now)
+			tc.mutate(prov)
+			e := oauthEnv(t, prov, clock)
+
+			res, _, _, err := beginAndCallback(t, e, prov, "google")
+			if !errors.Is(err, ErrOAuthFailed) {
+				t.Fatalf("err=%v res=%+v, want ErrOAuthFailed", err, res)
+			}
+			if e.fake.sessionCount() != 0 {
+				t.Fatal("no session on id_token validation failure")
+			}
+			if _, ok := e.fake.userByEmailDirect(prov.email); ok {
+				t.Fatal("no user may be created on id_token validation failure")
+			}
+		})
+	}
+}
+
+func TestOAuthTOTPInterruption(t *testing.T) {
+	key := testRSAKey(t)
+	clock := &testClock{t: time.Unix(1_700_000_000, 0).UTC()}
+	prov := newFakeProvider(t, key, clock.Now)
+	prov.email = "totpoauth@example.com"
+	e := oauthEnv(t, prov, clock)
+	local := e.registerConfirmed(t, "totpoauth@example.com", "password-123")
+	secret, _ := enrollTOTP(t, e, local.Sub)
+	clock.Advance(31 * time.Second) // enrollment code уже продвинул timestep
+
+	res, _, _, err := beginAndCallback(t, e, prov, "google")
+	if err != nil {
+		t.Fatalf("callback: %v", err)
+	}
+	if res.Status != LoginTOTPRequired || res.TOTPChallenge == "" || res.SessionToken != "" {
+		t.Fatalf("oauth login must be interrupted by TOTP: %+v", res)
+	}
+	if e.fake.sessionCount() != 0 {
+		t.Fatal("no session before second factor (oauth path)")
+	}
+	code, err := totp.CodeAt(secret, totp.Timestep(clock.Now()))
+	if err != nil {
+		t.Fatalf("code at: %v", err)
+	}
+	done, err := e.svc.CompleteTOTPLogin(context.Background(), res.TOTPChallenge, code)
+	if err != nil {
+		t.Fatalf("complete: %v", err)
+	}
+	if done.Status != LoginSuccess || done.User.UserID != local.ID {
+		t.Fatalf("done: %+v", done)
+	}
+}
+
+func TestOAuthMissingEmailAndNoFederatedStore(t *testing.T) {
+	key := testRSAKey(t)
+	clock := &testClock{t: time.Unix(1_700_000_000, 0).UTC()}
+	prov := newFakeProvider(t, key, clock.Now)
+	prov.email = ""
+	e := oauthEnv(t, prov, clock)
+	// У провайдера userinfo тоже без email — отключаем его в конфиге не нужно:
+	// userinfo фейка отдаёт тот же пустой email.
+	if _, _, _, err := beginAndCallback(t, e, prov, "google"); !errors.Is(err, ErrOAuthEmailRequired) {
+		t.Fatalf("err=%v, want ErrOAuthEmailRequired", err)
+	}
+
+	// Без FederatedIdentityStore callback не работает (документированный гэп wiring).
+	e2 := oauthEnv(t, prov, clock)
+	e2.svc.cfg.Federated = nil
+	if _, _, _, err := beginAndCallback(t, e2, prov, "google"); !errors.Is(err, ErrFederatedStoreUnavailable) {
+		t.Fatalf("err=%v, want ErrFederatedStoreUnavailable", err)
+	}
+}
+
+func TestOAuthUnknownProviderAndBadCodeAndCookieFromRequest(t *testing.T) {
+	key := testRSAKey(t)
+	clock := &testClock{t: time.Unix(1_700_000_000, 0).UTC()}
+	prov := newFakeProvider(t, key, clock.Now)
+	e := oauthEnv(t, prov, clock)
+	ctx := context.Background()
+
+	if _, _, err := e.svc.BeginOAuthFlow(ctx, "nosuch"); !errors.Is(err, ErrOAuthFailed) {
+		t.Errorf("begin unknown provider: %v, want ErrOAuthFailed", err)
+	}
+	if _, err := e.svc.HandleOAuthCallback(ctx, "google", "", "state", "cookie"); !errors.Is(err, ErrOAuthFailed) {
+		t.Errorf("callback empty code: %v, want ErrOAuthFailed", err)
+	}
+
+	// Битый код обмена: state валиден, провайдер отклоняет code.
+	_, cookieVal, err := e.svc.BeginOAuthFlow(ctx, "google")
+	if err != nil {
+		t.Fatalf("begin: %v", err)
+	}
+	payload, err := e.svc.decryptState(cookieVal)
+	if err != nil {
+		t.Fatalf("decrypt: %v", err)
+	}
+	prov.setExpectedNonce(payload.Nonce)
+	if _, err := e.svc.HandleOAuthCallback(ctx, "google", "bad-code", payload.State, cookieVal); !errors.Is(err, ErrOAuthFailed) {
+		t.Errorf("bad code exchange: %v, want ErrOAuthFailed", err)
+	}
+
+	// CookieFromRequest: есть/нет.
+	req := httptest.NewRequest(http.MethodGet, "https://auth.example.com/cb", nil)
+	if got := OAuthStateCookieFromRequest(req); got != "" {
+		t.Errorf("missing cookie: %q, want empty", got)
+	}
+	req.AddCookie(NewOAuthStateCookie("cookie-value-1", time.Minute))
+	if got := OAuthStateCookieFromRequest(req); got != "cookie-value-1" {
+		t.Errorf("cookie from request: %q", got)
+	}
+	// Короткий TTL cookie поднимается минимум до 1 секунды.
+	if c := NewOAuthStateCookie("v", 0); c.MaxAge != 1 {
+		t.Errorf("cookie maxage floor: %d, want 1", c.MaxAge)
+	}
+}
+
+// aud массивом (OIDC стандарт) принимается.
+func TestOAuthIDTokenAudienceArray(t *testing.T) {
+	key := testRSAKey(t)
+	clock := &testClock{t: time.Unix(1_700_000_000, 0).UTC()}
+	prov := newFakeProvider(t, key, clock.Now)
+	prov.audList = true
+	e := oauthEnv(t, prov, clock)
+	res, _, _, err := beginAndCallback(t, e, prov, "google")
+	if err != nil {
+		t.Fatalf("callback with aud array: %v", err)
+	}
+	if res.Status != LoginSuccess {
+		t.Fatalf("result: %+v", res)
+	}
+}

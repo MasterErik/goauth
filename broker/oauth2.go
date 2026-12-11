@@ -1,0 +1,633 @@
+package broker
+
+import (
+	"context"
+	stdcrypto "crypto"
+	"crypto/rsa"
+	"crypto/sha256"
+	"crypto/subtle"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"math/big"
+	"net/http"
+	"strings"
+	"time"
+
+	"golang.org/x/oauth2"
+
+	"goauth/internal/crypto"
+	"goauth/store"
+)
+
+// External OAuth2/OIDC: authorize/code + PKCE S256, state в зашифрованной
+// __Host-cookie (не в БД), проверка upstream id_token (подпись по JWKS,
+// iss/aud/exp/nonce) для OIDC-провайдеров и строгая линковка:
+// только локальный email_verified AND доверенный провайдер с
+// email_verified=true; Facebook-email для линковки не доверяем никогда.
+
+// OAuthStateCookieName — имя зашифрованной state-cookie (__Host- префикс
+// требует Secure, Path=/ и отсутствия Domain — см. NewOAuthStateCookie).
+const OAuthStateCookieName = "__Host-goauth-oauth-state"
+
+// OAuthProvider — upstream-провайдер. Для OIDC (OIDC=true) обязательны
+// Issuer и получение подписанного id_token (JWKS по JWKSURL или
+// Issuer+"/.well-known/jwks.json"); для plain OAuth2 (facebook и т.п.)
+// идентичность берётся из UserInfoURL ответа с access token.
+type OAuthProvider struct {
+	ClientID     string
+	ClientSecret string
+	RedirectURL  string
+	AuthURL      string
+	TokenURL     string
+	Issuer       string // ожидаемый iss id_token (OIDC)
+	UserInfoURL  string
+	JWKSURL      string
+	Scopes       []string
+	OIDC         bool
+	// TrustEmailForLinking разрешает линковку по подтверждённому email
+	// провайдера. Для провайдера с id "facebook" игнорируется (false).
+	TrustEmailForLinking bool
+}
+
+// FederatedIdentityStore — потребительский интерфейс линковки, объявлен
+// у потребителя (broker). Postgres-реализации на HEAD этапов 2-3 нет:
+// этап 6 (cmd/server wiring) должен поставить реализацию поверх
+// auth.federated_identities, иначе OAuth-callback вернёт
+// ErrFederatedStoreUnavailable.
+type FederatedIdentityStore interface {
+	// UserByFederatedIdentity возвращает локального пользователя,
+	// привязанного к (provider, subject); ErrNotFound, если привязки нет.
+	UserByFederatedIdentity(ctx context.Context, provider, subject string) (store.User, error)
+	// LinkFederatedIdentity привязывает (provider, subject) к userID.
+	// Повторная привязка той же пары к тому же пользователю — успех;
+	// к другому — ошибка хранилища.
+	LinkFederatedIdentity(ctx context.Context, userID int64, provider, subject string) error
+}
+
+func (s *AuthService) provider(id string) (OAuthProvider, error) {
+	p, ok := s.cfg.Providers[id]
+	if !ok {
+		return OAuthProvider{}, fmt.Errorf("%w: %w: unknown provider %q", ErrOAuthFailed, ErrInvalidConfig, id)
+	}
+	if p.AuthURL == "" || p.TokenURL == "" || p.ClientID == "" {
+		return OAuthProvider{}, fmt.Errorf("%w: provider %q misconfigured", ErrOAuthFailed, id)
+	}
+	return p, nil
+}
+
+func (s *AuthService) oauthConfig(p OAuthProvider) oauth2.Config {
+	return oauth2.Config{
+		ClientID:     p.ClientID,
+		ClientSecret: p.ClientSecret,
+		RedirectURL:  p.RedirectURL,
+		Scopes:       p.Scopes,
+		Endpoint:     oauth2.Endpoint{AuthURL: p.AuthURL, TokenURL: p.TokenURL},
+	}
+}
+
+// oauthStatePayload — содержимое зашифрованной state-cookie.
+type oauthStatePayload struct {
+	State    string `json:"state"`
+	Nonce    string `json:"nonce"`
+	Verifier string `json:"verifier"`
+	Provider string `json:"provider"`
+	Exp      int64  `json:"exp"` // unix seconds
+}
+
+// NewOAuthStateCookie собирает __Host-cookie с обязательными атрибутами.
+func NewOAuthStateCookie(value string, maxAge time.Duration) *http.Cookie {
+	maxAgeSec := int(maxAge / time.Second)
+	if maxAgeSec < 1 {
+		maxAgeSec = 1
+	}
+	return &http.Cookie{
+		Name:     OAuthStateCookieName,
+		Value:    value,
+		Path:     "/",
+		HttpOnly: true,
+		Secure:   true,
+		SameSite: http.SameSiteLaxMode,
+		MaxAge:   maxAgeSec,
+	}
+}
+
+func (s *AuthService) encryptState(payload oauthStatePayload) (string, error) {
+	raw, err := json.Marshal(payload)
+	if err != nil {
+		return "", fmt.Errorf("broker: marshal oauth state: %w", err)
+	}
+	aad, err := crypto.NewPurposeAAD(crypto.PurposeStateCookie)
+	if err != nil {
+		return "", err
+	}
+	enc, err := s.cfg.Keyring.Encrypt(crypto.PurposeStateCookie, aad, raw)
+	if err != nil {
+		return "", fmt.Errorf("broker: encrypt oauth state: %w", err)
+	}
+	return base64.RawURLEncoding.EncodeToString(enc), nil
+}
+
+func (s *AuthService) decryptState(value string) (oauthStatePayload, error) {
+	enc, err := base64.RawURLEncoding.DecodeString(strings.TrimSpace(value))
+	if err != nil {
+		return oauthStatePayload{}, fmt.Errorf("%w: bad encoding", ErrOAuthStateInvalid)
+	}
+	aad, err := crypto.NewPurposeAAD(crypto.PurposeStateCookie)
+	if err != nil {
+		return oauthStatePayload{}, err
+	}
+	pt, err := s.cfg.Keyring.Decrypt(crypto.PurposeStateCookie, aad, enc)
+	if err != nil {
+		return oauthStatePayload{}, fmt.Errorf("%w: %w", ErrOAuthStateInvalid, err)
+	}
+	var payload oauthStatePayload
+	if err := json.Unmarshal(pt, &payload); err != nil {
+		return oauthStatePayload{}, fmt.Errorf("%w: bad payload", ErrOAuthStateInvalid)
+	}
+	if payload.State == "" || payload.Verifier == "" || payload.Provider == "" {
+		return oauthStatePayload{}, fmt.Errorf("%w: incomplete payload", ErrOAuthStateInvalid)
+	}
+	if s.now().Unix() > payload.Exp {
+		return oauthStatePayload{}, fmt.Errorf("%w: expired", ErrOAuthStateInvalid)
+	}
+	return payload, nil
+}
+
+// BeginOAuthFlow стартует authorize-флоу: генерирует state/nonce/PKCE
+// verifier, шифрует их в state-cookie значение и возвращает URL редиректа
+// провайдеру. Cookie ставит HTTP-слой через NewOAuthStateCookie.
+func (s *AuthService) BeginOAuthFlow(_ context.Context, providerID string) (authURL, stateCookieValue string, err error) {
+	p, err := s.provider(providerID)
+	if err != nil {
+		return "", "", err
+	}
+	state, err := crypto.RandomToken(32)
+	if err != nil {
+		return "", "", fmt.Errorf("broker: oauth state: %w", err)
+	}
+	nonce, err := crypto.RandomToken(32)
+	if err != nil {
+		return "", "", fmt.Errorf("broker: oauth nonce: %w", err)
+	}
+	verifier := oauth2.GenerateVerifier()
+	payload := oauthStatePayload{
+		State: state, Nonce: nonce, Verifier: verifier, Provider: providerID,
+		Exp: s.now().Add(s.cfg.StateCookieTTL).Unix(),
+	}
+	cookieValue, err := s.encryptState(payload)
+	if err != nil {
+		return "", "", err
+	}
+	cfg := s.oauthConfig(p)
+	u := cfg.AuthCodeURL(state,
+		oauth2.S256ChallengeOption(verifier),
+		oauth2.SetAuthURLParam("nonce", nonce),
+	)
+	return u, cookieValue, nil
+}
+
+// upstreamClaims — email/subject у провайдера (id_token и/или userinfo).
+type upstreamClaims struct {
+	Subject       string
+	Email         string // нормализованный, может быть пуст
+	EmailVerified bool
+}
+
+// flexibleBool принимает true/false и "true"/"false" (Google отдаёт bool,
+// часть провайдеров — строку).
+type flexibleBool bool
+
+func (b *flexibleBool) UnmarshalJSON(data []byte) error {
+	s := strings.Trim(string(data), `"`)
+	switch strings.ToLower(s) {
+	case "true":
+		*b = true
+	case "false":
+		*b = false
+	default:
+		return fmt.Errorf("bad bool %q", string(data))
+	}
+	return nil
+}
+
+// audience принимает строку или массив строк (стандарт OIDC).
+type audience []string
+
+func (a *audience) UnmarshalJSON(data []byte) error {
+	var single string
+	if err := json.Unmarshal(data, &single); err == nil {
+		*a = []string{single}
+		return nil
+	}
+	var many []string
+	if err := json.Unmarshal(data, &many); err != nil {
+		return err
+	}
+	*a = many
+	return nil
+}
+
+type idTokenClaims struct {
+	Issuer        string       `json:"iss"`
+	Audience      audience     `json:"aud"`
+	Subject       string       `json:"sub"`
+	Email         string       `json:"email"`
+	EmailVerified flexibleBool `json:"email_verified"`
+	Nonce         string       `json:"nonce"`
+	ExpiresAt     int64        `json:"exp"`
+	IssuedAt      int64        `json:"iat"`
+}
+
+type userInfoClaims struct {
+	Subject       string       `json:"sub"`
+	ID            string       `json:"id"` // facebook-style subject
+	Email         string       `json:"email"`
+	EmailVerified flexibleBool `json:"email_verified"`
+}
+
+func (c userInfoClaims) subject() string {
+	if c.Subject != "" {
+		return c.Subject
+	}
+	return c.ID
+}
+
+func (s *AuthService) httpClient(ctx context.Context) *http.Client {
+	if s.cfg.HTTPClient != nil {
+		return s.cfg.HTTPClient
+	}
+	return http.DefaultClient
+}
+
+func (s *AuthService) exchangeCtx(ctx context.Context) context.Context {
+	if s.cfg.HTTPClient != nil {
+		return context.WithValue(ctx, oauth2.HTTPClient, s.cfg.HTTPClient)
+	}
+	return ctx
+}
+
+func constantTimeStringEqual(a, b string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	return subtle.ConstantTimeCompare([]byte(a), []byte(b)) == 1
+}
+
+// HandleOAuthCallback завершает authorize-флоу:
+//  1. state-cookie расшифровывается и сверяется constant-time с state из
+//     callback (login-CSRF); при несовпадении провайдер даже не дёргается;
+//  2. code обменивается с PKCE verifier из cookie;
+//  3. OIDC: id_token проверяется по JWKS (RS256, kid) + iss/aud/exp/nonce;
+//     plain OAuth2: идентичность из userinfo;
+//  4. строгая линковка (см. resolveFederatedLogin) + 2FA-прерывание.
+func (s *AuthService) HandleOAuthCallback(ctx context.Context, providerID, code, stateParam, stateCookieValue string) (LoginResult, error) {
+	p, err := s.provider(providerID)
+	if err != nil {
+		return LoginResult{}, err
+	}
+	if strings.TrimSpace(code) == "" {
+		return LoginResult{}, fmt.Errorf("%w: missing code", ErrOAuthFailed)
+	}
+	if stateCookieValue == "" {
+		return LoginResult{}, fmt.Errorf("%w: missing state cookie", ErrOAuthStateInvalid)
+	}
+	payload, err := s.decryptState(stateCookieValue)
+	if err != nil {
+		return LoginResult{}, err
+	}
+	if payload.Provider != providerID || !constantTimeStringEqual(payload.State, stateParam) {
+		return LoginResult{}, fmt.Errorf("%w: state mismatch", ErrOAuthStateInvalid)
+	}
+	cfg := s.oauthConfig(p)
+	token, err := cfg.Exchange(s.exchangeCtx(ctx), code, oauth2.VerifierOption(payload.Verifier))
+	if err != nil {
+		return LoginResult{}, fmt.Errorf("%w: token exchange: %w", ErrOAuthFailed, err)
+	}
+	claims, err := s.upstreamIdentity(ctx, providerID, p, token, payload.Nonce)
+	if err != nil {
+		return LoginResult{}, err
+	}
+	return s.resolveFederatedLogin(ctx, providerID, p, claims)
+}
+
+func (s *AuthService) upstreamIdentity(ctx context.Context, providerID string, p OAuthProvider, token *oauth2.Token, expectedNonce string) (upstreamClaims, error) {
+	var claims upstreamClaims
+	if p.OIDC {
+		rawID, _ := token.Extra("id_token").(string)
+		if rawID == "" {
+			return upstreamClaims{}, fmt.Errorf("%w: missing id_token", ErrOAuthFailed)
+		}
+		idc, err := s.verifyIDToken(ctx, p, rawID, expectedNonce)
+		if err != nil {
+			return upstreamClaims{}, err
+		}
+		claims.Subject = idc.Subject
+		claims.Email = idc.Email
+		claims.EmailVerified = bool(idc.EmailVerified)
+		if p.UserInfoURL != "" {
+			// Userinfo с access token: сверяем subject, дозаполняем email.
+			ui, err := s.fetchUserInfo(ctx, p, token)
+			if err != nil {
+				return upstreamClaims{}, err
+			}
+			if ui.subject() != "" && claims.Subject != "" && ui.subject() != claims.Subject {
+				return upstreamClaims{}, fmt.Errorf("%w: userinfo sub mismatch", ErrOAuthFailed)
+			}
+			if claims.Email == "" {
+				claims.Email = ui.Email
+				claims.EmailVerified = bool(ui.EmailVerified)
+			}
+		}
+	} else {
+		if p.UserInfoURL == "" {
+			return upstreamClaims{}, fmt.Errorf("%w: provider %q has no userinfo URL", ErrOAuthFailed, providerID)
+		}
+		ui, err := s.fetchUserInfo(ctx, p, token)
+		if err != nil {
+			return upstreamClaims{}, err
+		}
+		claims.Subject = ui.subject()
+		claims.Email = ui.Email
+		claims.EmailVerified = bool(ui.EmailVerified)
+	}
+	if claims.Subject == "" {
+		return upstreamClaims{}, fmt.Errorf("%w: empty subject", ErrOAuthFailed)
+	}
+	if claims.Email != "" {
+		normalized, err := NormalizeEmail(claims.Email)
+		if err != nil {
+			// Провайдер отдал странный email: без него линковка/создание
+			// невозможны (returned-user путь по subject от email не зависит).
+			claims.Email = ""
+			claims.EmailVerified = false
+		} else {
+			claims.Email = normalized
+		}
+	}
+	return claims, nil
+}
+
+func (s *AuthService) fetchUserInfo(ctx context.Context, p OAuthProvider, token *oauth2.Token) (userInfoClaims, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, p.UserInfoURL, nil)
+	if err != nil {
+		return userInfoClaims{}, fmt.Errorf("%w: userinfo request: %w", ErrOAuthFailed, err)
+	}
+	token.SetAuthHeader(req)
+	resp, err := s.httpClient(ctx).Do(req)
+	if err != nil {
+		return userInfoClaims{}, fmt.Errorf("%w: userinfo: %w", ErrOAuthFailed, err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode != http.StatusOK {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		return userInfoClaims{}, fmt.Errorf("%w: userinfo status %d", ErrOAuthFailed, resp.StatusCode)
+	}
+	var ui userInfoClaims
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 64<<10)).Decode(&ui); err != nil {
+		return userInfoClaims{}, fmt.Errorf("%w: userinfo decode: %w", ErrOAuthFailed, err)
+	}
+	return ui, nil
+}
+
+// --- Проверка id_token (stdlib RSA/JWKS, без публичных крипто-примитивов
+// в broker: публичная поверхность пакета — только broker-логика, проверка
+// подписи upstream не является выпуском/хранением наших ключей). ----------
+
+type jwksDocument struct {
+	Keys []jwkKey `json:"keys"`
+}
+
+type jwkKey struct {
+	KID string `json:"kid"`
+	Kty string `json:"kty"`
+	N   string `json:"n"`
+	E   string `json:"e"`
+}
+
+func (s *AuthService) verifyIDToken(ctx context.Context, p OAuthProvider, raw string, expectedNonce string) (idTokenClaims, error) {
+	fail := func(format string, args ...any) (idTokenClaims, error) {
+		return idTokenClaims{}, fmt.Errorf("%w: id_token: %s", ErrOAuthFailed, fmt.Sprintf(format, args...))
+	}
+	// Заголовок/полезная нагрузка без доверия до проверки подписи.
+	parts := strings.Split(raw, ".")
+	if len(parts) != 3 {
+		return fail("malformed jwt")
+	}
+	headerRaw, err := base64.RawURLEncoding.DecodeString(parts[0])
+	if err != nil {
+		return fail("bad header encoding")
+	}
+	var header struct {
+		Alg string `json:"alg"`
+		KID string `json:"kid"`
+	}
+	if err := json.Unmarshal(headerRaw, &header); err != nil {
+		return fail("bad header")
+	}
+	if header.Alg != "RS256" {
+		return fail("unexpected alg %q (pinned RS256)", header.Alg)
+	}
+	if header.KID == "" {
+		return fail("missing kid")
+	}
+	sig, err := base64.RawURLEncoding.DecodeString(parts[2])
+	if err != nil {
+		return fail("bad signature encoding")
+	}
+	pub, err := s.publicKeyForKID(ctx, p, header.KID)
+	if err != nil {
+		return idTokenClaims{}, err
+	}
+	sum := sha256.Sum256([]byte(parts[0] + "." + parts[1]))
+	if err := rsa.VerifyPKCS1v15(pub, stdcrypto.SHA256, sum[:], sig); err != nil {
+		return fail("signature verify: %v", err)
+	}
+	claimsRaw, err := base64.RawURLEncoding.DecodeString(parts[1])
+	if err != nil {
+		return fail("bad claims encoding")
+	}
+	var claims idTokenClaims
+	if err := json.Unmarshal(claimsRaw, &claims); err != nil {
+		return fail("bad claims")
+	}
+	if p.Issuer != "" && claims.Issuer != p.Issuer {
+		return fail("iss mismatch")
+	}
+	audOK := false
+	for _, a := range claims.Audience {
+		if a == p.ClientID {
+			audOK = true
+		}
+	}
+	if !audOK {
+		return fail("aud mismatch")
+	}
+	if claims.ExpiresAt <= s.now().Unix() {
+		return fail("expired")
+	}
+	if claims.IssuedAt > s.now().Unix()+60 {
+		return fail("iat in the future")
+	}
+	if !constantTimeStringEqual(claims.Nonce, expectedNonce) {
+		return fail("nonce mismatch")
+	}
+	if claims.Subject == "" {
+		return fail("empty sub")
+	}
+	return claims, nil
+}
+
+func (s *AuthService) publicKeyForKID(ctx context.Context, p OAuthProvider, kid string) (*rsa.PublicKey, error) {
+	jwksURL := p.JWKSURL
+	if jwksURL == "" && p.Issuer != "" {
+		jwksURL = strings.TrimRight(p.Issuer, "/") + "/.well-known/jwks.json"
+	}
+	if jwksURL == "" {
+		return nil, fmt.Errorf("%w: no JWKS URL for provider", ErrOAuthFailed)
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, jwksURL, nil)
+	if err != nil {
+		return nil, fmt.Errorf("%w: jwks request: %w", ErrOAuthFailed, err)
+	}
+	resp, err := s.httpClient(ctx).Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("%w: jwks: %w", ErrOAuthFailed, err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("%w: jwks status %d", ErrOAuthFailed, resp.StatusCode)
+	}
+	var doc jwksDocument
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 256<<10)).Decode(&doc); err != nil {
+		return nil, fmt.Errorf("%w: jwks decode: %w", ErrOAuthFailed, err)
+	}
+	for _, k := range doc.Keys {
+		if k.KID != kid || k.Kty != "RSA" {
+			continue
+		}
+		nBytes, err := base64.RawURLEncoding.DecodeString(k.N)
+		if err != nil {
+			continue
+		}
+		eBytes, err := base64.RawURLEncoding.DecodeString(k.E)
+		if err != nil {
+			continue
+		}
+		e := 0
+		for _, b := range eBytes {
+			e = e<<8 | int(b)
+		}
+		if e == 0 {
+			continue
+		}
+		return &rsa.PublicKey{N: new(big.Int).SetBytes(nBytes), E: e}, nil
+	}
+	return nil, fmt.Errorf("%w: kid %q not in JWKS", ErrOAuthFailed, kid)
+}
+
+// --- Строгая линковка ------------------------------------------------------
+
+// trustedForLinking: провайдер разрешён конфигом И это не facebook.
+// Facebook email для линковки не доверяем никогда (plain OAuth2, email
+// может быть неподтверждённым/чужим) — только новый аккаунт.
+func trustedForLinking(providerID string, p OAuthProvider) bool {
+	if providerID == "facebook" {
+		return false
+	}
+	return p.TrustEmailForLinking
+}
+
+// resolveFederatedLogin — матрица линковки:
+//
+//  1. привязка (provider,subject) уже есть -> тот пользователь (email не нужен);
+//  2. нет привязки, email есть и локальный пользователь существует:
+//     линковка только при local.EmailVerified && providerVerified &&
+//     trustedForLinking; иначе ErrOAuthLinkingDenied (pre-hijacking);
+//  3. нет привязки и нет локального: новый аккаунт (email обязателен),
+//     email_verified локально := providerVerified && trustedForLinking.
+//
+// Во всех успешных ветках — finishLogin (2FA-прерывание при включённом TOTP).
+func (s *AuthService) resolveFederatedLogin(ctx context.Context, providerID string, p OAuthProvider, claims upstreamClaims) (LoginResult, error) {
+	if s.cfg.Federated == nil {
+		return LoginResult{}, ErrFederatedStoreUnavailable
+	}
+	if u, err := s.cfg.Federated.UserByFederatedIdentity(ctx, providerID, claims.Subject); err == nil {
+		return s.finishLogin(ctx, authUserFromStore(u))
+	} else if !errors.Is(err, store.ErrNotFound) {
+		return LoginResult{}, fmt.Errorf("broker: federated lookup: %w", err)
+	}
+
+	trusted := trustedForLinking(providerID, p)
+	if claims.Email != "" {
+		if local, err := s.cfg.Users.UserByEmail(ctx, claims.Email); err == nil {
+			if !local.EmailVerified || !claims.EmailVerified || !trusted {
+				return LoginResult{}, fmt.Errorf("%w: local_verified=%v provider_verified=%v trusted=%v",
+					ErrOAuthLinkingDenied, local.EmailVerified, claims.EmailVerified, trusted)
+			}
+			if err := s.cfg.Federated.LinkFederatedIdentity(ctx, local.ID, providerID, claims.Subject); err != nil {
+				return LoginResult{}, fmt.Errorf("broker: link federated identity: %w", err)
+			}
+			return s.finishLogin(ctx, authUserFromStore(local))
+		} else if !errors.Is(err, store.ErrNotFound) {
+			return LoginResult{}, fmt.Errorf("broker: lookup local user: %w", err)
+		}
+	}
+
+	// Новый аккаунт: email обязателен (CreateUser требует email_normalized;
+	// federated-only без email store на HEAD не умеет).
+	if claims.Email == "" {
+		return LoginResult{}, ErrOAuthEmailRequired
+	}
+	// Placeholder-пароль: случайный секрет, хэшируется и выбрасывается —
+	// парольный логин для OAuth-созданного аккаунта недоступен, пока
+	// пользователь не задаст пароль через reset (подтверждает ящик).
+	placeholder, err := crypto.RandomToken(32)
+	if err != nil {
+		return LoginResult{}, fmt.Errorf("broker: oauth placeholder password: %w", err)
+	}
+	phc, err := s.hasher.Hash(ctx, placeholder)
+	if err != nil {
+		return LoginResult{}, fmt.Errorf("broker: oauth placeholder password: %w", err)
+	}
+	user, err := s.cfg.Users.CreateUser(ctx, store.NewUser{EmailNormalized: claims.Email, PasswordHash: phc})
+	if err != nil {
+		if errors.Is(err, store.ErrEmailExists) {
+			// Гонка создания: перепроверяем линковку однократно.
+			if local, lerr := s.cfg.Users.UserByEmail(ctx, claims.Email); lerr == nil {
+				if !local.EmailVerified || !claims.EmailVerified || !trusted {
+					return LoginResult{}, fmt.Errorf("%w: race recheck denied", ErrOAuthLinkingDenied)
+				}
+				if lerr := s.cfg.Federated.LinkFederatedIdentity(ctx, local.ID, providerID, claims.Subject); lerr != nil {
+					return LoginResult{}, fmt.Errorf("broker: link federated identity: %w", lerr)
+				}
+				return s.finishLogin(ctx, authUserFromStore(local))
+			}
+		}
+		return LoginResult{}, fmt.Errorf("broker: create oauth user: %w", err)
+	}
+	// Сначала привязка: при сбое SetEmailVerified повторный callback
+	// пойдёт по returning-user пути, а не упрётся в denied-линковку.
+	if err := s.cfg.Federated.LinkFederatedIdentity(ctx, user.ID, providerID, claims.Subject); err != nil {
+		return LoginResult{}, fmt.Errorf("broker: link federated identity: %w", err)
+	}
+	if claims.EmailVerified && trusted {
+		if err := s.cfg.Users.SetEmailVerified(ctx, user.ID); err != nil {
+			return LoginResult{}, fmt.Errorf("broker: mark oauth email verified: %w", err)
+		}
+		user.EmailVerified = true
+	}
+	return s.finishLogin(ctx, authUserFromStore(user))
+}
+
+// OAuthStateCookieFromRequest достаёт значение state-cookie из запроса
+// (удобство HTTP-слоя этапа 6; пустая строка, если cookie нет).
+func OAuthStateCookieFromRequest(r *http.Request) string {
+	c, err := r.Cookie(OAuthStateCookieName)
+	if err != nil {
+		return ""
+	}
+	return c.Value
+}

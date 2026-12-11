@@ -43,6 +43,8 @@ const (
 	stTOTPSetSecret          = "goauth.user.totpSetSecret"
 	stTOTPEnable             = "goauth.user.totpEnable"
 	stBackupCodeConsume      = "goauth.user.backupCodeConsume"
+	stBackupCodeInsert       = "goauth.user.backupCodeInsert"
+	stBackupCodeDeleteByUser = "goauth.user.backupCodeDeleteByUser"
 	stEmailTokenInsert       = "goauth.user.emailTokenInsert"
 	stEmailTokenConsume      = "goauth.user.emailTokenConsume"
 	stEmailTokenRevokeByUser = "goauth.user.emailTokenRevokeByUser"

@@ -243,4 +243,9 @@ type TotpStore interface {
 	UpdateTOTPLastTimestep(ctx context.Context, userID int64, timestep int64) error
 	SetTOTPSecret(ctx context.Context, userID int64, secretEnc []byte) error
 	EnableTOTP(ctx context.Context, userID int64) error
+	// SetBackupCodeHashes атомарно заменяет весь набор резервных кодов
+	// пользователя: старые строки удаляются, новые хэши вставляются
+	// (добавлено на этапе 4: вставки резервных кодов в этапах 2-3 не было —
+	// только ConsumeBackupCode в EphemeralStore).
+	SetBackupCodeHashes(ctx context.Context, userID int64, hashes [][]byte) error
 }

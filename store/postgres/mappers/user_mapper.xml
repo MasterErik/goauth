@@ -114,6 +114,19 @@
         RETURNING id
     </update>
 
+    <!-- Вставка хэша резервного кода (SetBackupCodeHashes, этап 4). -->
+    <insert id="backupCodeInsert">
+        INSERT INTO auth.totp_backup_codes (user_id, code_hash)
+        VALUES (#{UserID}, #{CodeHash})
+        RETURNING id
+    </insert>
+
+    <!-- Полная замена набора резервных кодов пользователя. -->
+    <delete id="backupCodeDeleteByUser">
+        DELETE FROM auth.totp_backup_codes
+        WHERE user_id = #{UserID}
+    </delete>
+
     <insert id="emailTokenInsert">
         INSERT INTO auth.email_tokens (token_hash, kind, user_id, expires_at)
         VALUES (#{TokenHash}, #{Kind}, #{UserID}, now() + (#{TTLSeconds} * interval '1 second'))

@@ -1,0 +1,191 @@
+package broker
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"strings"
+
+	"goauth/internal/totp"
+	"goauth/store"
+)
+
+// Аккаунтные флоу: сброс пароля, смена пароля, TOTP-enrollment.
+// Наружу — generic-ошибки (см. errors.go); детали только в цепочке.
+
+// RequestPasswordReset всегда возвращает nil снаружи (prelude): неизвестный
+// email, невалидный формат и даже сбой отправки неотличимы для вызывающего.
+// Письмо уходит только существующему активному пользователю с email.
+// Rate limiting — middleware этапа 6.
+func (s *AuthService) RequestPasswordReset(ctx context.Context, email string) error {
+	normalized, err := NormalizeEmail(email)
+	if err != nil {
+		return nil
+	}
+	user, err := s.cfg.Users.UserByEmail(ctx, normalized)
+	if err != nil {
+		return nil
+	}
+	// Ошибку отправки наружу не показываем (generic), но и не теряем молча
+	// для вызывающего со стороны логов: вызывающий логирует факт запроса,
+	// содержимое письма (токен) брокер не логирует никогда.
+	_ = s.sendPasswordReset(ctx, user.ID, normalized)
+	return nil
+}
+
+// ResetPassword по одноразовому токену: новый пароль, email_verified=true
+// (контроль ящика доказан токеном), отзыв всех сессий/семей и pending-2FA.
+// Новый пароль хешируется ДО погашения токена: невалидный пароль токен не сжигает.
+func (s *AuthService) ResetPassword(ctx context.Context, token, newPassword string) error {
+	if strings.TrimSpace(token) == "" {
+		return ErrInvalidToken
+	}
+	phc, err := s.hasher.Hash(ctx, newPassword)
+	if err != nil {
+		if cerr := ctxErr(err); cerr != nil {
+			return fmt.Errorf("broker: reset password: %w", err)
+		}
+		return fmt.Errorf("%w: %w", ErrInvalidPassword, err)
+	}
+	userID, err := s.cfg.EmailTokens.Consume(ctx, kindReset, token)
+	if err != nil {
+		if cerr := ctxErr(err); cerr != nil {
+			return fmt.Errorf("broker: reset password: %w", err)
+		}
+		return fmt.Errorf("%w: %w", ErrInvalidToken, err)
+	}
+	if err := s.cfg.Users.UpdatePasswordHash(ctx, userID, phc); err != nil {
+		return fmt.Errorf("broker: reset password: %w", err)
+	}
+	if err := s.cfg.Users.SetEmailVerified(ctx, userID); err != nil {
+		return fmt.Errorf("broker: reset password: %w", err)
+	}
+	if err := s.revokeAll(ctx, userID); err != nil {
+		return fmt.Errorf("broker: reset password: %w", err)
+	}
+	return nil
+}
+
+// ChangePassword для уже аутентифицированной сессии (principal = sub):
+// текущий пароль обязателен, затем отзыв всех сессий/семей и свежая
+// сессия+семья текущему устройству в LoginResult. Второй фактор не
+// запрашивается: сессия уже прошла 2FA при логине.
+func (s *AuthService) ChangePassword(ctx context.Context, sub, currentPassword, newPassword string) (LoginResult, error) {
+	if strings.TrimSpace(sub) == "" {
+		return LoginResult{}, ErrInvalidCredentials
+	}
+	u, err := s.cfg.Users.UserBySub(ctx, sub)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			_, _ = s.hasher.VerifyDummy(ctx, currentPassword)
+			return LoginResult{}, ErrInvalidCredentials
+		}
+		return LoginResult{}, fmt.Errorf("broker: change password: %w", err)
+	}
+	if u.PasswordHash == nil || *u.PasswordHash == "" {
+		_, _ = s.hasher.VerifyDummy(ctx, currentPassword)
+		return LoginResult{}, ErrInvalidCredentials
+	}
+	ok, err := s.hasher.Verify(ctx, *u.PasswordHash, currentPassword)
+	if err != nil {
+		if cerr := ctxErr(err); cerr != nil {
+			return LoginResult{}, cerr
+		}
+		return LoginResult{}, ErrInvalidCredentials
+	}
+	if !ok {
+		return LoginResult{}, ErrInvalidCredentials
+	}
+	phc, err := s.hasher.Hash(ctx, newPassword)
+	if err != nil {
+		if cerr := ctxErr(err); cerr != nil {
+			return LoginResult{}, fmt.Errorf("broker: change password: %w", err)
+		}
+		return LoginResult{}, fmt.Errorf("%w: %w", ErrInvalidPassword, err)
+	}
+	if err := s.cfg.Users.UpdatePasswordHash(ctx, u.ID, phc); err != nil {
+		return LoginResult{}, fmt.Errorf("broker: change password: %w", err)
+	}
+	if err := s.revokeAll(ctx, u.ID); err != nil {
+		return LoginResult{}, fmt.Errorf("broker: change password: %w", err)
+	}
+	return s.finalizeLogin(ctx, authUserFromStore(u))
+}
+
+// --- TOTP enrollment -------------------------------------------------------
+
+// TOTPEnrollment — pending-секрет для одноразового показа пользователю
+// (otpauth URL рисует QR клиент). Секрет/URL в лог не пишутся никогда.
+type TOTPEnrollment struct {
+	Secret     string
+	OTPAuthURL string
+}
+
+// BeginTOTPEnrollment генерирует pending-секрет, шифрует конвертом
+// (AAD users|totp_secret_enc|<id>, purpose totp) и сохраняет как pending:
+// TotpEnabled остаётся false до подтверждающего кода.
+func (s *AuthService) BeginTOTPEnrollment(ctx context.Context, sub string) (TOTPEnrollment, error) {
+	u, err := s.cfg.Users.UserBySub(ctx, sub)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			return TOTPEnrollment{}, ErrInvalidCredentials
+		}
+		return TOTPEnrollment{}, fmt.Errorf("broker: begin totp enrollment: %w", err)
+	}
+	if u.TotpEnabled {
+		return TOTPEnrollment{}, ErrTOTPAlreadyEnabled
+	}
+	account := sub
+	if u.EmailNormalized != nil && *u.EmailNormalized != "" {
+		account = *u.EmailNormalized
+	}
+	secret, otpauthURL, err := totp.GenerateSecret(s.cfg.TOTPIssuer, account)
+	if err != nil {
+		return TOTPEnrollment{}, fmt.Errorf("broker: begin totp enrollment: %w", err)
+	}
+	enc, err := s.encryptTOTPSecret(u.ID, secret)
+	if err != nil {
+		return TOTPEnrollment{}, fmt.Errorf("broker: begin totp enrollment: %w", err)
+	}
+	if err := s.cfg.Totp.SetTOTPSecret(ctx, u.ID, enc); err != nil {
+		return TOTPEnrollment{}, fmt.Errorf("broker: begin totp enrollment: %w", err)
+	}
+	return TOTPEnrollment{Secret: secret, OTPAuthURL: otpauthURL}, nil
+}
+
+// ConfirmTOTPEnrollment активирует pending-секрет подтверждающим кодом
+// (internal/totp: код одновременно продвигает last_timestep) и возвращает
+// открытые резервные коды один раз; в БД — только хэши (SetBackupCodeHashes).
+// Хэши пишутся ДО активации: если код неверен, TOTP не включён и коды
+// недостижимы (login гейт требует TotpEnabled); если активация упала после
+// записи хэшей, пользователь повторяет подтверждение тем же pending-секретом.
+func (s *AuthService) ConfirmTOTPEnrollment(ctx context.Context, sub, code string) ([]string, error) {
+	u, err := s.cfg.Users.UserBySub(ctx, sub)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			return nil, ErrInvalidCredentials
+		}
+		return nil, fmt.Errorf("broker: confirm totp enrollment: %w", err)
+	}
+	if u.TotpEnabled {
+		return nil, ErrTOTPAlreadyEnabled
+	}
+	secret, err := s.decryptTOTPSecret(u)
+	if err != nil || secret == "" {
+		if err == nil {
+			err = fmt.Errorf("no pending secret")
+		}
+		return nil, fmt.Errorf("%w: %w", ErrTOTPInvalid, err)
+	}
+	plain, hashes, err := totp.GenerateBackupCodes(totp.DefaultBackupCodeCount)
+	if err != nil {
+		return nil, fmt.Errorf("broker: confirm totp enrollment: %w", err)
+	}
+	if err := s.cfg.Totp.SetBackupCodeHashes(ctx, u.ID, hashes); err != nil {
+		return nil, fmt.Errorf("broker: confirm totp enrollment: %w", err)
+	}
+	if err := s.totpSvc.ConfirmEnrollmentAt(ctx, u, secret, code, s.now()); err != nil {
+		return nil, fmt.Errorf("%w: %w", ErrTOTPInvalid, err)
+	}
+	return plain, nil
+}

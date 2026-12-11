@@ -20,6 +20,7 @@ type fakeTotpStore struct {
 	lastStep  int64
 	failures  int
 	locked    *time.Time
+	backup    map[string]bool // заменённый набор хэшей (этап 4)
 
 	failErr       error // если задан — RegisterTOTPFailure падает
 	updateStepErr error
@@ -84,6 +85,17 @@ func (f *fakeTotpStore) EnableTOTP(_ context.Context, _ int64) error {
 		return f.enableErr
 	}
 	f.enabled = true
+	return nil
+}
+
+// SetBackupCodeHashes — этап 4: атомарная замена набора (интерфейс store.TotpStore).
+func (f *fakeTotpStore) SetBackupCodeHashes(_ context.Context, _ int64, hashes [][]byte) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.backup = map[string]bool{}
+	for _, h := range hashes {
+		f.backup[string(h)] = true
+	}
 	return nil
 }
 
