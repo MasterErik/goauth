@@ -1,5 +1,246 @@
-// Package store — driver-free интерфейсы хранилища (UserStore, ClientStore,
-// SessionStore, EphemeralStore, KeyStore, EmailTokenStore) и их модели.
-// Интерфейсы объявляются у потребителя; реализация для PostgreSQL —
-// в store/postgres. Публичный пакет; реализация — этап 2.
+// Package store — driver-free интерфейсы хранилища и их модели.
+// Пакет публичный; зависимостей от драйверов БД (pgx, juice) не имеет —
+// реализация для PostgreSQL живёт в store/postgres. Сигнатуры —
+// контракт из .hermes/plans/goauth/prelude.md.
 package store
+
+import (
+	"context"
+	"crypto/sha256"
+	"errors"
+	"time"
+)
+
+// Доменные sentinel-ошибки: наружу отдаются они, а не тексты драйвера.
+var (
+	// ErrNotFound — запрошенная сущность не найдена (или удалена/погашена).
+	ErrNotFound = errors.New("store: entity not found")
+	// ErrEmailExists — активный пользователь с таким email уже есть.
+	ErrEmailExists = errors.New("store: email already exists")
+	// ErrTokenReuse — повторное использование ротированного refresh-токена;
+	// вызывающая сторона трактует это как компрометацию семьи.
+	ErrTokenReuse = errors.New("store: refresh token reuse detected")
+	// ErrTokenExpired — токен/код истёк.
+	ErrTokenExpired = errors.New("store: token expired")
+	// ErrTOTPReplay — TOTP-код старее последнего использованного шага.
+	ErrTOTPReplay = errors.New("store: totp timestep replay")
+	// ErrNoActiveKey — нет активного ключа подписи.
+	ErrNoActiveKey = errors.New("store: no active signing key")
+)
+
+// HashToken — детерминированное хэширование непрозрачных токенов/кодов
+// (cookie-сессии, auth codes, states, refresh). В БД лежат только хэши,
+// поэтому и выпускающая, и проверяющая сторона используют одну функцию.
+func HashToken(token string) []byte {
+	sum := sha256.Sum256([]byte(token))
+	return sum[:]
+}
+
+// User — строка auth.users. ID — внутренний ключ; наружу отдаётся только Sub.
+type User struct {
+	ID                int64      `column:"id"`
+	Sub               string     `column:"sub"`
+	EmailNormalized   *string    `column:"email_normalized"`
+	EmailVerified     bool       `column:"email_verified"`
+	PasswordHash      *string    `column:"password_hash"`
+	TotpSecretEnc     []byte     `column:"totp_secret_enc"`
+	TotpEnabled       bool       `column:"totp_enabled"`
+	TotpLastTimestep  int64      `column:"totp_last_timestep"`
+	TotpFailedAttemts int        `column:"totp_failed_attempts"`
+	TotpLockedUntil   *time.Time `column:"totp_locked_until"`
+	CreatedAt         time.Time  `column:"created_at"`
+	UpdatedAt         time.Time  `column:"updated_at"`
+	DeletedAt         *time.Time `column:"deleted_at"`
+}
+
+// NewUser — данные для CreateUser. Sub генерирует хранилище.
+type NewUser struct {
+	EmailNormalized string
+	PasswordHash    string // PHC-хэш (argon2id) из internal/crypto
+}
+
+// Client — публичный OIDC-клиент.
+type Client struct {
+	ClientID               string   `column:"client_id"`
+	RedirectURIs           []string `column:"redirect_uris"`
+	PostLogoutRedirectURIs []string `column:"post_logout_redirect_uris"`
+}
+
+// SigningKey — ключ подписи JWT. PrivateKeyEnc — AES-GCM конверт.
+type SigningKey struct {
+	ID            int64     `column:"id"`
+	KID           string    `column:"kid"`
+	Alg           string    `column:"alg"`
+	Status        string    `column:"status"`
+	NotBefore     time.Time `column:"not_before"`
+	ExpiresAt     time.Time `column:"expires_at"`
+	PublicKey     string    `column:"public_key"`
+	PrivateKeyEnc []byte    `column:"private_key_enc"`
+}
+
+// Session — stateful-сессия; в БД только хэш id cookie.
+type Session struct {
+	ID         int64     `column:"id"`
+	Sub        string    `column:"sub"`
+	AuthTime   time.Time `column:"auth_time"`
+	LastSeenAt time.Time `column:"last_seen_at"`
+	ExpiresAt  time.Time `column:"expires_at"`
+}
+
+// NewSession — данные для CreateSession; TokenHash = HashToken(cookie).
+type NewSession struct {
+	TokenHash []byte
+	Sub       string
+	AuthTime  time.Time
+	ExpiresAt time.Time
+}
+
+// AuthCode — одноразовый код авторизации (TTL <= 60s).
+type AuthCode struct {
+	CodeHash            []byte    `column:"code_hash"`
+	ClientID            string    `column:"client_id"`
+	Sub                 string    `column:"sub"`
+	RedirectURI         string    `column:"redirect_uri"`
+	CodeChallenge       *string   `column:"code_challenge"`
+	CodeChallengeMethod *string   `column:"code_challenge_method"`
+	Nonce               *string   `column:"nonce"`
+	Scope               string    `column:"scope"`
+	AuthTime            time.Time `column:"auth_time"`
+	ExpiresAt           time.Time `column:"expires_at"`
+	FamilyID            string    `column:"family_id"`
+}
+
+// NewAuthCode — данные для SaveAuthCode.
+type NewAuthCode struct {
+	CodeHash            []byte
+	ClientID            string
+	Sub                 string
+	RedirectURI         string
+	CodeChallenge       *string
+	CodeChallengeMethod *string
+	Nonce               *string
+	Scope               string
+	AuthTime            time.Time
+	ExpiresAt           time.Time // обязан быть <= AuthTime + 60s (CHECK в БД)
+	FamilyID            string
+}
+
+// EphemeralState — state authorize-флоу (одноразово, короткий TTL).
+type EphemeralState struct {
+	ClientID      string    `column:"client_id"`
+	RedirectURI   string    `column:"redirect_uri"`
+	CodeChallenge *string   `column:"code_challenge"`
+	Nonce         *string   `column:"nonce"`
+	Scope         string    `column:"scope"`
+	ExpiresAt     time.Time `column:"expires_at"`
+}
+
+// NewEphemeralState — данные для SaveEphemeralState.
+type NewEphemeralState struct {
+	StateHash     []byte
+	ClientID      string
+	RedirectURI   string
+	CodeChallenge *string
+	Nonce         *string
+	Scope         string
+	ExpiresAt     time.Time
+}
+
+// RefreshToken — строка auth.refresh_tokens; наружу отдаются только сырые
+// токены, сгенерированные хранилищем, и user_id/family_id.
+type RefreshToken struct {
+	ID           int64      `column:"id"`
+	FamilyID     string     `column:"family_id"`
+	UserID       int64      `column:"user_id"`
+	ExpiresAt    time.Time  `column:"expires_at"`
+	RevokedAt    *time.Time `column:"revoked_at"`
+	ReplacedByID *int64     `column:"replaced_by_id"`
+	GraceUntil   *time.Time `column:"grace_until"`
+}
+
+// UserStore — пользователи. Все методы соблюдают soft-delete семантику:
+// удалённые (deleted_at IS NOT NULL) из выборок исключены.
+type UserStore interface {
+	CreateUser(ctx context.Context, u NewUser) (User, error)               // ErrEmailExists при дубле активного
+	UserByEmail(ctx context.Context, emailNormalized string) (User, error) // ErrNotFound; deleted исключён
+	UserBySub(ctx context.Context, sub string) (User, error)
+	SetEmailVerified(ctx context.Context, userID int64) error
+	UpdatePasswordHash(ctx context.Context, userID int64, phc string) error
+	SoftDeleteUser(ctx context.Context, userID int64) error // + отзыв сессий/семей в одной tx
+}
+
+// ClientStore — публичные клиенты OIDC.
+type ClientStore interface {
+	ClientByID(ctx context.Context, clientID string) (Client, error) // ErrNotFound
+}
+
+// SessionStore — stateful-сессии (cookie), в БД только хэш id.
+type SessionStore interface {
+	CreateSession(ctx context.Context, s NewSession) (Session, error)     // хранит только hash id
+	SessionByTokenHash(ctx context.Context, hash []byte) (Session, error) // ErrNotFound
+	RotateSession(ctx context.Context, oldHash, newHash []byte) error     // ErrNotFound
+	RevokeUserSessions(ctx context.Context, userID int64) error
+}
+
+// EphemeralStore — одноразовые артефакты: auth codes и states authorize-флоу
+// (атомарное погашение, TTL кодов <= 60s), плюс резервные коды TOTP.
+type EphemeralStore interface {
+	SaveAuthCode(ctx context.Context, c NewAuthCode) error
+	ConsumeAuthCode(ctx context.Context, codeHash []byte) (AuthCode, error) // DELETE...RETURNING; ErrNotFound
+	SaveEphemeralState(ctx context.Context, s NewEphemeralState) error
+	ConsumeEphemeralState(ctx context.Context, stateHash []byte) (EphemeralState, error) // ErrNotFound
+	ConsumeBackupCode(ctx context.Context, userID int64, codeHash []byte) error          // одноразово; ErrNotFound
+}
+
+// KeyStore — ключи подписи JWT.
+type KeyStore interface {
+	ActiveSigningKey(ctx context.Context) (SigningKey, error) // ErrNoActiveKey
+}
+
+// EmailTokenKind — вид одноразового email-токена (совпадает с CHECK в БД).
+type EmailTokenKind string
+
+const (
+	KindConfirmEmail  EmailTokenKind = "confirm_email"
+	KindPasswordReset EmailTokenKind = "password_reset"
+)
+
+// EmailTokenStore — одноразовые токены email: подтверждение адреса и сброс пароля.
+type EmailTokenStore interface {
+	Issue(ctx context.Context, userID int64, kind EmailTokenKind) (token string, err error)
+	Consume(ctx context.Context, kind EmailTokenKind, token string) (userID int64, err error) // ErrNotFound
+}
+
+// RefreshStore — ротация refresh-токенов. Сырой токен известен только
+// хранилищу и получившей его стороне; в БД — hash. Ротация и детект reuse
+// выполняются атомарно в одной транзакции: повторное использование
+// ротированного токена после grace-окна отзывает всю семью (ErrTokenReuse).
+type RefreshStore interface {
+	// CreateRefreshFamily создаёт новую семью (один логин) и выдаёт первый токен.
+	CreateRefreshFamily(ctx context.Context, userID int64, ttl time.Duration) (familyID, token string, err error)
+	// RotateRefreshToken атомарно гасит старый токен (grace) и выдаёт новый.
+	// ErrTokenReuse => семья отозвана; ErrNotFound/ErrTokenExpired иначе.
+	RotateRefreshToken(ctx context.Context, oldToken string, ttl, grace time.Duration) (newToken string, userID int64, err error)
+	// RevokeRefreshToken гасит один токен (logout).
+	RevokeRefreshToken(ctx context.Context, token string) error
+	// RevokeUserRefreshTokens отзывает все активные семьи пользователя
+	// (смена/сброс пароля, soft delete).
+	RevokeUserRefreshTokens(ctx context.Context, userID int64) error
+	// CleanupExpired — ленивая чистка: удаляет только expires_at <= now.
+	// Отозванные до expires_at не удаляются (детект reuse).
+	CleanupExpired(ctx context.Context) error
+}
+
+// TotpStore — серверный TOTP-стейт: атомарный счётчик неудач/блокировка,
+// anti-replay по последнему шагу, установка секрета и активация.
+type TotpStore interface {
+	// RegisterTOTPFailure инкрементирует счётчик; при достижении maxAttempts
+	// блокирует до now+lockout. Счётчик не растёт, пока действует блокировка.
+	RegisterTOTPFailure(ctx context.Context, userID int64, maxAttempts int, lockout time.Duration) (locked bool, err error)
+	ClearTOTPFailures(ctx context.Context, userID int64) error
+	// UpdateTOTPLastTimestep продвигает последний использованный шаг;
+	// ErrTOTPReplay, если timestep не больше текущего (anti-replay).
+	UpdateTOTPLastTimestep(ctx context.Context, userID int64, timestep int64) error
+	SetTOTPSecret(ctx context.Context, userID int64, secretEnc []byte) error
+	EnableTOTP(ctx context.Context, userID int64) error
+}

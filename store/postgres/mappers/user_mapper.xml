@@ -1,0 +1,139 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE mapper PUBLIC "-//juice.org//DTD Config 1.0//EN"
+        "https://raw.githubusercontent.com/go-juicedev/juice/refs/heads/main/mapper.dtd">
+<!-- Пользователи, TOTP-стейт, резервные коды и одноразовые email-токены.
+     updated_at обновляется в SQL (триггеров нет, см. db/schema.sql). -->
+<mapper namespace="goauth.user">
+
+    <select id="userBySub">
+        SELECT id, sub, email_normalized, email_verified, password_hash,
+               totp_secret_enc, totp_enabled, totp_last_timestep,
+               totp_failed_attempts, totp_locked_until,
+               created_at, updated_at, deleted_at
+        FROM auth.users
+        WHERE sub = #{Sub}
+    </select>
+
+    <select id="userByEmail">
+        SELECT id, sub, email_normalized, email_verified, password_hash,
+               totp_secret_enc, totp_enabled, totp_last_timestep,
+               totp_failed_attempts, totp_locked_until,
+               created_at, updated_at, deleted_at
+        FROM auth.users
+        WHERE email_normalized = #{Email}
+          AND deleted_at IS NULL
+    </select>
+
+    <select id="userById">
+        SELECT id, sub, email_normalized, email_verified, password_hash,
+               totp_secret_enc, totp_enabled, totp_last_timestep,
+               totp_failed_attempts, totp_locked_until,
+               created_at, updated_at, deleted_at
+        FROM auth.users
+        WHERE id = #{ID}
+    </select>
+
+    <insert id="createUser">
+        INSERT INTO auth.users (sub, email_normalized, password_hash)
+        VALUES (#{Sub}, #{EmailNormalized}, #{PasswordHash})
+        RETURNING id, sub, email_normalized, email_verified, password_hash,
+                  totp_secret_enc, totp_enabled, totp_last_timestep,
+                  totp_failed_attempts, totp_locked_until,
+                  created_at, updated_at, deleted_at
+    </insert>
+
+    <update id="setEmailVerified">
+        UPDATE auth.users
+        SET email_verified = TRUE, updated_at = now()
+        WHERE id = #{ID} AND deleted_at IS NULL
+    </update>
+
+    <update id="updatePasswordHash">
+        UPDATE auth.users
+        SET password_hash = #{PasswordHash}, updated_at = now()
+        WHERE id = #{ID} AND deleted_at IS NULL
+    </update>
+
+    <!-- Soft delete пользователя; сессии/семьи/токены гасит вызывающий код
+         в той же транзакции (sessionDeleteByUser, refreshRevokeByUser). -->
+    <update id="softDeleteUser">
+        UPDATE auth.users
+        SET deleted_at = now(), updated_at = now()
+        WHERE id = #{UserID} AND deleted_at IS NULL
+    </update>
+
+    <!-- TOTP: атомарный инкремент счётчика неудач с блокировкой.
+         Счётчик не растёт, пока действует блокировка. -->
+    <update id="totpRegisterFailure">
+        UPDATE auth.users
+        SET totp_failed_attempts =
+                CASE WHEN totp_locked_until IS NOT NULL AND totp_locked_until > now()
+                     THEN totp_failed_attempts
+                     ELSE totp_failed_attempts + 1 END,
+            totp_locked_until =
+                CASE WHEN (totp_locked_until IS NULL OR totp_locked_until &lt;= now())
+                          AND totp_failed_attempts + 1 &gt;= #{MaxAttempts}
+                     THEN now() + (#{LockoutSeconds} * interval '1 second')
+                     ELSE totp_locked_until END,
+            updated_at = now()
+        WHERE id = #{UserID}
+        RETURNING totp_failed_attempts, totp_locked_until
+    </update>
+
+    <update id="totpClearFailures">
+        UPDATE auth.users
+        SET totp_failed_attempts = 0, totp_locked_until = NULL, updated_at = now()
+        WHERE id = #{UserID}
+    </update>
+
+    <!-- Anti-replay: шаг продвигается только вперёд. -->
+    <update id="totpUpdateLastTimestep">
+        UPDATE auth.users
+        SET totp_last_timestep = #{Timestep}, updated_at = now()
+        WHERE id = #{UserID} AND totp_last_timestep &lt; #{Timestep}
+        RETURNING id
+    </update>
+
+    <update id="totpSetSecret">
+        UPDATE auth.users
+        SET totp_secret_enc = #{SecretEnc}, updated_at = now()
+        WHERE id = #{UserID}
+    </update>
+
+    <update id="totpEnable">
+        UPDATE auth.users
+        SET totp_enabled = TRUE, updated_at = now()
+        WHERE id = #{UserID}
+    </update>
+
+    <!-- Резервный код: одноразовое погашение только у неиспользованной строки. -->
+    <update id="backupCodeConsume">
+        UPDATE auth.totp_backup_codes
+        SET used_at = now(), updated_at = now()
+        WHERE user_id = #{UserID} AND code_hash = #{CodeHash} AND used_at IS NULL
+        RETURNING id
+    </update>
+
+    <insert id="emailTokenInsert">
+        INSERT INTO auth.email_tokens (token_hash, kind, user_id, expires_at)
+        VALUES (#{TokenHash}, #{Kind}, #{UserID}, now() + (#{TTLSeconds} * interval '1 second'))
+        RETURNING id
+    </insert>
+
+    <!-- Одноразовое погашение: только неиспользованный и живой токен. -->
+    <update id="emailTokenConsume">
+        UPDATE auth.email_tokens
+        SET used_at = now(), updated_at = now()
+        WHERE token_hash = #{TokenHash} AND kind = #{Kind}
+          AND used_at IS NULL AND expires_at > now()
+        RETURNING user_id
+    </update>
+
+    <!-- Отзыв всех живых email-токенов пользователя (soft delete). -->
+    <update id="emailTokenRevokeByUser">
+        UPDATE auth.email_tokens
+        SET used_at = now(), updated_at = now()
+        WHERE user_id = #{UserID} AND used_at IS NULL
+    </update>
+
+</mapper>

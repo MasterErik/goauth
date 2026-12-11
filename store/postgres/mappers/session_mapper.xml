@@ -1,0 +1,81 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE mapper PUBLIC "-//juice.org//DTD Config 1.0//EN"
+        "https://raw.githubusercontent.com/go-juicedev/juice/refs/heads/main/mapper.dtd">
+<!-- Stateful-сессии и refresh-токены: в БД только хэши, ротация по family_id
+     в одной транзакции; отозванные строки живут до expires_at. -->
+<mapper namespace="goauth.session">
+
+    <insert id="sessionInsert">
+        INSERT INTO auth.sessions (id_hash, sub, auth_time, expires_at)
+        VALUES (#{TokenHash}, #{Sub}, #{AuthTime}, #{ExpiresAt})
+        RETURNING id, sub, auth_time, last_seen_at, expires_at
+    </insert>
+
+    <select id="sessionByTokenHash">
+        SELECT id, sub, auth_time, last_seen_at, expires_at
+        FROM auth.sessions
+        WHERE id_hash = #{Hash} AND expires_at > now()
+    </select>
+
+    <update id="sessionRotate">
+        UPDATE auth.sessions
+        SET id_hash = #{NewHash}, last_seen_at = now(), updated_at = now()
+        WHERE id_hash = #{OldHash}
+        RETURNING id
+    </update>
+
+    <!-- Отзыв всех сессий пользователя (по sub, как в FK). -->
+    <delete id="sessionDeleteByUser">
+        DELETE FROM auth.sessions
+        WHERE sub = (SELECT sub FROM auth.users WHERE id = #{UserID})
+    </delete>
+
+    <insert id="refreshInsert">
+        INSERT INTO auth.refresh_tokens (family_id, user_id, token_hash, expires_at)
+        VALUES (#{FamilyID}, #{UserID}, #{TokenHash}, now() + (#{TTLSeconds} * interval '1 second'))
+        RETURNING id
+    </insert>
+
+    <!-- SELECT ... FOR UPDATE: блокировка строки на время ротации. -->
+    <select id="refreshByHashLock">
+        SELECT id, family_id, user_id, expires_at, revoked_at,
+               replaced_by_id, grace_until
+        FROM auth.refresh_tokens
+        WHERE token_hash = #{Hash}
+        FOR UPDATE
+    </select>
+
+    <update id="refreshMarkReplaced">
+        UPDATE auth.refresh_tokens
+        SET replaced_by_id = #{NewID},
+            grace_until = now() + (#{GraceSeconds} * interval '1 second'),
+            updated_at = now()
+        WHERE id = #{ID}
+    </update>
+
+    <update id="refreshRevokeByHash">
+        UPDATE auth.refresh_tokens
+        SET revoked_at = now(), updated_at = now()
+        WHERE token_hash = #{Hash} AND revoked_at IS NULL
+        RETURNING id
+    </update>
+
+    <update id="refreshRevokeFamily">
+        UPDATE auth.refresh_tokens
+        SET revoked_at = now(), updated_at = now()
+        WHERE family_id = #{FamilyID} AND revoked_at IS NULL
+    </update>
+
+    <update id="refreshRevokeByUser">
+        UPDATE auth.refresh_tokens
+        SET revoked_at = now(), updated_at = now()
+        WHERE user_id = #{UserID} AND revoked_at IS NULL
+    </update>
+
+    <!-- Ленивая чистка: только истёкшие; отозванные живут до expires_at. -->
+    <delete id="refreshCleanupExpired">
+        DELETE FROM auth.refresh_tokens
+        WHERE expires_at &lt;= now()
+    </delete>
+
+</mapper>

@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE configuration PUBLIC "-//juice.org//DTD Config 1.0//EN"
+        "https://raw.githubusercontent.com/go-juicedev/juice/refs/heads/main/config.dtd">
+<!-- Конфигурация juice для store/postgres. Фактические соединения выдаёт
+     адаптер pgxpool (goauthpgxpool), зарегистрированный в Open; dataSource
+     здесь не используется. -->
+<configuration>
+    <environments default="goauth">
+        <environment id="goauth">
+            <dataSource>goauth-pool</dataSource>
+            <driver>goauthpgxpool</driver>
+        </environment>
+    </environments>
+    <mappers>
+        <mapper resource="user_mapper.xml"/>
+        <mapper resource="session_mapper.xml"/>
+        <mapper resource="oidc_mapper.xml"/>
+    </mappers>
+</configuration>

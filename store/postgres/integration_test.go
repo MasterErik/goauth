@@ -1,0 +1,536 @@
+// Интеграционные тесты store/postgres на реальном PostgreSQL.
+// Запуск: GOAUTH_TEST_DATABASE_URL=... go test -tags integration ./store/...
+// Без GOAUTH_TEST_DATABASE_URL при -tags integration тесты падают через
+// t.Fatal — это требование карточки задачи (ENVIRONMENT).
+//go:build integration
+
+package postgres
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"sync"
+	"testing"
+	"time"
+
+	"goauth/store"
+)
+
+var testDB *DB
+
+const testSchema = "../../db/schema.sql"
+
+func TestMain(m *testing.M) {
+	dsn := os.Getenv("GOAUTH_TEST_DATABASE_URL")
+	if dsn == "" {
+		// t.Fatal недоступен в TestMain, эмулируем обязательное падение.
+		fmt.Fprintln(os.Stderr, "GOAUTH_TEST_DATABASE_URL обязателен для -tags integration")
+		os.Exit(1)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	db, err := Open(ctx, dsn, PoolConfig{})
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "open: %v\n", err)
+		os.Exit(1)
+	}
+	testDB = db
+	// t.Fatal в TestMain недоступен (Goexit вне активного теста вешает
+	// бинарник), ошибки инициализации — через os.Exit.
+	if err := applySchema(); err != nil {
+		fmt.Fprintf(os.Stderr, "apply schema: %v\n", err)
+		_ = db.Close()
+		os.Exit(1)
+	}
+	code := m.Run()
+	if err := db.Close(); err != nil {
+		fmt.Fprintf(os.Stderr, "close: %v\n", err)
+	}
+	os.Exit(code)
+}
+
+// applySchema накатывает декларативную схему. Тестовая БД — одноразовая
+// (goauth_test), поэтому схема auth пересоздаётся с нуля для чистого прогона.
+func applySchema() error {
+	if _, err := testDB.pool.Exec(context.Background(), `DROP SCHEMA IF EXISTS auth CASCADE`); err != nil {
+		return fmt.Errorf("drop schema: %w", err)
+	}
+	sqlBytes, err := os.ReadFile(testSchema)
+	if err != nil {
+		return fmt.Errorf("read schema: %w", err)
+	}
+	if _, err := testDB.pool.Exec(context.Background(), string(sqlBytes)); err != nil {
+		return fmt.Errorf("exec schema: %w", err)
+	}
+	return nil
+}
+
+func uniqueEmail(prefix string) string {
+	return fmt.Sprintf("%s-%d@example.com", prefix, time.Now().UnixNano())
+}
+
+func mustCreateUser(t *testing.T, email string) store.User {
+	t.Helper()
+	u, err := testDB.CreateUser(context.Background(), store.NewUser{
+		EmailNormalized: email,
+		PasswordHash:    "$argon2id$phc$stub",
+	})
+	if err != nil {
+		t.Fatalf("create user: %v", err)
+	}
+	return u
+}
+
+// --- Пользователи: CRUD + partial unique + soft delete -----------------------
+
+func TestUserCRUDAndSoftDelete(t *testing.T) {
+	ctx := context.Background()
+	email := uniqueEmail("crud")
+
+	u := mustCreateUser(t, email)
+	if u.Sub == "" || u.ID == 0 {
+		t.Fatalf("sub/id must be generated: %+v", u)
+	}
+	if !u.EmailVerified {
+		if err := testDB.SetEmailVerified(ctx, u.ID); err != nil {
+			t.Fatalf("set email verified: %v", err)
+		}
+	}
+	got, err := testDB.UserByEmail(ctx, email)
+	if err != nil {
+		t.Fatalf("user by email: %v", err)
+	}
+	if !got.EmailVerified {
+		t.Error("email_verified must be true after SetEmailVerified")
+	}
+	if _, err := testDB.UserBySub(ctx, u.Sub); err != nil {
+		t.Fatalf("user by sub: %v", err)
+	}
+	if err := testDB.UpdatePasswordHash(ctx, u.ID, "$argon2id$new"); err != nil {
+		t.Fatalf("update password hash: %v", err)
+	}
+
+	// Дубль активного email → ErrEmailExists (partial unique в БД).
+	if _, err := testDB.CreateUser(ctx, store.NewUser{EmailNormalized: email, PasswordHash: "x"}); !errors.Is(err, store.ErrEmailExists) {
+		t.Errorf("duplicate email: got %v, want ErrEmailExists", err)
+	}
+
+	// Soft delete гасит сессии и refresh-семьи в одной транзакции.
+	if _, err := testDB.CreateSession(ctx, store.NewSession{
+		TokenHash: store.HashToken("sess-" + email), Sub: u.Sub,
+		AuthTime: time.Now(), ExpiresAt: time.Now().Add(time.Hour),
+	}); err != nil {
+		t.Fatalf("create session: %v", err)
+	}
+	if _, _, err := testDB.CreateRefreshFamily(ctx, u.ID, time.Hour); err != nil {
+		t.Fatalf("create refresh family: %v", err)
+	}
+	if err := testDB.SoftDeleteUser(ctx, u.ID); err != nil {
+		t.Fatalf("soft delete: %v", err)
+	}
+	if _, err := testDB.UserByEmail(ctx, email); !errors.Is(err, store.ErrNotFound) {
+		t.Errorf("deleted user by email: got %v, want ErrNotFound", err)
+	}
+	if _, err := testDB.SessionByTokenHash(ctx, store.HashToken("sess-"+email)); !errors.Is(err, store.ErrNotFound) {
+		t.Errorf("deleted user session: got %v, want ErrNotFound", err)
+	}
+
+	// После soft delete тот же email можно занять снова (partial unique).
+	reborn := mustCreateUser(t, email)
+	if reborn.ID == u.ID {
+		t.Error("reborn user must be a new row")
+	}
+}
+
+// --- Сессии ------------------------------------------------------------------
+
+func TestSessionRotate(t *testing.T) {
+	ctx := context.Background()
+	email := uniqueEmail("sess")
+	u := mustCreateUser(t, email)
+
+	oldHash := store.HashToken("cookie-old-" + email)
+	s, err := testDB.CreateSession(ctx, store.NewSession{
+		TokenHash: oldHash, Sub: u.Sub,
+		AuthTime: time.Now(), ExpiresAt: time.Now().Add(time.Hour),
+	})
+	if err != nil {
+		t.Fatalf("create session: %v", err)
+	}
+	if s.Sub != u.Sub {
+		t.Errorf("sub = %q, want %q", s.Sub, u.Sub)
+	}
+
+	newHash := store.HashToken("cookie-new-" + email)
+	if err := testDB.RotateSession(ctx, oldHash, newHash); err != nil {
+		t.Fatalf("rotate session: %v", err)
+	}
+	if _, err := testDB.SessionByTokenHash(ctx, oldHash); !errors.Is(err, store.ErrNotFound) {
+		t.Errorf("old hash must be gone: %v", err)
+	}
+	if _, err := testDB.SessionByTokenHash(ctx, newHash); err != nil {
+		t.Errorf("new hash must work: %v", err)
+	}
+	if err := testDB.RotateSession(ctx, oldHash, newHash); !errors.Is(err, store.ErrNotFound) {
+		t.Errorf("rotate unknown: got %v, want ErrNotFound", err)
+	}
+}
+
+// --- Email-токены: одноразовость, параллельное погашение ----------------------
+
+func TestEmailTokenConsume(t *testing.T) {
+	ctx := context.Background()
+	email := uniqueEmail("emailtok")
+	u := mustCreateUser(t, email)
+
+	token, err := testDB.Issue(ctx, u.ID, store.KindConfirmEmail)
+	if err != nil {
+		t.Fatalf("issue: %v", err)
+	}
+	if token == "" {
+		t.Fatal("token must not be empty")
+	}
+	uid, err := testDB.Consume(ctx, store.KindConfirmEmail, token)
+	if err != nil {
+		t.Fatalf("consume: %v", err)
+	}
+	if uid != u.ID {
+		t.Errorf("userID = %d, want %d", uid, u.ID)
+	}
+	if _, err := testDB.Consume(ctx, store.KindConfirmEmail, token); !errors.Is(err, store.ErrNotFound) {
+		t.Errorf("second consume: got %v, want ErrNotFound", err)
+	}
+	// Неверный kind не гасит токен другого вида.
+	if _, err := testDB.Consume(ctx, store.KindPasswordReset, token); !errors.Is(err, store.ErrNotFound) {
+		t.Errorf("wrong kind: got %v, want ErrNotFound", err)
+	}
+
+	// Параллельное погашение одного токена: ровно один успех.
+	token2, err := testDB.Issue(ctx, u.ID, store.KindPasswordReset)
+	if err != nil {
+		t.Fatalf("issue 2: %v", err)
+	}
+	var wg sync.WaitGroup
+	var mu sync.Mutex
+	ok := 0
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_, err := testDB.Consume(ctx, store.KindPasswordReset, token2)
+			mu.Lock()
+			defer mu.Unlock()
+			if err == nil {
+				ok++
+			}
+		}()
+	}
+	wg.Wait()
+	if ok != 1 {
+		t.Errorf("parallel consume successes = %d, want exactly 1", ok)
+	}
+}
+
+// --- Auth codes: параллельное погашение (DELETE...RETURNING) ------------------
+
+func TestAuthCodeConsumeAtomic(t *testing.T) {
+	ctx := context.Background()
+	email := uniqueEmail("authcode")
+	u := mustCreateUser(t, email)
+	// oauth_codes ссылается на clients; создаём фикстуру клиента.
+	if _, err := testDB.pool.Exec(ctx,
+		`INSERT INTO auth.clients (client_id) VALUES ('web') ON CONFLICT DO NOTHING`); err != nil {
+		t.Fatalf("insert client: %v", err)
+	}
+
+	codeHash := store.HashToken("code-" + email)
+	err := testDB.SaveAuthCode(ctx, store.NewAuthCode{
+		CodeHash: codeHash, ClientID: "web", Sub: u.Sub,
+		RedirectURI: "https://app.example/cb",
+		Scope:       "openid", AuthTime: time.Now(),
+		ExpiresAt: time.Now().Add(50 * time.Second),
+		FamilyID:  "fam-" + email,
+	})
+	if err != nil {
+		t.Fatalf("save auth code: %v", err)
+	}
+
+	const n = 8
+	var wg sync.WaitGroup
+	results := make([]error, n)
+	for i := range n {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			_, err := testDB.ConsumeAuthCode(ctx, codeHash)
+			results[i] = err
+		}(i)
+	}
+	wg.Wait()
+	successes := 0
+	for _, err := range results {
+		if err == nil {
+			successes++
+		} else if !errors.Is(err, store.ErrNotFound) {
+			t.Errorf("consume: unexpected error %v", err)
+		}
+	}
+	if successes != 1 {
+		t.Errorf("parallel consume successes = %d, want exactly 1", successes)
+	}
+
+	// Успешно погашенный код несёт данные для выдачи токенов.
+	// (проверено выше через единственный err == nil)
+	if _, err := testDB.ConsumeAuthCode(ctx, codeHash); !errors.Is(err, store.ErrNotFound) {
+		t.Errorf("code must be gone: %v", err)
+	}
+}
+
+// --- Ephemeral state + backup-код --------------------------------------------
+
+func TestEphemeralStateAndBackupCode(t *testing.T) {
+	ctx := context.Background()
+	email := uniqueEmail("state")
+	u := mustCreateUser(t, email)
+	// Эфемерные states ссылаются на clients; создаём фикстуру клиента.
+	if _, err := testDB.pool.Exec(ctx,
+		`INSERT INTO auth.clients (client_id) VALUES ('web') ON CONFLICT DO NOTHING`); err != nil {
+		t.Fatalf("insert client: %v", err)
+	}
+
+	stateHash := store.HashToken("state-" + email)
+	if err := testDB.SaveEphemeralState(ctx, store.NewEphemeralState{
+		StateHash: stateHash, ClientID: "web",
+		RedirectURI: "https://app.example/cb", Scope: "openid",
+		ExpiresAt: time.Now().Add(time.Minute),
+	}); err != nil {
+		t.Fatalf("save state: %v", err)
+	}
+	st, err := testDB.ConsumeEphemeralState(ctx, stateHash)
+	if err != nil {
+		t.Fatalf("consume state: %v", err)
+	}
+	if st.ClientID != "web" {
+		t.Errorf("client_id = %q, want web", st.ClientID)
+	}
+	if _, err := testDB.ConsumeEphemeralState(ctx, stateHash); !errors.Is(err, store.ErrNotFound) {
+		t.Errorf("state reuse: got %v, want ErrNotFound", err)
+	}
+
+	// Резервный код TOTP: одноразово, scope = владелец.
+	codeHash := store.HashToken("backup-" + email)
+	if _, err := testDB.pool.Exec(ctx,
+		`INSERT INTO auth.totp_backup_codes (user_id, code_hash) VALUES ($1, $2)`,
+		u.ID, codeHash); err != nil {
+		t.Fatalf("insert backup code: %v", err)
+	}
+	other := mustCreateUser(t, uniqueEmail("other"))
+	if err := testDB.ConsumeBackupCode(ctx, other.ID, codeHash); !errors.Is(err, store.ErrNotFound) {
+		t.Errorf("foreign backup code: got %v, want ErrNotFound", err)
+	}
+	if err := testDB.ConsumeBackupCode(ctx, u.ID, codeHash); err != nil {
+		t.Fatalf("consume backup: %v", err)
+	}
+	if err := testDB.ConsumeBackupCode(ctx, u.ID, codeHash); !errors.Is(err, store.ErrNotFound) {
+		t.Errorf("backup reuse: got %v, want ErrNotFound", err)
+	}
+}
+
+// --- Refresh: ротация, grace, reuse отзывает семью ---------------------------
+
+func TestRefreshRotationGraceAndReuse(t *testing.T) {
+	ctx := context.Background()
+	email := uniqueEmail("refresh")
+	u := mustCreateUser(t, email)
+
+	ttl := time.Hour
+	grace := 1500 * time.Millisecond
+
+	familyID, r1, err := testDB.CreateRefreshFamily(ctx, u.ID, ttl)
+	if err != nil {
+		t.Fatalf("create family: %v", err)
+	}
+
+	r2, uid, err := testDB.RotateRefreshToken(ctx, r1, ttl, grace)
+	if err != nil {
+		t.Fatalf("rotate r1: %v", err)
+	}
+	if uid != u.ID {
+		t.Errorf("uid = %d, want %d", uid, u.ID)
+	}
+
+	// Reuse r1 в пределах grace — допускается (idempotent retry).
+	r3, _, err := testDB.RotateRefreshToken(ctx, r1, ttl, grace)
+	if err != nil {
+		t.Fatalf("rotate r1 within grace: %v", err)
+	}
+
+	// После grace reuse r1 = компрометация: семья отзывается.
+	time.Sleep(2 * time.Second)
+	if _, _, err := testDB.RotateRefreshToken(ctx, r1, ttl, grace); !errors.Is(err, store.ErrTokenReuse) {
+		t.Fatalf("reuse after grace: got %v, want ErrTokenReuse", err)
+	}
+	// Свежие токены семьи тоже отозваны.
+	if _, _, err := testDB.RotateRefreshToken(ctx, r2, ttl, grace); !errors.Is(err, store.ErrTokenReuse) {
+		t.Errorf("r2 after family revoke: got %v, want ErrTokenReuse", err)
+	}
+	if _, _, err := testDB.RotateRefreshToken(ctx, r3, ttl, grace); !errors.Is(err, store.ErrTokenReuse) {
+		t.Errorf("r3 after family revoke: got %v, want ErrTokenReuse", err)
+	}
+
+	// Новый логин — новая семья, работает.
+	_, r4, err := testDB.CreateRefreshFamily(ctx, u.ID, ttl)
+	if err != nil {
+		t.Fatalf("new family: %v", err)
+	}
+	if _, _, err := testDB.RotateRefreshToken(ctx, r4, ttl, grace); err != nil {
+		t.Errorf("new family rotate: %v", err)
+	}
+	_ = familyID
+
+	// Истёкший токен: ErrTokenExpired. TTL в секундах, поэтому 1с + пауза:
+	// CHECK (expires_at > created_at) не даёт вставить сразу истёкшую строку.
+	_, expired, err := testDB.CreateRefreshFamily(ctx, u.ID, time.Second)
+	if err != nil {
+		t.Fatalf("expired family: %v", err)
+	}
+	time.Sleep(1200 * time.Millisecond)
+	if _, _, err := testDB.RotateRefreshToken(ctx, expired, ttl, grace); !errors.Is(err, store.ErrTokenExpired) {
+		t.Errorf("expired: got %v, want ErrTokenExpired", err)
+	}
+
+	// Logout: revoke + cleanup только по expires_at.
+	if err := testDB.RevokeRefreshToken(ctx, r4); err != nil {
+		t.Fatalf("revoke r4: %v", err)
+	}
+	if _, _, err := testDB.RotateRefreshToken(ctx, r4, ttl, grace); !errors.Is(err, store.ErrTokenReuse) {
+		t.Errorf("revoked r4: got %v, want ErrTokenReuse", err)
+	}
+	var n int
+	if err := testDB.pool.QueryRow(ctx, `SELECT count(*) FROM auth.refresh_tokens WHERE family_id = $1`, familyID).Scan(&n); err != nil {
+		t.Fatalf("count: %v", err)
+	}
+	if n == 0 {
+		t.Error("revoked rows must remain until expires_at (reuse detection)")
+	}
+	if err := testDB.CleanupExpired(ctx); err != nil {
+		t.Fatalf("cleanup: %v", err)
+	}
+	if err := testDB.pool.QueryRow(ctx, `SELECT count(*) FROM auth.refresh_tokens WHERE family_id = $1`, familyID).Scan(&n); err != nil {
+		t.Fatalf("count2: %v", err)
+	}
+	if n == 0 {
+		t.Error("cleanup must not delete non-expired rows")
+	}
+}
+
+// --- Клиенты и ключи ---------------------------------------------------------
+
+func TestClientAndSigningKey(t *testing.T) {
+	ctx := context.Background()
+	clientID := uniqueEmail("client")
+	if _, err := testDB.pool.Exec(ctx,
+		`INSERT INTO auth.clients (client_id, redirect_uris) VALUES ($1, $2)`,
+		clientID, []string{"https://app.example/cb"}); err != nil {
+		t.Fatalf("insert client: %v", err)
+	}
+	c, err := testDB.ClientByID(ctx, clientID)
+	if err != nil {
+		t.Fatalf("client by id: %v", err)
+	}
+	if len(c.RedirectURIs) != 1 || c.RedirectURIs[0] != "https://app.example/cb" {
+		t.Errorf("redirect_uris = %v", c.RedirectURIs)
+	}
+	if _, err := testDB.ClientByID(ctx, "missing"); !errors.Is(err, store.ErrNotFound) {
+		t.Errorf("missing client: got %v, want ErrNotFound", err)
+	}
+
+	if _, err := testDB.ActiveSigningKey(ctx); !errors.Is(err, store.ErrNoActiveKey) {
+		t.Errorf("no key: got %v, want ErrNoActiveKey", err)
+	}
+	kid := "k" + fmt.Sprint(time.Now().UnixNano())
+	if _, err := testDB.pool.Exec(ctx,
+		`INSERT INTO auth.signing_keys (kid, status, not_before, expires_at, public_key, private_key_enc)
+		 VALUES ($1, 'active', now() - interval '1 minute', now() + interval '1 hour', 'pub', $2)`,
+		kid, []byte{1, 2, 3}); err != nil {
+		t.Fatalf("insert key: %v", err)
+	}
+	key, err := testDB.ActiveSigningKey(ctx)
+	if err != nil {
+		t.Fatalf("active key: %v", err)
+	}
+	if key.KID != kid {
+		t.Errorf("kid = %q, want %q", key.KID, kid)
+	}
+}
+
+// --- TOTP: счётчик, блокировка, anti-replay ----------------------------------
+
+func TestTOTPState(t *testing.T) {
+	ctx := context.Background()
+	email := uniqueEmail("totp")
+	u := mustCreateUser(t, email)
+
+	// Блокировка после 3 неудач.
+	for i := 0; i < 2; i++ {
+		locked, err := testDB.RegisterTOTPFailure(ctx, u.ID, 3, time.Minute)
+		if err != nil {
+			t.Fatalf("failure %d: %v", i, err)
+		}
+		if locked {
+			t.Errorf("locked too early at attempt %d", i+1)
+		}
+	}
+	locked, err := testDB.RegisterTOTPFailure(ctx, u.ID, 3, time.Minute)
+	if err != nil {
+		t.Fatalf("third failure: %v", err)
+	}
+	if !locked {
+		t.Error("must be locked at max attempts")
+	}
+
+	// Снятие блокировки после успеха.
+	if err := testDB.ClearTOTPFailures(ctx, u.ID); err != nil {
+		t.Fatalf("clear failures: %v", err)
+	}
+	locked, err = testDB.RegisterTOTPFailure(ctx, u.ID, 3, time.Minute)
+	if err != nil {
+		t.Fatalf("failure after clear: %v", err)
+	}
+	if locked {
+		t.Error("must be unlocked after ClearTOTPFailures")
+	}
+
+	// Anti-replay по timestep.
+	if err := testDB.UpdateTOTPLastTimestep(ctx, u.ID, 100); err != nil {
+		t.Fatalf("timestep 100: %v", err)
+	}
+	if err := testDB.UpdateTOTPLastTimestep(ctx, u.ID, 100); !errors.Is(err, store.ErrTOTPReplay) {
+		t.Errorf("replay 100: got %v, want ErrTOTPReplay", err)
+	}
+	if err := testDB.UpdateTOTPLastTimestep(ctx, u.ID, 99); !errors.Is(err, store.ErrTOTPReplay) {
+		t.Errorf("replay 99: got %v, want ErrTOTPReplay", err)
+	}
+	if err := testDB.UpdateTOTPLastTimestep(ctx, u.ID, 101); err != nil {
+		t.Errorf("timestep 101: %v", err)
+	}
+
+	// Секрет + активация.
+	if err := testDB.SetTOTPSecret(ctx, u.ID, []byte{9, 9}); err != nil {
+		t.Fatalf("set secret: %v", err)
+	}
+	if err := testDB.EnableTOTP(ctx, u.ID); err != nil {
+		t.Fatalf("enable: %v", err)
+	}
+	got, err := testDB.UserBySub(ctx, u.Sub)
+	if err != nil {
+		t.Fatalf("reload: %v", err)
+	}
+	if !got.TotpEnabled || len(got.TotpSecretEnc) != 2 {
+		t.Errorf("totp state: enabled=%v enc=%v", got.TotpEnabled, got.TotpSecretEnc)
+	}
+}

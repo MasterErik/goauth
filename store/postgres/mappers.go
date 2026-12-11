@@ -1,0 +1,68 @@
+// Встраивание XML-мапперов juice в бинарник (//go:embed).
+package postgres
+
+import (
+	"embed"
+	"fmt"
+	"io/fs"
+
+	"github.com/go-juicedev/juice"
+)
+
+//go:embed mappers/*.xml
+var mapperFS embed.FS
+
+// newMapperConfig компилирует встроенные XML-мапперы в конфигурацию juice.
+// Функция отделена от Open, чтобы тесты без БД могли проверять корректность
+// мапперов (все идентификаторы операторов резолвятся).
+func newMapperConfig() (juice.Configuration, error) {
+	sub, err := fs.Sub(mapperFS, "mappers")
+	if err != nil {
+		return nil, fmt.Errorf("postgres: mappers sub fs: %w", err)
+	}
+	conf, err := juice.NewXMLConfigurationWithFS(sub, "config.xml")
+	if err != nil {
+		return nil, fmt.Errorf("postgres: compile mappers: %w", err)
+	}
+	return conf, nil
+}
+
+// Канонические идентификаторы операторов (namespace.statement) —
+// единое место, чтобы код и тесты не расходились.
+const (
+	stUserBySub              = "goauth.user.userBySub"
+	stUserByEmail            = "goauth.user.userByEmail"
+	stUserById               = "goauth.user.userById"
+	stCreateUser             = "goauth.user.createUser"
+	stSetEmailVerified       = "goauth.user.setEmailVerified"
+	stUpdatePasswordHash     = "goauth.user.updatePasswordHash"
+	stSoftDeleteUser         = "goauth.user.softDeleteUser"
+	stTOTPRegisterFailure    = "goauth.user.totpRegisterFailure"
+	stTOTPClearFailures      = "goauth.user.totpClearFailures"
+	stTOTPUpdateTimestep     = "goauth.user.totpUpdateLastTimestep"
+	stTOTPSetSecret          = "goauth.user.totpSetSecret"
+	stTOTPEnable             = "goauth.user.totpEnable"
+	stBackupCodeConsume      = "goauth.user.backupCodeConsume"
+	stEmailTokenInsert       = "goauth.user.emailTokenInsert"
+	stEmailTokenConsume      = "goauth.user.emailTokenConsume"
+	stEmailTokenRevokeByUser = "goauth.user.emailTokenRevokeByUser"
+
+	stSessionInsert       = "goauth.session.sessionInsert"
+	stSessionByTokenHash  = "goauth.session.sessionByTokenHash"
+	stSessionRotate       = "goauth.session.sessionRotate"
+	stSessionDeleteByUser = "goauth.session.sessionDeleteByUser"
+	stRefreshInsert       = "goauth.session.refreshInsert"
+	stRefreshByHashLock   = "goauth.session.refreshByHashLock"
+	stRefreshMarkReplaced = "goauth.session.refreshMarkReplaced"
+	stRefreshRevokeByHash = "goauth.session.refreshRevokeByHash"
+	stRefreshRevokeFamily = "goauth.session.refreshRevokeFamily"
+	stRefreshRevokeByUser = "goauth.session.refreshRevokeByUser"
+	stRefreshCleanup      = "goauth.session.refreshCleanupExpired"
+
+	stClientByID       = "goauth.oidc.clientByID"
+	stSigningKeyActive = "goauth.oidc.signingKeyActive"
+	stAuthCodeInsert   = "goauth.oidc.authCodeInsert"
+	stAuthCodeConsume  = "goauth.oidc.authCodeConsume"
+	stStateInsert      = "goauth.oidc.ephemeralStateInsert"
+	stStateConsume     = "goauth.oidc.ephemeralStateConsume"
+)

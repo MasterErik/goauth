@@ -1,0 +1,55 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE mapper PUBLIC "-//juice.org//DTD Config 1.0//EN"
+        "https://raw.githubusercontent.com/go-juicedev/juice/refs/heads/main/mapper.dtd">
+<!-- OIDC-клиенты, ключи подписи, auth codes (TTL <= 60s) и эфемерные states.
+     Погашение кода — DELETE...RETURNING: параллельные потребители дают
+     ровно один успех. -->
+<mapper namespace="goauth.oidc">
+
+    <select id="clientByID">
+        SELECT client_id, redirect_uris, post_logout_redirect_uris
+        FROM auth.clients
+        WHERE client_id = #{ClientID}
+    </select>
+
+    <select id="signingKeyActive">
+        SELECT id, kid, alg, status, not_before, expires_at, public_key, private_key_enc
+        FROM auth.signing_keys
+        WHERE status = 'active' AND not_before &lt;= now() AND expires_at > now()
+        LIMIT 1
+    </select>
+
+    <insert id="authCodeInsert">
+        INSERT INTO auth.oauth_codes (code_hash, client_id, sub, redirect_uri,
+                                      code_challenge, code_challenge_method, nonce,
+                                      scope, auth_time, expires_at, family_id)
+        VALUES (#{CodeHash}, #{ClientID}, #{Sub}, #{RedirectURI},
+                #{CodeChallenge}, #{CodeChallengeMethod}, #{Nonce},
+                #{Scope}, #{AuthTime}, #{ExpiresAt}, #{FamilyID})
+        RETURNING id
+    </insert>
+
+    <!-- Атомарное одноразовое погашение: параллельные попытки — один успех. -->
+    <delete id="authCodeConsume">
+        DELETE FROM auth.oauth_codes
+        WHERE code_hash = #{CodeHash} AND expires_at > now()
+        RETURNING code_hash, client_id, sub, redirect_uri, code_challenge,
+                  code_challenge_method, nonce, scope, auth_time, expires_at, family_id
+    </delete>
+
+    <insert id="ephemeralStateInsert">
+        INSERT INTO auth.oauth_ephemeral_states (state_hash, client_id, redirect_uri,
+                                                 code_challenge, nonce, scope, expires_at)
+        VALUES (#{StateHash}, #{ClientID}, #{RedirectURI},
+                #{CodeChallenge}, #{Nonce}, #{Scope}, #{ExpiresAt})
+        RETURNING id
+    </insert>
+
+    <update id="ephemeralStateConsume">
+        UPDATE auth.oauth_ephemeral_states
+        SET used_at = now(), updated_at = now()
+        WHERE state_hash = #{Hash} AND used_at IS NULL AND expires_at > now()
+        RETURNING client_id, redirect_uri, code_challenge, nonce, scope, expires_at
+    </update>
+
+</mapper>
