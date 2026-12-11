@@ -11,7 +11,7 @@
                totp_failed_attempts, totp_locked_until,
                created_at, updated_at, deleted_at
         FROM auth.users
-        WHERE sub = #{Sub}
+        WHERE sub = #{Sub} AND deleted_at IS NULL
     </select>
 
     <select id="userByEmail">

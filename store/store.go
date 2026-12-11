@@ -38,19 +38,19 @@ func HashToken(token string) []byte {
 
 // User — строка auth.users. ID — внутренний ключ; наружу отдаётся только Sub.
 type User struct {
-	ID                int64      `column:"id"`
-	Sub               string     `column:"sub"`
-	EmailNormalized   *string    `column:"email_normalized"`
-	EmailVerified     bool       `column:"email_verified"`
-	PasswordHash      *string    `column:"password_hash"`
-	TotpSecretEnc     []byte     `column:"totp_secret_enc"`
-	TotpEnabled       bool       `column:"totp_enabled"`
-	TotpLastTimestep  int64      `column:"totp_last_timestep"`
-	TotpFailedAttemts int        `column:"totp_failed_attempts"`
-	TotpLockedUntil   *time.Time `column:"totp_locked_until"`
-	CreatedAt         time.Time  `column:"created_at"`
-	UpdatedAt         time.Time  `column:"updated_at"`
-	DeletedAt         *time.Time `column:"deleted_at"`
+	ID                 int64      `column:"id"`
+	Sub                string     `column:"sub"`
+	EmailNormalized    *string    `column:"email_normalized"`
+	EmailVerified      bool       `column:"email_verified"`
+	PasswordHash       *string    `column:"password_hash"`
+	TotpSecretEnc      []byte     `column:"totp_secret_enc"`
+	TotpEnabled        bool       `column:"totp_enabled"`
+	TotpLastTimestep   int64      `column:"totp_last_timestep"`
+	TotpFailedAttempts int        `column:"totp_failed_attempts"`
+	TotpLockedUntil    *time.Time `column:"totp_locked_until"`
+	CreatedAt          time.Time  `column:"created_at"`
+	UpdatedAt          time.Time  `column:"updated_at"`
+	DeletedAt          *time.Time `column:"deleted_at"`
 }
 
 // NewUser — данные для CreateUser. Sub генерирует хранилище.

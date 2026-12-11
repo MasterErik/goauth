@@ -6,8 +6,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/go-juicedev/juice"
-
 	"goauth/store"
 )
 
@@ -34,13 +32,14 @@ func TestMappersCompile(t *testing.T) {
 		stStateInsert, stStateConsume,
 	}
 	for _, id := range ids {
-		if _, err := conf.Statement(juice.StatementID(id)); err != nil {
+		if _, err := conf.GetStatement(id); err != nil {
 			t.Errorf("statement %q: %v", id, err)
 		}
 	}
 }
 
-// Дефолты пула — из плана: MaxConns 3, MinConns 0, MaxConnIdleTime 1m.
+// Дефолты пула — из плана: MaxConns 3, MinConns 0, MaxConnIdleTime 1m,
+// HealthCheckPeriod 5m.
 func TestPoolConfigDefaults(t *testing.T) {
 	cfg := PoolConfig{}.withDefaults()
 	if cfg.MaxConns != 3 {
@@ -51,6 +50,9 @@ func TestPoolConfigDefaults(t *testing.T) {
 	}
 	if cfg.MaxConnIdleTime != time.Minute {
 		t.Errorf("MaxConnIdleTime = %v, want 1m", cfg.MaxConnIdleTime)
+	}
+	if cfg.HealthCheckPeriod != 5*time.Minute {
+		t.Errorf("HealthCheckPeriod = %v, want 5m", cfg.HealthCheckPeriod)
 	}
 }
 

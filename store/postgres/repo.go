@@ -7,6 +7,7 @@ import (
 	"crypto/rand"
 	"database/sql"
 	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"time"
@@ -30,7 +31,7 @@ func randomToken() (string, error) {
 func (db *DB) exec(ctx context.Context, m juice.Manager, id string, param any) error {
 	ctx, cancel := withTimeout(ctx)
 	defer cancel()
-	res, err := juice.ExecContext(ctx, m, id, param)
+	res, err := juice.ExecContext(juice.ContextWithManager(ctx, m), id, param)
 	if err != nil {
 		return mapErr(err)
 	}
@@ -45,7 +46,7 @@ func query[T any](ctx context.Context, m juice.Manager, id string, param any) (T
 	var zero T
 	ctx, cancel := withTimeout(ctx)
 	defer cancel()
-	v, err := juice.QueryContext[T](ctx, m, id, param)
+	v, err := juice.QueryContext[T](juice.ContextWithManager(ctx, m), id, param)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return zero, store.ErrNotFound
@@ -135,7 +136,7 @@ func (db *DB) SoftDeleteUser(ctx context.Context, userID int64) error {
 		// Шаги по определению меняют состояние; ноль строк допустим
 		// (сущностей может не быть), поэтому ErrNotFound здесь не ошибка.
 		ctx, cancel := withTimeout(ctx)
-		_, err := juice.ExecContext(ctx, tx, s.id, s.param)
+		_, err := juice.ExecContext(juice.ContextWithManager(ctx, tx), s.id, s.param)
 		cancel()
 		if err != nil {
 			return fmt.Errorf("postgres: soft delete step %s: %w", s.id, err)
@@ -149,11 +150,26 @@ func (db *DB) SoftDeleteUser(ctx context.Context, userID int64) error {
 
 // --- ClientStore / KeyStore --------------------------------------------------
 
+// clientRow — форма строки клиента для маппера: TEXT[]-колонки приходят
+// как JSON-текст (см. clientByID в oidc_mapper.xml).
+type clientRow struct {
+	ClientID               string `column:"client_id"`
+	RedirectURIs           string `column:"redirect_uris"`
+	PostLogoutRedirectURIs string `column:"post_logout_redirect_uris"`
+}
+
 // ClientByID — публичный OIDC-клиент.
 func (db *DB) ClientByID(ctx context.Context, clientID string) (store.Client, error) {
-	c, err := query[store.Client](ctx, db.engine, stClientByID, struct{ ClientID string }{clientID})
+	row, err := query[clientRow](ctx, db.engine, stClientByID, struct{ ClientID string }{clientID})
 	if err != nil {
 		return store.Client{}, fmt.Errorf("postgres: client by id: %w", err)
+	}
+	c := store.Client{ClientID: row.ClientID}
+	if err := json.Unmarshal([]byte(row.RedirectURIs), &c.RedirectURIs); err != nil {
+		return store.Client{}, fmt.Errorf("postgres: client redirect_uris: %w", err)
+	}
+	if err := json.Unmarshal([]byte(row.PostLogoutRedirectURIs), &c.PostLogoutRedirectURIs); err != nil {
+		return store.Client{}, fmt.Errorf("postgres: client post_logout_redirect_uris: %w", err)
 	}
 	return c, nil
 }
@@ -206,7 +222,7 @@ func (db *DB) RotateSession(ctx context.Context, oldHash, newHash []byte) error 
 func (db *DB) RevokeUserSessions(ctx context.Context, userID int64) error {
 	ctx, cancel := withTimeout(ctx)
 	defer cancel()
-	if _, err := juice.ExecContext(ctx, db.engine, stSessionDeleteByUser, struct{ UserID int64 }{userID}); err != nil {
+	if _, err := juice.ExecContext(juice.ContextWithManager(ctx, db.engine), stSessionDeleteByUser, struct{ UserID int64 }{userID}); err != nil {
 		return fmt.Errorf("postgres: revoke user sessions: %w", mapErr(err))
 	}
 	return nil
@@ -346,7 +362,7 @@ func (db *DB) RotateRefreshToken(ctx context.Context, oldToken string, ttl, grac
 	defer func() { _ = tx.Rollback() }() // после Commit ошибка rollback игнорируется
 
 	ctxLock, cancel := withTimeout(ctx)
-	old, err := juice.QueryContext[store.RefreshToken](ctxLock, tx, stRefreshByHashLock, struct{ Hash []byte }{oldHash})
+	old, err := juice.QueryContext[store.RefreshToken](juice.ContextWithManager(ctxLock, tx), stRefreshByHashLock, struct{ Hash []byte }{oldHash})
 	cancel()
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
@@ -358,6 +374,15 @@ func (db *DB) RotateRefreshToken(ctx context.Context, oldToken string, ttl, grac
 		return "", 0, store.ErrTokenExpired
 	}
 	if old.RevokedAt != nil {
+		// Reuse отозванного токена: отзываем семью целиком и фиксируем
+		// это коммитом — иначе откат транзакции отменит и отзыв семьи
+		// (grace-сиблинги не должны остаться активными после replay).
+		if err := revokeFamily(ctx, tx, old.FamilyID); err != nil {
+			return "", 0, err
+		}
+		if err := tx.Commit(); err != nil {
+			return "", 0, fmt.Errorf("postgres: commit family revoke: %w", err)
+		}
 		return "", 0, store.ErrTokenReuse
 	}
 	if old.ReplacedByID != nil && (old.GraceUntil == nil || time.Now().After(*old.GraceUntil)) {
@@ -377,7 +402,7 @@ func (db *DB) RotateRefreshToken(ctx context.Context, oldToken string, ttl, grac
 		return "", 0, err
 	}
 	ctxIns, cancel := withTimeout(ctx)
-	newID, err := juice.QueryContext[int64](ctxIns, tx, stRefreshInsert, struct {
+	newID, err := juice.QueryContext[int64](juice.ContextWithManager(ctxIns, tx), stRefreshInsert, struct {
 		FamilyID   string
 		UserID     int64
 		TokenHash  []byte
@@ -389,7 +414,7 @@ func (db *DB) RotateRefreshToken(ctx context.Context, oldToken string, ttl, grac
 	}
 
 	ctxRep, cancel := withTimeout(ctx)
-	_, err = juice.ExecContext(ctxRep, tx, stRefreshMarkReplaced, struct {
+	_, err = juice.ExecContext(juice.ContextWithManager(ctxRep, tx), stRefreshMarkReplaced, struct {
 		ID           int64
 		NewID        int64
 		GraceSeconds int
@@ -409,7 +434,7 @@ func (db *DB) RotateRefreshToken(ctx context.Context, oldToken string, ttl, grac
 func revokeFamily(ctx context.Context, tx *juice.BasicTxManager, familyID string) error {
 	ctx, cancel := withTimeout(ctx)
 	defer cancel()
-	if _, err := juice.ExecContext(ctx, tx, stRefreshRevokeFamily, struct{ FamilyID string }{familyID}); err != nil {
+	if _, err := juice.ExecContext(juice.ContextWithManager(ctx, tx), stRefreshRevokeFamily, struct{ FamilyID string }{familyID}); err != nil {
 		return fmt.Errorf("postgres: revoke family: %w", mapErr(err))
 	}
 	return nil
@@ -420,7 +445,7 @@ func (db *DB) RevokeRefreshToken(ctx context.Context, token string) error {
 	param := struct{ Hash []byte }{store.HashToken(token)}
 	ctx, cancel := withTimeout(ctx)
 	defer cancel()
-	_, err := juice.ExecContext(ctx, db.engine, stRefreshRevokeByHash, param)
+	_, err := juice.ExecContext(juice.ContextWithManager(ctx, db.engine), stRefreshRevokeByHash, param)
 	if err != nil {
 		return fmt.Errorf("postgres: revoke refresh token: %w", mapErr(err))
 	}
@@ -431,7 +456,7 @@ func (db *DB) RevokeRefreshToken(ctx context.Context, token string) error {
 func (db *DB) RevokeUserRefreshTokens(ctx context.Context, userID int64) error {
 	ctx, cancel := withTimeout(ctx)
 	defer cancel()
-	if _, err := juice.ExecContext(ctx, db.engine, stRefreshRevokeByUser, struct{ UserID int64 }{userID}); err != nil {
+	if _, err := juice.ExecContext(juice.ContextWithManager(ctx, db.engine), stRefreshRevokeByUser, struct{ UserID int64 }{userID}); err != nil {
 		return fmt.Errorf("postgres: revoke user refresh tokens: %w", mapErr(err))
 	}
 	return nil
@@ -442,7 +467,7 @@ func (db *DB) RevokeUserRefreshTokens(ctx context.Context, userID int64) error {
 func (db *DB) CleanupExpired(ctx context.Context) error {
 	ctx, cancel := withTimeout(ctx)
 	defer cancel()
-	if _, err := juice.ExecContext(ctx, db.engine, stRefreshCleanup, nil); err != nil {
+	if _, err := juice.ExecContext(juice.ContextWithManager(ctx, db.engine), stRefreshCleanup, nil); err != nil {
 		return fmt.Errorf("postgres: cleanup expired: %w", mapErr(err))
 	}
 	return nil
@@ -463,7 +488,7 @@ func (db *DB) RegisterTOTPFailure(ctx context.Context, userID int64, maxAttempts
 	row, err := juice.QueryContext[struct {
 		FailedAttempts int        `column:"totp_failed_attempts"`
 		LockedUntil    *time.Time `column:"totp_locked_until"`
-	}](ctx, db.engine, stTOTPRegisterFailure, param)
+	}](juice.ContextWithManager(ctx, db.engine), stTOTPRegisterFailure, param)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return false, fmt.Errorf("postgres: totp failure: %w", store.ErrNotFound)
@@ -490,7 +515,7 @@ func (db *DB) UpdateTOTPLastTimestep(ctx context.Context, userID int64, timestep
 	}{userID, timestep}
 	ctx, cancel := withTimeout(ctx)
 	defer cancel()
-	_, err := juice.QueryContext[int64](ctx, db.engine, stTOTPUpdateTimestep, param)
+	_, err := juice.QueryContext[int64](juice.ContextWithManager(ctx, db.engine), stTOTPUpdateTimestep, param)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return store.ErrTOTPReplay

@@ -77,11 +77,12 @@ func registerDrivers(c driver.Connector) {
 }
 
 // PoolConfig — параметры pgxpool (значения по умолчанию из плана:
-// MaxConns 3, MinConns 0, MaxConnIdleTime 1m, HealthCheckPeriod — дефолт).
+// MaxConns 3, MinConns 0, MaxConnIdleTime 1m, HealthCheckPeriod 5m.
 type PoolConfig struct {
-	MaxConns        int32
-	MinConns        int32
-	MaxConnIdleTime time.Duration
+	MaxConns          int32
+	MinConns          int32
+	MaxConnIdleTime   time.Duration
+	HealthCheckPeriod time.Duration
 }
 
 func (c PoolConfig) withDefaults() PoolConfig {
@@ -93,6 +94,9 @@ func (c PoolConfig) withDefaults() PoolConfig {
 	}
 	if c.MaxConnIdleTime <= 0 {
 		c.MaxConnIdleTime = time.Minute
+	}
+	if c.HealthCheckPeriod <= 0 {
+		c.HealthCheckPeriod = 5 * time.Minute
 	}
 	return c
 }
@@ -129,6 +133,7 @@ func Open(ctx context.Context, dsn string, cfg PoolConfig) (*DB, error) {
 	poolCfg.MaxConns = cfg.MaxConns
 	poolCfg.MinConns = cfg.MinConns
 	poolCfg.MaxConnIdleTime = cfg.MaxConnIdleTime
+	poolCfg.HealthCheckPeriod = cfg.HealthCheckPeriod
 
 	pool, err := pgxpool.NewWithConfig(ctx, poolCfg)
 	if err != nil {

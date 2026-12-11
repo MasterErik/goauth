@@ -20,7 +20,7 @@
     <update id="sessionRotate">
         UPDATE auth.sessions
         SET id_hash = #{NewHash}, last_seen_at = now(), updated_at = now()
-        WHERE id_hash = #{OldHash}
+        WHERE id_hash = #{OldHash} AND expires_at > now()
         RETURNING id
     </update>
 

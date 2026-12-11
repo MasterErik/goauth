@@ -1,9 +1,9 @@
 module goauth
 
-go 1.27
+go 1.25.0
 
 require (
-	github.com/go-juicedev/juice v1.27.2
+	github.com/go-juicedev/juice v1.25.19
 	github.com/jackc/pgx/v5 v5.13.0
 )
 

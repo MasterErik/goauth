@@ -7,7 +7,11 @@
 <mapper namespace="goauth.oidc">
 
     <select id="clientByID">
-        SELECT client_id, redirect_uris, post_logout_redirect_uris
+        <!-- juice v1.25 не конвертирует text[] в []string при сканировании,
+             поэтому массивы приходят как JSON-текст и разбираются в repo.go. -->
+        SELECT client_id,
+               array_to_json(redirect_uris)::text AS redirect_uris,
+               array_to_json(post_logout_redirect_uris)::text AS post_logout_redirect_uris
         FROM auth.clients
         WHERE client_id = #{ClientID}
     </select>

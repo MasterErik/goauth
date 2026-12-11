@@ -340,6 +340,46 @@ func TestEphemeralStateAndBackupCode(t *testing.T) {
 	}
 }
 
+// Reuse индивидуально отозванного токена: отзыв семьи коммитится, поэтому
+// grace-сиблинги, отчеканенные до отзыва, не остаются активными.
+func TestRefreshReuseOfRevokedRevokesSiblings(t *testing.T) {
+	ctx := context.Background()
+	u := mustCreateUser(t, uniqueEmail("revoked-reuse"))
+
+	ttl := time.Hour
+	grace := 1500 * time.Millisecond
+
+	_, r1, err := testDB.CreateRefreshFamily(ctx, u.ID, ttl)
+	if err != nil {
+		t.Fatalf("create family: %v", err)
+	}
+	r2, _, err := testDB.RotateRefreshToken(ctx, r1, ttl, grace)
+	if err != nil {
+		t.Fatalf("rotate r1: %v", err)
+	}
+	// Grace-сиблинг r3: повторная ротация r1 в пределах grace.
+	r3, _, err := testDB.RotateRefreshToken(ctx, r1, ttl, grace)
+	if err != nil {
+		t.Fatalf("rotate r1 within grace: %v", err)
+	}
+
+	// Индивидуальный отзыв r2 (logout одного токена), затем его replay.
+	if err := testDB.RevokeRefreshToken(ctx, r2); err != nil {
+		t.Fatalf("revoke r2: %v", err)
+	}
+	if _, _, err := testDB.RotateRefreshToken(ctx, r2, ttl, grace); !errors.Is(err, store.ErrTokenReuse) {
+		t.Fatalf("replay revoked r2: got %v, want ErrTokenReuse", err)
+	}
+
+	// Семья отозвана: сиблинги r1/r3 больше не дают новых токенов.
+	if _, _, err := testDB.RotateRefreshToken(ctx, r3, ttl, grace); !errors.Is(err, store.ErrTokenReuse) {
+		t.Errorf("sibling r3 after revoked replay: got %v, want ErrTokenReuse", err)
+	}
+	if _, _, err := testDB.RotateRefreshToken(ctx, r1, ttl, grace); !errors.Is(err, store.ErrTokenReuse) {
+		t.Errorf("sibling r1 after revoked replay: got %v, want ErrTokenReuse", err)
+	}
+}
+
 // --- Refresh: ротация, grace, reuse отзывает семью ---------------------------
 
 func TestRefreshRotationGraceAndReuse(t *testing.T) {
