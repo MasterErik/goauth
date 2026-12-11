@@ -198,7 +198,7 @@ func (s *Server) Mount(mux *http.ServeMux) {
 	mux.Handle("POST /password-reset/confirm", loginLimiter(sec(http.HandlerFunc(s.resetConfirmSubmit))))
 
 	// Авторизованные (cookie-сессия).
-	mux.Handle("GET /", sec(s.requireSession(s.homeRedirect)))
+	mux.Handle("GET /{$}", sec(s.requireSession(s.homeRedirect)))
 	mux.Handle("GET /profile", sec(s.requireSession(s.profilePage)))
 	mux.Handle("POST /profile/change-password", sec(s.requireSession(s.changePasswordSubmit)))
 	mux.Handle("GET /profile/totp/setup", sec(s.requireSession(s.totpSetupPage)))

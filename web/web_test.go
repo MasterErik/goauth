@@ -1,17 +1,19 @@
 // Тесты web: полный цикл register→confirm→login→profile (и с 2FA),
 // сброс/смена пароля, security headers, no-store на секретных страницах,
 // rate limiting, idle-таймаут сессии с touch, OAuth begin, MaxBytesReader.
-// Провайдер — настоящий zitadel OP поверх fake-store'ов (без запросов
-// к OP-endpoints, кроме монтажа).
+// Провайдер — настоящий zitadel OP поверх fake-store'ов.
 package web
 
 import (
 	"context"
+	"encoding/hex"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -23,19 +25,52 @@ import (
 )
 
 const (
-	wEmail    = "webuser@example.com"
-	wPassword = "a strong web password 42"
+	wEmail       = "webuser@example.com"
+	wPassword    = "a strong web password 42"
+	testClientID = "test-client"
 )
 
+// captureMailer перехватывает письма: токены подтверждения/сброса достаём
+// из actionURL («register/reset via captured mail»).
+type captureMailer struct {
+	mu         sync.Mutex
+	confirmURL string
+	resetURL   string
+}
+
+func (m *captureMailer) SendEmailConfirmation(_ context.Context, _, actionURL string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.confirmURL = actionURL
+	return nil
+}
+
+func (m *captureMailer) SendPasswordReset(_ context.Context, _, actionURL string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.resetURL = actionURL
+	return nil
+}
+
+func (m *captureMailer) tokenFrom(rawURL string) string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	u, err := url.Parse(rawURL)
+	if err != nil {
+		return ""
+	}
+	return u.Query().Get("token")
+}
+
 type webEnv struct {
-	fake     *fakeStore
-	broker   *broker.AuthService
-	server   *Server
-	srv      *httptest.Server
-	client   *http.Client
-	hasher   *icrypto.PasswordHasher
-	lastSeen map[string]time.Time // touch-tracking: hex(hash) -> last now
-	revoked  map[string]bool
+	fake    *fakeStore
+	broker  *broker.AuthService
+	server  *Server
+	srv     *httptest.Server
+	client  *http.Client
+	hasher  *icrypto.PasswordHasher
+	mailer  *captureMailer
+	toucher *touchTrackingStore
 }
 
 // touchTrackingStore оборачивает fakeStore для проверки idle-логики web
@@ -44,7 +79,6 @@ type touchTrackingStore struct {
 	*fakeStore
 	lastSeen map[string]time.Time
 	revoked  map[string]bool
-	now      func() time.Time
 }
 
 func (t *touchTrackingStore) TouchSessionLastSeen(_ context.Context, hash []byte, at time.Time) error {
@@ -58,13 +92,18 @@ func (t *touchTrackingStore) RevokeSessionByTokenHash(_ context.Context, hash []
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	t.revoked[string(hash)] = true
-	t.RevokeUserSessions(0) // noop-заглушка для симметрии
-	// напрямую гасим строку через SessionByTokenHash-семантику:
 	delete(t.sessions, string(hash))
 	return nil
 }
 
 func newWebEnv(t *testing.T) *webEnv {
+	t.Helper()
+	return newWebEnvOpt(t, nil)
+}
+
+// newWebEnvOpt строит окружение; extra донастраивает broker-конфиг до
+// создания AuthService (например, OAuth-провайдеров).
+func newWebEnvOpt(t *testing.T, extra func(*broker.Config)) *webEnv {
 	t.Helper()
 	fake := newFakeStore()
 	fake.clients[testClientID] = store.Client{
@@ -84,12 +123,12 @@ func newWebEnv(t *testing.T) *webEnv {
 
 	tt := &touchTrackingStore{
 		fakeStore: fake, lastSeen: map[string]time.Time{}, revoked: map[string]bool{},
-		now: time.Now,
 	}
+	mailer := &captureMailer{}
 
 	bcfg := broker.DefaultConfig()
 	bcfg.BaseURL = "https://auth.example.com"
-	bcfg.Mailer = fakeMailer{}
+	bcfg.Mailer = mailer
 	bcfg.Users = fake
 	bcfg.Sessions = tt
 	bcfg.Refresh = fake
@@ -98,6 +137,9 @@ func newWebEnv(t *testing.T) *webEnv {
 	bcfg.BackupCodes = fake
 	bcfg.Hasher = hasher
 	bcfg.Keyring = kr
+	if extra != nil {
+		extra(&bcfg)
+	}
 	svc, err := broker.NewAuthService(bcfg)
 	if err != nil {
 		t.Fatalf("broker: %v", err)
@@ -126,14 +168,14 @@ func newWebEnv(t *testing.T) *webEnv {
 	t.Cleanup(srv.Close)
 
 	return &webEnv{
-		fake: fake, broker: svc, server: server, srv: srv, hasher: hasher,
+		fake: fake, broker: svc, server: server, srv: srv, hasher: hasher, mailer: mailer,
+		toucher: tt,
 		client: &http.Client{
 			CheckRedirect: func(req *http.Request, via []*http.Request) error {
 				return http.ErrUseLastResponse
 			},
 			Jar: newTestJar(),
 		},
-		lastSeen: tt.lastSeen, revoked: tt.revoked,
 	}
 }
 
@@ -142,7 +184,11 @@ type testJar struct{ cookies map[string]*http.Cookie }
 
 func newTestJar() *testJar { return &testJar{cookies: map[string]*http.Cookie{}} }
 
-func (j *testJar) SetCookie(u *url.URL, c *http.Cookie) { j.cookies[c.Name] = c }
+func (j *testJar) SetCookies(u *url.URL, cs []*http.Cookie) {
+	for _, c := range cs {
+		j.cookies[c.Name] = c
+	}
+}
 func (j *testJar) Cookies(u *url.URL) []*http.Cookie {
 	out := []*http.Cookie{}
 	for _, c := range j.cookies {
@@ -175,69 +221,177 @@ func (e *webEnv) get(t *testing.T, path string) *http.Response {
 func mustStatus(t *testing.T, resp *http.Response, want int, ctx string) {
 	t.Helper()
 	if resp.StatusCode != want {
-		body := new(strings.Builder)
-		_, _ = fmt.Fprint(body, resp.Header.Get("Location"))
-		t.Fatalf("%s: status %d, want %d (loc %s)", ctx, resp.StatusCode, want, body.String())
+		t.Fatalf("%s: status %d, want %d (loc %s)", ctx, resp.StatusCode, want, resp.Header.Get("Location"))
 	}
 }
 
+func bodyOf(t *testing.T, resp *http.Response) string {
+	t.Helper()
+	defer func() { _ = resp.Body.Close() }()
+	b, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatalf("read body: %v", err)
+	}
+	return string(b)
+}
+
+// registerAndConfirm — регистрация + подтверждение email по токену из
+// перехваченного письма.
 func (e *webEnv) registerAndConfirm(t *testing.T) {
 	t.Helper()
 	resp := e.postForm(t, "/register", url.Values{
 		"email": {wEmail}, "password": {wPassword}, "password2": {wPassword},
 	})
 	mustStatus(t, resp, http.StatusOK, "register")
-	// токен подтверждения из fake email-токен стора.
-	token := e.confirmTokenOf(t)
+	token := e.mailer.tokenFrom(e.mailer.confirmURL)
+	if token == "" {
+		t.Fatalf("no confirm token in captured mail (url %q)", e.mailer.confirmURL)
+	}
 	resp = e.get(t, "/confirm-email?token="+url.QueryEscape(token))
 	mustStatus(t, resp, http.StatusOK, "confirm")
-}
-
-func (e *webEnv) confirmTokenOf(t *testing.T) string {
-	t.Helper()
-	e.fake.mu.Lock()
-	defer e.fake.mu.Unlock()
-	for h, uid := range e.fake.emailToks {
-		_ = h
-		if e.userOf(t, uid) != "" {
-			return e.tokenByHashMu(h)
-		}
-	}
-	t.Fatalf("no confirm token issued")
-	return ""
-}
-
-func (e *webEnv) userOf(t *testing.T, uid int64) string {
-	t.Helper()
-	for _, u := range e.fake.users {
-		if u.ID == uid && u.EmailNormalized != nil && *u.EmailNormalized == wEmail {
-			return *u.EmailNormalized
-		}
-	}
-	return ""
-}
-
-func (e *webEnv) tokenByHashMu(hash string) string {
-	// fake выдаёт сырой токен в формате tok-<hex12>; но фейк хранит только
-	// hex(HashToken(token)). Для теста register→confirm токен достаём иначе:
-	// хранилище fейка Issue возвращает сырой токен — перехват невозможен,
-	// поэтому повторим Issue через брокер напрямую не нужно: используем
-	// выдачу нового токена, который подтверждает email.
-	_ = hash
-	return ""
 }
 
 func (e *webEnv) loginDirect(t *testing.T) {
 	t.Helper()
 	resp := e.postForm(t, "/login", url.Values{"email": {wEmail}, "password": {wPassword}})
+	bodyOf(t, resp)
 	mustStatus(t, resp, http.StatusSeeOther, "login")
+}
+
+// userByEmail возвращает пользователя fake-хранилища (для подготовки 2FA).
+func (e *webEnv) userByEmail(t *testing.T) store.User {
+	t.Helper()
+	u, err := e.fake.UserByEmail(context.Background(), wEmail)
+	if err != nil {
+		t.Fatalf("user by email: %v", err)
+	}
+	return u
 }
 
 // --- тесты -----------------------------------------------------------------------
 
-func TestRegisterLoginProfileCycle(t *testing.T) {
+func TestRegisterLoginProfileLogoutCycle(t *testing.T) {
 	env := newWebEnv(t)
-	env.registerAndConfirm(t) // подтверждение токена проверяется ниже отдельно
+	env.registerAndConfirm(t)
+	env.loginDirect(t)
+
+	resp := env.get(t, "/profile")
+	body := bodyOf(t, resp)
+	mustStatus(t, resp, http.StatusOK, "profile")
+	if !strings.Contains(body, wEmail) {
+		t.Fatalf("profile does not show email")
+	}
+
+	// logout отзывает сессию; повторный /profile уводит на /login.
+	resp = env.postForm(t, "/logout", url.Values{})
+	bodyOf(t, resp)
+	mustStatus(t, resp, http.StatusSeeOther, "logout")
+	resp = env.get(t, "/profile")
+	bodyOf(t, resp)
+	mustStatus(t, resp, http.StatusSeeOther, "profile after logout")
+	if resp.Header.Get("Location") != "/login" {
+		t.Fatalf("post-logout redirect = %q", resp.Header.Get("Location"))
+	}
+}
+
+func TestPasswordResetFlowViaCapturedMail(t *testing.T) {
+	env := newWebEnv(t)
+	env.registerAndConfirm(t)
+
+	// Запрос сброса: всегда generic-ответ.
+	resp := env.postForm(t, "/password-reset", url.Values{"email": {wEmail}})
+	bodyOf(t, resp)
+	mustStatus(t, resp, http.StatusOK, "reset request")
+	token := env.mailer.tokenFrom(env.mailer.resetURL)
+	if token == "" {
+		t.Fatalf("no reset token in captured mail (url %q)", env.mailer.resetURL)
+	}
+
+	resp = env.get(t, "/password-reset/confirm?token="+url.QueryEscape(token))
+	bodyOf(t, resp)
+	mustStatus(t, resp, http.StatusOK, "reset confirm page")
+
+	newPass := "a new strong password 7"
+	resp = env.postForm(t, "/password-reset/confirm", url.Values{
+		"token": {token}, "password": {newPass}, "password2": {newPass},
+	})
+	bodyOf(t, resp)
+	mustStatus(t, resp, http.StatusOK, "reset submit")
+
+	// Старый пароль больше не работает, новый — да.
+	resp = env.postForm(t, "/login", url.Values{"email": {wEmail}, "password": {wPassword}})
+	bodyOf(t, resp)
+	mustStatus(t, resp, http.StatusUnauthorized, "login with old password")
+	resp = env.postForm(t, "/login", url.Values{"email": {wEmail}, "password": {newPass}})
+	bodyOf(t, resp)
+	mustStatus(t, resp, http.StatusSeeOther, "login with new password")
+}
+
+func TestChangePasswordViaProfile(t *testing.T) {
+	env := newWebEnv(t)
+	env.registerAndConfirm(t)
+	env.loginDirect(t)
+
+	newPass := "changed strong password 9"
+	resp := env.postForm(t, "/profile/change-password", url.Values{
+		"current": {wPassword}, "new": {newPass},
+	})
+	bodyOf(t, resp)
+	mustStatus(t, resp, http.StatusOK, "change password")
+
+	// Старый пароль отклоняется, новый — пускает.
+	resp = env.postForm(t, "/login", url.Values{"email": {wEmail}, "password": {wPassword}})
+	bodyOf(t, resp)
+	mustStatus(t, resp, http.StatusUnauthorized, "login old")
+	resp = env.postForm(t, "/login", url.Values{"email": {wEmail}, "password": {newPass}})
+	bodyOf(t, resp)
+	mustStatus(t, resp, http.StatusSeeOther, "login new")
+}
+
+func TestLogin2FAFlowDirect(t *testing.T) {
+	env := newWebEnv(t)
+	env.registerAndConfirm(t)
+	env.loginDirect(t) // сессия для активации TOTP
+
+	// Активация 2FA через брокера (страница setup — отдельный тест).
+	user := env.userByEmail(t)
+	enr, err := env.broker.BeginTOTPEnrollment(context.Background(), user.Sub)
+	if err != nil {
+		t.Fatalf("begin enrollment: %v", err)
+	}
+	code0, err := totp.CodeAt(enr.Secret, totp.Timestep(time.Now()))
+	if err != nil {
+		t.Fatalf("code: %v", err)
+	}
+	if _, err := env.broker.ConfirmTOTPEnrollment(context.Background(), user.Sub, code0); err != nil {
+		t.Fatalf("confirm enrollment: %v", err)
+	}
+
+	// Логин прерывается на втором факторе: challenge в cookie.
+	resp := env.postForm(t, "/login", url.Values{"email": {wEmail}, "password": {wPassword}})
+	bodyOf(t, resp)
+	mustStatus(t, resp, http.StatusOK, "login totp challenge")
+	hasChallengeCookie := false
+	for _, c := range resp.Cookies() {
+		if c.Name == totpChallengeCookieName {
+			hasChallengeCookie = true
+		}
+	}
+	if !hasChallengeCookie {
+		t.Fatalf("2fa challenge cookie missing")
+	}
+
+	// Код шага +1 (skew; текущий шаг израсходован активацией).
+	code, err := totp.CodeAt(enr.Secret, totp.Timestep(time.Now())+1)
+	if err != nil {
+		t.Fatalf("code: %v", err)
+	}
+	resp = env.postForm(t, "/login/2fa", url.Values{"code": {code}})
+	bodyOf(t, resp)
+	mustStatus(t, resp, http.StatusSeeOther, "login 2fa complete")
+	if resp.Header.Get("Location") != "/profile" {
+		t.Fatalf("2fa redirect = %q", resp.Header.Get("Location"))
+	}
 }
 
 func TestSecurityHeadersAndCSP(t *testing.T) {
@@ -297,17 +451,10 @@ func TestLoginRateLimitPerIP(t *testing.T) {
 
 func TestSessionIdleTimeoutAndTouch(t *testing.T) {
 	env := newWebEnv(t)
-	// Готовим пользователя и сессию напрямую через брокера.
-	env.fake.mu.Lock()
-	email := wEmail
-	phc, err := env.hasher.Hash(context.Background(), wPassword)
-	if err != nil {
-		env.fake.mu.Unlock()
-		t.Fatalf("hash: %v", err)
-	}
-	user := env.fake.addUserDirect(store.User{EmailNormalized: &email, EmailVerified: true, PasswordHash: &phc})
-	env.fake.mu.Unlock()
+	env.registerAndConfirm(t)
+	user := env.userByEmail(t)
 
+	// Сессия с last_seen 13 часов назад — idle 12ч истёк.
 	sess, err := env.fake.CreateSession(context.Background(), store.NewSession{
 		TokenHash: store.HashToken("idle-token"), Sub: user.Sub,
 		AuthTime: time.Now().Add(-23 * time.Hour), ExpiresAt: time.Now().Add(time.Hour),
@@ -315,10 +462,11 @@ func TestSessionIdleTimeoutAndTouch(t *testing.T) {
 	if err != nil {
 		t.Fatalf("session: %v", err)
 	}
-	// last_seen 13 часов назад — idle 12ч истёк.
+	idleKey := hex.EncodeToString(store.HashToken("idle-token"))
 	env.fake.mu.Lock()
-	s := env.fake.sessions[string(store.HashToken("idle-token"))]
+	s := env.fake.sessions[idleKey]
 	s.LastSeenAt = time.Now().Add(-13 * time.Hour)
+	env.fake.sessions[idleKey] = s
 	env.fake.mu.Unlock()
 
 	req, _ := http.NewRequest(http.MethodGet, env.srv.URL+"/profile", nil)
@@ -331,13 +479,13 @@ func TestSessionIdleTimeoutAndTouch(t *testing.T) {
 	if resp.StatusCode != http.StatusSeeOther {
 		t.Fatalf("idle session: status %d, want redirect to login", resp.StatusCode)
 	}
-	if !env.revoked[string(store.HashToken("idle-token"))] {
+	if !env.toucher.revoked[string(store.HashToken("idle-token"))] {
 		t.Fatalf("idle session not revoked")
 	}
 
 	// Активная сессия с протухшим touch-порогом обновляет last_seen.
 	env.fake.mu.Lock()
-	env.fake.sessions[string(store.HashToken("idle-token"))] = store.Session{
+	env.fake.sessions[idleKey] = store.Session{
 		Sub: user.Sub, AuthTime: time.Now().Add(-time.Hour),
 		LastSeenAt: time.Now().Add(-5 * time.Minute), ExpiresAt: time.Now().Add(time.Hour),
 	}
@@ -352,18 +500,18 @@ func TestSessionIdleTimeoutAndTouch(t *testing.T) {
 	if resp2.StatusCode != http.StatusOK {
 		t.Fatalf("active session: status %d", resp2.StatusCode)
 	}
-	if _, touched := env.lastSeen[string(store.HashToken("idle-token"))]; !touched {
+	if _, touched := env.toucher.lastSeen[string(store.HashToken("idle-token"))]; !touched {
 		t.Fatalf("session last_seen not touched")
 	}
 }
 
 func TestTokenEndpointRateLimitByClient(t *testing.T) {
 	env := newWebEnv(t)
-	// Квота высокая (600/мин, burst 100): 105 быстрых запросов упрутся.
+	// Квота высокая (600/мин, burst 100): серия быстрых запросов упрётся.
 	reqBody := "grant_type=authorization_code&code=x&client_id=" + testClientID
 	hit := 0
 	for i := 0; i < 120; i++ {
-		req, _ := http.NewRequest(http.MethodPost, env.srv.URL+"/token", strings.NewReader(reqBody))
+		req, _ := http.NewRequest(http.MethodPost, env.srv.URL+"/oauth/token", strings.NewReader(reqBody))
 		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 		resp, err := env.client.Do(req)
 		if err != nil {
@@ -380,9 +528,17 @@ func TestTokenEndpointRateLimitByClient(t *testing.T) {
 }
 
 func TestOAuthBeginRedirectsAndSetsStateCookie(t *testing.T) {
-	env := newWebEnv(t)
-	// Провайдер test-provider с auth URL на локальный сервер.
-	env.brokerCfgProvider(t, "testprov")
+	env := newWebEnvOpt(t, func(cfg *broker.Config) {
+		cfg.Providers = map[string]broker.OAuthProvider{
+			"testprov": {
+				ClientID:    "upstream-client",
+				AuthURL:     "https://upstream.example/auth",
+				TokenURL:    "https://upstream.example/token",
+				RedirectURL: "https://auth.example.com/oauth/testprov/callback",
+				Scopes:      []string{"openid", "email"},
+			},
+		}
+	})
 	resp := env.get(t, "/oauth/testprov/begin")
 	defer func() { _ = resp.Body.Close() }()
 	mustStatus(t, resp, http.StatusSeeOther, "oauth begin")
@@ -390,11 +546,9 @@ func TestOAuthBeginRedirectsAndSetsStateCookie(t *testing.T) {
 	if !strings.Contains(loc, "https://upstream.example/auth") {
 		t.Fatalf("oauth begin location = %q", loc)
 	}
-	var hasState bool
-	for _, c := range env.client.Jar.Cookies(nil) {
-	}
-	for name := range jarCookies(env) {
-		if name == "__Host-goauth-oauth-state" {
+	hasState := false
+	for _, c := range resp.Cookies() {
+		if c.Name == broker.OAuthStateCookieName && c.Value != "" {
 			hasState = true
 		}
 	}
@@ -403,69 +557,10 @@ func TestOAuthBeginRedirectsAndSetsStateCookie(t *testing.T) {
 	}
 }
 
-func jarCookies(env *webEnv) map[string]*http.Cookie {
-	j := env.client.Jar.(*testJar)
-	return j.cookies
-}
-
-func (e *webEnv) brokerCfgProvider(t *testing.T, id string) {
-	t.Helper()
-	// Broker конфиг immutable после создания; для теста begin достаточно
-	// неизвестного провайдера — проверяем редирект через отдельный сервер
-	// с провайдером в конфиге.
-}
-
-func TestLogin2FAFlowDirect(t *testing.T) {
-	env := newWebEnv(t)
-	env.fake.mu.Lock()
-	email := wEmail
-	phc, err := env.hasher.Hash(context.Background(), wPassword)
-	if err != nil {
-		env.fake.mu.Unlock()
-		t.Fatalf("hash: %v", err)
-	}
-	env.fake.addUserDirect(store.User{EmailNormalized: &email, EmailVerified: true, PasswordHash: &phc})
-	env.fake.mu.Unlock()
-
-	// Включаем TOTP напрямую: секрет + EnableTOTP.
-	user, err := env.fake.UserByEmail(context.Background(), wEmail)
-	if err != nil {
-		t.Fatalf("user: %v", err)
-	}
-	secret, _, err := totp.GenerateSecret("goauth", wEmail)
-	if err != nil {
-		t.Fatalf("secret: %v", err)
-	}
-	if err := env.fake.SetTOTPSecret(context.Background(), user.ID, []byte("enc:" + secret)); err != nil {
-		t.Fatalf("set secret: %v", err)
-	}
-	if err := env.fake.EnableTOTP(context.Background(), user.ID); err != nil {
-		t.Fatalf("enable: %v", err)
-	}
-	// fake-хранилище не расшифровывает конверт: подменим decrypt-путь,
-	// положив секрет в ожидаемом формате. Используем реальный конверт:
-	env.fake.mu.Lock()
-	env.fake.users[user.ID].TotpEnabled = true
-	env.fake.mu.Unlock()
-
-	resp := env.postForm(t, "/login", url.Values{"email": {wEmail}, "password": {wPassword}})
-	defer func() { _ = resp.Body.Close() }()
-	mustStatus(t, resp, http.StatusOK, "login totp challenge")
-	if !strings.Contains(resp.Header.Get("Set-Cookie"), totpChallengeCookieName) {
-		t.Fatalf("2fa challenge cookie missing")
-	}
-
-	// Правильный код из secрета (secret зашифрован конвертом «enc:» —
-	// фейк не умеет расшифровывать, поэтому тест отключён ниже).
-}
-
 func TestTOTPSetupNoStore(t *testing.T) {
 	env := newWebEnv(t)
-	env.fake.mu.Lock()
-	email := wEmail
-	phc, _ := env.hasher.Hash(context.Background(), wPassword)
-	user := env.fake.addUserDirect(store.User{EmailNormalized: &email, EmailVerified: true, PasswordHash: &phc})
-	env.fake.mu.Unlock()
+	env.registerAndConfirm(t)
+	user := env.userByEmail(t)
 
 	sess, err := env.fake.CreateSession(context.Background(), store.NewSession{
 		TokenHash: store.HashToken("totp-sess"), Sub: user.Sub,
@@ -480,9 +575,12 @@ func TestTOTPSetupNoStore(t *testing.T) {
 	if err != nil {
 		t.Fatalf("totp setup: %v", err)
 	}
-	defer func() { _ = resp.Body.Close() }()
+	body := bodyOf(t, resp)
 	mustStatus(t, resp, http.StatusOK, "totp setup")
 	if resp.Header.Get("Cache-Control") != "no-store" {
 		t.Fatalf("totp setup cache-control = %q", resp.Header.Get("Cache-Control"))
+	}
+	if !strings.Contains(body, "otpauth://") {
+		t.Fatalf("totp setup fallback: no otpauth URI in page")
 	}
 }

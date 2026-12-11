@@ -8,9 +8,11 @@ package postgres
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
+	"reflect"
 	"sync"
 	"testing"
 	"time"
@@ -736,7 +738,16 @@ func TestRuntimeStatesCRUD(t *testing.T) {
 	if err != nil {
 		t.Fatalf("get: %v", err)
 	}
-	if string(rs.Payload) != string(payload2) || rs.Subject == nil || *rs.Subject != "sub-1" {
+	// Колонка jsonb нормализует JSON (порядок ключей/пробелы): сравниваем
+	// семантически, не побайтово.
+	var gotPayload, wantPayload map[string]any
+	if err := json.Unmarshal(rs.Payload, &gotPayload); err != nil {
+		t.Fatalf("unmarshal got payload: %v", err)
+	}
+	if err := json.Unmarshal(payload2, &wantPayload); err != nil {
+		t.Fatalf("unmarshal want payload: %v", err)
+	}
+	if !reflect.DeepEqual(gotPayload, wantPayload) || rs.Subject == nil || *rs.Subject != "sub-1" {
 		t.Fatalf("runtime state = %+v", rs)
 	}
 	// удаление по kind+key идемпотентно.
@@ -781,8 +792,8 @@ func TestRuntimeStatesCRUD(t *testing.T) {
 
 func TestFederatedLinkAndLookup(t *testing.T) {
 	ctx := context.Background()
-	u := mustCreateUser(t, uniqueEmail("fed"))
-	other := mustCreateUser(t, uniqueEmail("fed"))
+	u := mustCreateUser(t, uniqueEmail("fed-a"))
+	other := mustCreateUser(t, uniqueEmail("fed-b"))
 
 	if _, err := testDB.UserByFederatedIdentity(ctx, "google", "g-sub-1"); !errors.Is(err, store.ErrNotFound) {
 		t.Fatalf("lookup before link: %v", err)
