@@ -1,0 +1,17 @@
+# Секреты и runtime-материалы
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+
+# Бинари и артефакты сборки
+/bin/
+/server
+*.exe
+*.test
+coverage.out
+
+# Личные/рабочие планы (не коммитятся, см. AGENTS.md)
+.hermes/plans/
+.worktrees/
