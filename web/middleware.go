@@ -88,20 +88,31 @@ func (s *Server) allowIdentity(identity string) bool {
 	return s.perIdentity.Allow("id:" + key)
 }
 
-// opEndpoints оборачивает zitadel OP-handler: rate limiting /token по
-// client_id из формы (высокая квота, не по IP — машины, не люди).
+// opEndpoints оборачивает zitadel OP-handler: Cache-Control: no-store
+// на всех ответах /token (RFC 6749 §5.1 — токены в ответе), MaxBytesReader
+// с 413 на oversized form POST /token и rate limiting /token по client_id
+// из формы (высокая квота, не по IP — машины, не люди).
 func (s *Server) opEndpoints(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method == http.MethodPost &&
-			strings.HasSuffix(r.URL.Path, "/token") &&
+		isToken := strings.HasSuffix(r.URL.Path, "/token")
+		if isToken {
+			noStore(w)
+		}
+		if isToken && r.Method == http.MethodPost &&
 			strings.Contains(r.Header.Get("Content-Type"), "application/x-www-form-urlencoded") {
+			r.Body = http.MaxBytesReader(w, r.Body, maxBodyBytes)
 			// ParseForm кэширует результат: OP-хендлер прочитает ту же форму.
-			if err := r.ParseForm(); err == nil {
-				clientID := r.Form.Get("client_id")
-				if clientID != "" && !s.perClientToken.Allow("client:"+clientID) {
-					retryAfter(w)
+			if err := r.ParseForm(); err != nil {
+				if isMaxBytesError(err) {
+					http.Error(w, "request body too large", http.StatusRequestEntityTooLarge)
 					return
 				}
+				// Прочие ошибки парсинга — на усмотрение OP-хендлера
+				// (invalid_request), как раньше.
+			} else if clientID := r.Form.Get("client_id"); clientID != "" &&
+				!s.perClientToken.Allow("client:"+clientID) {
+				retryAfter(w)
+				return
 			}
 		}
 		next.ServeHTTP(w, r)

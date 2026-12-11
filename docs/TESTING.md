@@ -21,7 +21,10 @@ go test -race -count=1 ./...  # минимум: web, oidc, broker, internal, cmd
   (family+grace, атомарное погашение кодов), без БД.
 - `web`: полный цикл register→confirm(письмо-перехват)→login→profile→
   logout, 2FA-прерывание, сброс/смена пароля, headers/CSP/no-store,
-  rate-limit ключи (IP и client_id), idle+touch сессии, MaxBytes 413.
+  rate-limit ключи (IP и client_id), idle+touch сессии, MaxBytesReader:
+  413 на oversized POST своих страниц и `/oauth/token` (middleware-
+  парсинг формы); прочие OP-endpoints zitadel на непарсящуюся форму
+  отдают свои 400.
 - `cmd/server`: unit-тесты loadConfig (обязательные переменные,
   дефолты, hex/base64 master-key, невалидные значения, fail-fast).
 - Coverage по состоянию этапа 6: `web` ~64%, `oidc` ~73%; `broker`

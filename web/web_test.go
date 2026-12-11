@@ -415,8 +415,8 @@ func TestMaxBytesReaderRejectsHugeBody(t *testing.T) {
 	big := url.Values{"email": {strings.Repeat("a", 64<<10)}}
 	resp := env.postForm(t, "/login", big)
 	defer func() { _ = resp.Body.Close() }()
-	if resp.StatusCode != http.StatusBadRequest {
-		t.Fatalf("huge body: status %d", resp.StatusCode)
+	if resp.StatusCode != http.StatusRequestEntityTooLarge {
+		t.Fatalf("huge body: status %d, want %d", resp.StatusCode, http.StatusRequestEntityTooLarge)
 	}
 }
 
@@ -582,5 +582,51 @@ func TestTOTPSetupNoStore(t *testing.T) {
 	}
 	if !strings.Contains(body, "otpauth://") {
 		t.Fatalf("totp setup fallback: no otpauth URI in page")
+	}
+}
+
+func TestProfileNoStore(t *testing.T) {
+	env := newWebEnv(t)
+	env.registerAndConfirm(t)
+	env.loginDirect(t)
+
+	resp := env.get(t, "/profile")
+	bodyOf(t, resp)
+	mustStatus(t, resp, http.StatusOK, "profile")
+	if resp.Header.Get("Cache-Control") != "no-store" {
+		t.Fatalf("profile cache-control = %q", resp.Header.Get("Cache-Control"))
+	}
+}
+
+func TestTokenEndpointNoStore(t *testing.T) {
+	env := newWebEnv(t)
+	reqBody := "grant_type=authorization_code&code=x&client_id=" + testClientID
+	req, _ := http.NewRequest(http.MethodPost, env.srv.URL+"/oauth/token", strings.NewReader(reqBody))
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	resp, err := env.client.Do(req)
+	if err != nil {
+		t.Fatalf("token post: %v", err)
+	}
+	_ = resp.Body.Close()
+	if resp.Header.Get("Cache-Control") != "no-store" {
+		t.Fatalf("token cache-control = %q", resp.Header.Get("Cache-Control"))
+	}
+}
+
+func TestTokenEndpointOversizedBody413(t *testing.T) {
+	env := newWebEnv(t)
+	big := "grant_type=authorization_code&code=" + strings.Repeat("x", 64<<10) + "&client_id=" + testClientID
+	req, _ := http.NewRequest(http.MethodPost, env.srv.URL+"/oauth/token", strings.NewReader(big))
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	resp, err := env.client.Do(req)
+	if err != nil {
+		t.Fatalf("token oversized post: %v", err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusRequestEntityTooLarge {
+		t.Fatalf("token oversized body: status %d, want %d", resp.StatusCode, http.StatusRequestEntityTooLarge)
+	}
+	if resp.Header.Get("Cache-Control") != "no-store" {
+		t.Fatalf("token oversized cache-control = %q", resp.Header.Get("Cache-Control"))
 	}
 }

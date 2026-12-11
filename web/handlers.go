@@ -28,9 +28,20 @@ func formString(r *http.Request, name string, maxLen int) string {
 	return v
 }
 
+// isMaxBytesError — тело превысило лимит MaxBytesReader.
+func isMaxBytesError(err error) bool {
+	var maxErr *http.MaxBytesError
+	return errors.As(err, &maxErr)
+}
+
 // parsePost парсит форму (MaxBytesReader уже стоит на POST).
+// Oversized body → 413 (*http.MaxBytesError), прочие ошибки формы → 400.
 func parsePost(w http.ResponseWriter, r *http.Request) bool {
 	if err := r.ParseForm(); err != nil {
+		if isMaxBytesError(err) {
+			http.Error(w, "request body too large", http.StatusRequestEntityTooLarge)
+			return false
+		}
 		http.Error(w, "bad request", http.StatusBadRequest)
 		return false
 	}
@@ -347,6 +358,7 @@ func (s *Server) profilePage(w http.ResponseWriter, r *http.Request) {
 	if user.EmailNormalized != nil {
 		email = *user.EmailNormalized
 	}
+	noStore(w)
 	s.renderPage(w, http.StatusOK, "profile.html", pageData{
 		Title: "Профиль", Email: email, EmailVerified: user.EmailVerified, TotpEnabled: user.TotpEnabled,
 	})

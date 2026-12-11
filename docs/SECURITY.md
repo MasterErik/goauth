@@ -57,11 +57,13 @@ Rate limiting (см. ниже), dummy-verify при отсутствии пол�
   `client_id`, `kid`; числовые id не покидают БД.
 - В логах нет паролей, токенов, TOTP-секретов и ссылок писем
   (actionURL содержит токен — mailer без SMTP его не логирует).
-- MaxBytesReader 16 КиБ на всех POST; вход валидируется на границе
-  (длины, типы, допустимые значения) до бизнес-логики.
+- MaxBytesReader 16 КиБ на POST своих страниц и `/oauth/token`
+  (oversized → 413); вход валидируется на границе (длины, типы,
+  допустимые значения) до бизнес-логики.
 - CSP `default-src 'none'` без inline-скриптов, `frame-ancestors 'none'`,
   `Referrer-Policy: no-referrer`, `X-Content-Type-Options: nosniff`,
-  `Cache-Control: no-store` на страницах токенов/секретов TOTP.
+  `Cache-Control: no-store` на ответах `/oauth/token`, странице
+  `/profile` и страницах токенов/секретов TOTP.
 - Секреты — только из env (`DATABASE_URL`, `APP_MASTER_KEY` и т.д.);
   в репозитории лишь `.env.example` без значений.
 
@@ -95,7 +97,7 @@ Rate limiting (см. ниже), dummy-verify при отсутствии пол�
 
 ## 5. Рестарт процесса (семантика OIDC-состояния)
 
-Runtime-состояние OP персистентно в `auth.oauth_runtime_state`
+Runtime-состояние OP персистентно в `auth.oidc_runtime_states`
 (pending auth-requests, мета refresh/access, tombstones кодов), поэтому
 рестарт процесса:
 
