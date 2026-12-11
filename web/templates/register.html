@@ -1,0 +1,8 @@
+{{template "head" .}}
+<form method="post" action="/register">
+<label>Email <input type="email" name="email" required maxlength="254" autocomplete="username"></label>
+<label>Пароль <input type="password" name="password" required minlength="8" maxlength="1024" autocomplete="new-password"></label>
+<label>Повтор пароля <input type="password" name="password2" required maxlength="1024" autocomplete="new-password"></label>
+<button type="submit">Зарегистрироваться</button>
+</form>
+{{template "foot"}}

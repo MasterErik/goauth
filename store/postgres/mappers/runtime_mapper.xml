@@ -1,0 +1,88 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE mapper PUBLIC "-//juice.org//DTD Config 1.0//EN"
+        "https://raw.githubusercontent.com/go-juicedev/juice/refs/heads/main/mapper.dtd">
+<!-- Runtime-состояние OP-адаптера (этап 6), федеративные линковки и
+     touch/одиночный отзыв сессий. JSONB payload сериализуется в repo.go. -->
+<mapper namespace="goauth.runtime">
+
+    <!-- Upsert по (kind, state_key): рестарт-безопасность состояния OP. -->
+    <insert id="stateUpsert">
+        INSERT INTO auth.oidc_runtime_states (kind, state_key, subject, family_id,
+                                               payload, expires_at)
+        VALUES (#{Kind}, #{Key}, #{Subject}, #{FamilyID}, #{Payload}, #{ExpiresAt})
+        ON CONFLICT (kind, state_key)
+        DO UPDATE SET subject = EXCLUDED.subject,
+                      family_id = EXCLUDED.family_id,
+                      payload = EXCLUDED.payload,
+                      expires_at = EXCLUDED.expires_at,
+                      updated_at = now()
+        RETURNING id
+    </insert>
+
+    <select id="stateGet">
+        SELECT kind, state_key, subject, family_id, payload, expires_at
+        FROM auth.oidc_runtime_states
+        WHERE kind = #{Kind} AND state_key = #{Key} AND expires_at > now()
+    </select>
+
+    <!-- Идемпотентное удаление: ноль строк — не ошибка. -->
+    <delete id="stateDelete">
+        DELETE FROM auth.oidc_runtime_states
+        WHERE kind = #{Kind} AND state_key = #{Key}
+    </delete>
+
+    <delete id="stateDeleteBySubject">
+        DELETE FROM auth.oidc_runtime_states
+        WHERE kind = #{Kind} AND subject = #{Subject}
+    </delete>
+
+    <delete id="stateDeleteByFamily">
+        DELETE FROM auth.oidc_runtime_states
+        WHERE family_id = #{FamilyID}
+    </delete>
+
+    <delete id="stateCleanupExpired">
+        DELETE FROM auth.oidc_runtime_states
+        WHERE expires_at &lt;= now()
+    </delete>
+
+    <!-- федеративные линковки (этап 4 gap, этап 6) -->
+
+    <!-- Повторная привязка той же пары к тому же пользователю — успех;
+         к другому — уникальность (provider, subject) даёт конфликт. -->
+    <insert id="federatedLink">
+        INSERT INTO auth.federated_identities (user_id, provider, subject)
+        VALUES (#{UserID}, #{Provider}, #{Subject})
+        ON CONFLICT (provider, subject)
+        DO UPDATE SET user_id = EXCLUDED.user_id, updated_at = now()
+        WHERE auth.federated_identities.user_id = EXCLUDED.user_id
+        RETURNING id
+    </insert>
+
+    <select id="federatedUser">
+        SELECT u.id, u.sub, u.email_normalized, u.email_verified, u.password_hash,
+               u.totp_secret_enc, u.totp_enabled, u.totp_last_timestep,
+               u.totp_failed_attempts, u.totp_locked_until,
+               u.created_at, u.updated_at, u.deleted_at
+        FROM auth.federated_identities fi
+        JOIN auth.users u ON u.id = fi.user_id
+        WHERE fi.provider = #{Provider} AND fi.subject = #{Subject}
+    </select>
+
+    <!-- сессии: touch last_seen (idle 12ч) и одиночный отзыв (этап 6) -->
+
+    <update id="sessionTouchLastSeen">
+        UPDATE auth.sessions
+        SET last_seen_at = #{Now}, updated_at = now()
+        WHERE id_hash = #{Hash} AND expires_at > now()
+        RETURNING id
+    </update>
+
+    <update id="sessionRevokeByHash">
+        UPDATE auth.sessions
+        SET expires_at = now(), updated_at = now()
+        WHERE id_hash = #{Hash}
+        RETURNING id
+    </update>
+
+</mapper>

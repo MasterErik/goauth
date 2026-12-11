@@ -710,3 +710,135 @@ func TestRevokeRefreshFamily(t *testing.T) {
 	}
 	_ = fam2
 }
+
+// --- OIDCRuntimeStore (этап 6) --------------------------------------------------
+
+func TestRuntimeStatesCRUD(t *testing.T) {
+	ctx := context.Background()
+	payload := []byte(`{"subject":"sub-1"}`)
+	key := "req-" + uniqueEmail("rk") // уникальность на прогон
+	err := testDB.SaveRuntimeState(ctx, store.NewRuntimeState{
+		Kind: store.RuntimeAuthRequest, Key: key, Subject: "sub-1",
+		Payload: payload, ExpiresAt: time.Now().Add(time.Minute),
+	})
+	if err != nil {
+		t.Fatalf("save: %v", err)
+	}
+	// upsert: повторная запись того же (kind,key) обновляет payload.
+	payload2 := []byte(`{"subject":"sub-1","done":true}`)
+	if err := testDB.SaveRuntimeState(ctx, store.NewRuntimeState{
+		Kind: store.RuntimeAuthRequest, Key: key, Subject: "sub-1",
+		Payload: payload2, ExpiresAt: time.Now().Add(time.Minute),
+	}); err != nil {
+		t.Fatalf("upsert: %v", err)
+	}
+	rs, err := testDB.RuntimeState(ctx, store.RuntimeAuthRequest, key)
+	if err != nil {
+		t.Fatalf("get: %v", err)
+	}
+	if string(rs.Payload) != string(payload2) || rs.Subject == nil || *rs.Subject != "sub-1" {
+		t.Fatalf("runtime state = %+v", rs)
+	}
+	// удаление по kind+key идемпотентно.
+	if err := testDB.DeleteRuntimeState(ctx, store.RuntimeAuthRequest, key); err != nil {
+		t.Fatalf("delete: %v", err)
+	}
+	if err := testDB.DeleteRuntimeState(ctx, store.RuntimeAuthRequest, key); err != nil {
+		t.Fatalf("delete twice: %v", err)
+	}
+	if _, err := testDB.RuntimeState(ctx, store.RuntimeAuthRequest, key); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("get after delete: %v", err)
+	}
+
+	// удаление по subject/family.
+	if err := testDB.SaveRuntimeState(ctx, store.NewRuntimeState{
+		Kind: store.RuntimeRefreshMeta, Key: "fam-" + key, Subject: "sub-1", FamilyID: "famA",
+		Payload: payload, ExpiresAt: time.Now().Add(time.Minute),
+	}); err != nil {
+		t.Fatalf("save fam: %v", err)
+	}
+	if err := testDB.DeleteRuntimeStateBySubject(ctx, store.RuntimeRefreshMeta, "sub-1"); err != nil {
+		t.Fatalf("delete by subject: %v", err)
+	}
+	if _, err := testDB.RuntimeState(ctx, store.RuntimeRefreshMeta, "fam-"+key); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("get after delete by subject: %v", err)
+	}
+	if err := testDB.SaveRuntimeState(ctx, store.NewRuntimeState{
+		Kind: store.RuntimeRefreshMeta, Key: "fam2-" + key, FamilyID: "famB",
+		Payload: payload, ExpiresAt: time.Now().Add(time.Minute),
+	}); err != nil {
+		t.Fatalf("save fam2: %v", err)
+	}
+	if err := testDB.DeleteRuntimeStateByFamily(ctx, "famB"); err != nil {
+		t.Fatalf("delete by family: %v", err)
+	}
+	if _, err := testDB.RuntimeState(ctx, store.RuntimeRefreshMeta, "fam2-"+key); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("get after delete by family: %v", err)
+	}
+}
+
+// --- FederatedIdentityStore (этап 6) --------------------------------------------
+
+func TestFederatedLinkAndLookup(t *testing.T) {
+	ctx := context.Background()
+	u := mustCreateUser(t, uniqueEmail("fed"))
+	other := mustCreateUser(t, uniqueEmail("fed"))
+
+	if _, err := testDB.UserByFederatedIdentity(ctx, "google", "g-sub-1"); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("lookup before link: %v", err)
+	}
+	if err := testDB.LinkFederatedIdentity(ctx, u.ID, "google", "g-sub-1"); err != nil {
+		t.Fatalf("link: %v", err)
+	}
+	linked, err := testDB.UserByFederatedIdentity(ctx, "google", "g-sub-1")
+	if err != nil {
+		t.Fatalf("lookup: %v", err)
+	}
+	if linked.ID != u.ID {
+		t.Fatalf("linked user = %d, want %d", linked.ID, u.ID)
+	}
+	// повторная привязка той же пары к тому же пользователю — успех.
+	if err := testDB.LinkFederatedIdentity(ctx, u.ID, "google", "g-sub-1"); err != nil {
+		t.Fatalf("relink same user: %v", err)
+	}
+	// к другому — конфликт.
+	if err := testDB.LinkFederatedIdentity(ctx, other.ID, "google", "g-sub-1"); !errors.Is(err, store.ErrConflict) {
+		t.Fatalf("link to other user: %v (want ErrConflict)", err)
+	}
+}
+
+// --- сессии: touch/одиночный отзыв (этап 6) --------------------------------------
+
+func TestSessionTouchAndRevoke(t *testing.T) {
+	ctx := context.Background()
+	u := mustCreateUser(t, uniqueEmail("sess"))
+	token := "sess-token-" + uniqueEmail("t")
+	sess, err := testDB.CreateSession(ctx, store.NewSession{
+		TokenHash: store.HashToken(token), Sub: u.Sub,
+		AuthTime: time.Now().Add(-time.Minute), ExpiresAt: time.Now().Add(time.Hour),
+	})
+	if err != nil {
+		t.Fatalf("create session: %v", err)
+	}
+	later := time.Now().Add(2 * time.Minute)
+	if err := testDB.TouchSessionLastSeen(ctx, store.HashToken(token), later); err != nil {
+		t.Fatalf("touch: %v", err)
+	}
+	got, err := testDB.SessionByTokenHash(ctx, store.HashToken(token))
+	if err != nil {
+		t.Fatalf("get: %v", err)
+	}
+	if !got.LastSeenAt.After(sess.LastSeenAt) {
+		t.Fatalf("last_seen not advanced: %v <= %v", got.LastSeenAt, sess.LastSeenAt)
+	}
+	if err := testDB.RevokeSessionByTokenHash(ctx, store.HashToken(token)); err != nil {
+		t.Fatalf("revoke: %v", err)
+	}
+	if _, err := testDB.SessionByTokenHash(ctx, store.HashToken(token)); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("session after revoke: %v (want ErrNotFound)", err)
+	}
+	// идемпотентно.
+	if err := testDB.RevokeSessionByTokenHash(ctx, store.HashToken(token)); err != nil {
+		t.Fatalf("revoke twice: %v", err)
+	}
+}

@@ -15,5 +15,6 @@
         <mapper resource="user_mapper.xml"/>
         <mapper resource="session_mapper.xml"/>
         <mapper resource="oidc_mapper.xml"/>
+        <mapper resource="runtime_mapper.xml"/>
     </mappers>
 </configuration>

@@ -51,6 +51,10 @@ type fakeStore struct {
 	totpFail  map[int64]int
 	totpLock  map[int64]time.Time
 
+	// runtime — персистентное состояние OP (этап 6): «рестарт» в тестах —
+	// новый Storage поверх того же fakeStore.
+	runtime map[string]store.RuntimeState // kind|key -> row
+
 	refreshSeq int
 	keyCreates int
 }
@@ -67,6 +71,7 @@ func newFakeStore() *fakeStore {
 		backup:    map[int64]map[string]bool{},
 		totpFail:  map[int64]int{},
 		totpLock:  map[int64]time.Time{},
+		runtime:   map[string]store.RuntimeState{},
 	}
 }
 
@@ -568,5 +573,64 @@ func (f *fakeStore) SetBackupCodeHashes(_ context.Context, userID int64, hashes 
 		set[hex.EncodeToString(h)] = true
 	}
 	f.backup[userID] = set
+	return nil
+}
+
+// --- OIDCRuntimeStore (этап 6: персистентность рестарта) -----------------------
+
+func rtKey(kind store.OIDCRuntimeKind, key string) string {
+	return string(kind) + "|" + key
+}
+
+func (f *fakeStore) SaveRuntimeState(_ context.Context, s store.NewRuntimeState) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	row := store.RuntimeState{Kind: s.Kind, Key: s.Key, Payload: s.Payload, ExpiresAt: s.ExpiresAt}
+	if s.Subject != "" {
+		row.Subject = &s.Subject
+	}
+	if s.FamilyID != "" {
+		row.FamilyID = &s.FamilyID
+	}
+	f.runtime[rtKey(s.Kind, s.Key)] = row
+	return nil
+}
+
+func (f *fakeStore) RuntimeState(_ context.Context, kind store.OIDCRuntimeKind, key string) (store.RuntimeState, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	row, ok := f.runtime[rtKey(kind, key)]
+	if !ok || time.Now().After(row.ExpiresAt) {
+		return store.RuntimeState{}, store.ErrNotFound
+	}
+	return row, nil
+}
+
+func (f *fakeStore) DeleteRuntimeState(_ context.Context, kind store.OIDCRuntimeKind, key string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	delete(f.runtime, rtKey(kind, key))
+	return nil
+}
+
+func (f *fakeStore) DeleteRuntimeStateBySubject(_ context.Context, kind store.OIDCRuntimeKind, subject string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for k, row := range f.runtime {
+		if row.Kind == kind && row.Subject != nil && *row.Subject == subject {
+			delete(f.runtime, k)
+		}
+	}
+	return nil
+}
+
+func (f *fakeStore) DeleteRuntimeStateByFamily(_ context.Context, familyID string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for k, row := range f.runtime {
+		if row.FamilyID != nil && *row.FamilyID == familyID {
+			delete(f.runtime, k)
+		}
+	}
 	return nil
 }

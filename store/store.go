@@ -26,6 +26,9 @@ var (
 	ErrTOTPReplay = errors.New("store: totp timestep replay")
 	// ErrNoActiveKey — нет активного ключа подписи.
 	ErrNoActiveKey = errors.New("store: no active signing key")
+	// ErrConflict — конфликт уникальности, не сводимый к дублю email
+	// (например, федеративная линковка пары к другому пользователю).
+	ErrConflict = errors.New("store: conflicting state")
 )
 
 // HashToken — детерминированное хэширование непрозрачных токенов/кодов
@@ -257,6 +260,67 @@ type RefreshStore interface {
 	// CleanupExpired — ленивая чистка: удаляет только expires_at <= now.
 	// Отозванные до expires_at не удаляются (детект reuse).
 	CleanupExpired(ctx context.Context) error
+}
+
+// OIDCRuntimeKind — вид персистентной runtime-строки OP-адаптера (этап 6).
+type OIDCRuntimeKind string
+
+const (
+	// RuntimeAuthRequest — pending-авторизация (снимок oidc.AuthRequest,
+	// subject/done/amr/auth_time; БЕЗ результата логина — сырые токены
+	// в payload не попадают никогда).
+	RuntimeAuthRequest OIDCRuntimeKind = "auth_request"
+	// RuntimeRefreshMeta — метаданные выданного OIDC refresh-токена
+	// (client/scope/audience/amr/auth_time/family; сырой токен НЕ хранится,
+	// ключ строки — hex(hash(token))).
+	RuntimeRefreshMeta OIDCRuntimeKind = "refresh_meta"
+	// RuntimeAccessMeta — метаданные access-токена (jti → subject/client/
+	// scopes/audience/expiry; JWT stateless, строка нужна только для
+	// userinfo/introspection/revoke).
+	RuntimeAccessMeta OIDCRuntimeKind = "access_meta"
+	// RuntimeUsedCode — tombstone погашенного auth-кода: повторное
+	// предъявление кода = reuse => отзыв refresh-семьи.
+	RuntimeUsedCode OIDCRuntimeKind = "used_code"
+)
+
+// NewRuntimeState — данные для SaveRuntimeState.
+type NewRuntimeState struct {
+	Kind      OIDCRuntimeKind
+	Key       string // request_id / hex(hash) / jti
+	Subject   string // пусто => NULL
+	FamilyID  string // пусто => NULL
+	Payload   []byte // JSON без секретов
+	ExpiresAt time.Time
+}
+
+// RuntimeState — строка auth.oidc_runtime_states.
+type RuntimeState struct {
+	Kind      OIDCRuntimeKind `column:"kind"`
+	Key       string          `column:"state_key"`
+	Subject   *string         `column:"subject"`
+	FamilyID  *string         `column:"family_id"`
+	Payload   []byte          `column:"payload"`
+	ExpiresAt time.Time       `column:"expires_at"`
+}
+
+// OIDCRuntimeStore — персистентное runtime-состояние OP-адаптера oidc
+// (этап 6, фикс medium-отклонения stage 5): pending auth-requests, меты
+// refresh/access-токенов и tombstones использованных кодов переживают
+// рестарт процесса. Идемпотентные upsert/delete по (kind, key); payload —
+// JSON без секретов (сырые токены/коды в БД не попадают).
+type OIDCRuntimeStore interface {
+	// SaveRuntimeState upsert-ит строку (kind, key); ErrNotFound не бывает.
+	SaveRuntimeState(ctx context.Context, s NewRuntimeState) error
+	// RuntimeState возвращает строку; ErrNotFound, если нет/истекла.
+	RuntimeState(ctx context.Context, kind OIDCRuntimeKind, key string) (RuntimeState, error)
+	// DeleteRuntimeState — идемпотентное удаление (kind, key).
+	DeleteRuntimeState(ctx context.Context, kind OIDCRuntimeKind, key string) error
+	// DeleteRuntimeStateBySubject удаляет все строки вида с subject
+	// (TerminateSession). Ноль строк — не ошибка.
+	DeleteRuntimeStateBySubject(ctx context.Context, kind OIDCRuntimeKind, subject string) error
+	// DeleteRuntimeStateByFamily удаляет все refresh_meta строки семьи
+	// (отзыв семьи). Ноль строк — не ошибка.
+	DeleteRuntimeStateByFamily(ctx context.Context, familyID string) error
 }
 
 // TotpStore — серверный TOTP-стейт: атомарный счётчик неудач/блокировка,

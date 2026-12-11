@@ -1,0 +1,20 @@
+{{template "head" .}}
+<dl>
+<dt>Аккаунт</dt><dd>{{.Email}}</dd>
+<dt>Email подтверждён</dt><dd>{{if .EmailVerified}}да{{else}}нет{{end}}</dd>
+<dt>Двухфакторная аутентификация</dt><dd>{{if .TotpEnabled}}включена{{else}}выключена{{end}}</dd>
+</dl>
+<form method="post" action="/logout"><button type="submit">Выйти</button></form>
+<h2>Смена пароля</h2>
+<form method="post" action="/profile/change-password">
+<label>Текущий пароль <input type="password" name="current" required maxlength="1024" autocomplete="current-password"></label>
+<label>Новый пароль <input type="password" name="new" required minlength="8" maxlength="1024" autocomplete="new-password"></label>
+<button type="submit">Сменить пароль</button>
+</form>
+<h2>Двухфакторная аутентификация</h2>
+{{if .TotpEnabled}}
+<p>2FA включена. Для повторной настройки сначала отключите её администратором.</p>
+{{else}}
+<p><a href="/profile/totp/setup">Настроить TOTP-аутентификатор</a></p>
+{{end}}
+{{template "foot"}}

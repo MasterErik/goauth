@@ -1,0 +1,8 @@
+{{template "head" .}}
+<form method="post" action="/password-reset/confirm">
+<input type="hidden" name="token" value="{{.Token}}">
+<label>Новый пароль <input type="password" name="password" required minlength="8" maxlength="1024" autocomplete="new-password"></label>
+<label>Повтор пароля <input type="password" name="password2" required maxlength="1024" autocomplete="new-password"></label>
+<button type="submit">Сохранить пароль</button>
+</form>
+{{template "foot"}}

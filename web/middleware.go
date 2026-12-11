@@ -1,0 +1,119 @@
+// Middleware: security headers (CSP без inline, frame-ancestors 'none',
+// Referrer-Policy no-referrer), origin-проверка POST (cross-origin
+// protection), rate limiting (IP+identity для login-путей; /token по
+// client_id), no-store.
+package web
+
+import (
+	"net/http"
+	"strings"
+
+	"goauth/internal/ratelimit"
+)
+
+// securityHeadersMiddleware применяет заголовки ко всем ответам web.
+type securityHeadersMiddleware struct {
+	next http.Handler
+}
+
+const contentSecurityPolicy = "default-src 'none'; style-src 'self'; img-src 'self'; " +
+	"form-action 'self'; base-uri 'none'; frame-ancestors 'none'"
+
+func (m securityHeadersMiddleware) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	h := w.Header()
+	h.Set("Content-Security-Policy", contentSecurityPolicy)
+	h.Set("X-Content-Type-Options", "nosniff")
+	h.Set("X-Frame-Options", "DENY")
+	h.Set("Referrer-Policy", "no-referrer")
+	h.Set("Cross-Origin-Opener-Policy", "same-origin")
+	m.next.ServeHTTP(w, r)
+}
+
+// securityHeaders оборачивает handler (и Page-нот-фаунд как дефолт).
+func (s *Server) securityHeaders(next http.Handler) http.Handler {
+	h := http.Handler(securityHeadersMiddleware{next: next})
+	return s.crossOriginProtection(h)
+}
+
+// crossOriginProtection отклоняет POST из чужого Origin (CSRF):
+// Origin обязан отсутствовать (same-origin браузеры посылают его на
+// cross-origin POST; curl/серверные клиенты — нет) или совпадать по
+// хосту с BaseURL. Cookies SameSite=Lax — второй рубеж.
+func (s *Server) crossOriginProtection(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost {
+			origin := r.Header.Get("Origin")
+			if origin != "" && !s.sameOrigin(origin, r.Host) {
+				http.Error(w, "cross-origin request rejected", http.StatusForbidden)
+				return
+			}
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func (s *Server) sameOrigin(origin, host string) bool {
+	o := strings.TrimSuffix(strings.ToLower(origin), "/")
+	if o == "" {
+		return false
+	}
+	for _, prefix := range []string{"http://", "https://"} {
+		if strings.HasPrefix(o, prefix) {
+			return strings.TrimPrefix(o, prefix) == strings.ToLower(host)
+		}
+	}
+	return false
+}
+
+// rateLimitLogin: лимит по IP (5/мин) до хендлера; лимит по identity
+// (email из формы) проверяется в хендлере через allowIdentity.
+func (s *Server) rateLimitLogin(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		ip := ratelimit.ClientIP(r, s.cfg.cfg.TrustedProxies)
+		if !s.perIP.Allow("ip:" + ip) {
+			retryAfter(w)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+// allowIdentity — per-аккаунт/email лимит (5/мин); вызывается хендлером
+// после парсинга формы, до обращения к брокеру.
+func (s *Server) allowIdentity(identity string) bool {
+	key := ratelimit.Key(identity)
+	if key == "" {
+		return true // нет identity — остаётся IP-лимит
+	}
+	return s.perIdentity.Allow("id:" + key)
+}
+
+// opEndpoints оборачивает zitadel OP-handler: rate limiting /token по
+// client_id из формы (высокая квота, не по IP — машины, не люди).
+func (s *Server) opEndpoints(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost &&
+			strings.HasSuffix(r.URL.Path, "/token") &&
+			strings.Contains(r.Header.Get("Content-Type"), "application/x-www-form-urlencoded") {
+			// ParseForm кэширует результат: OP-хендлер прочитает ту же форму.
+			if err := r.ParseForm(); err == nil {
+				clientID := r.Form.Get("client_id")
+				if clientID != "" && !s.perClientToken.Allow("client:"+clientID) {
+					retryAfter(w)
+					return
+				}
+			}
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func retryAfter(w http.ResponseWriter) {
+	w.Header().Set("Retry-After", "60")
+	http.Error(w, "too many requests", http.StatusTooManyRequests)
+}
+
+// noStore помечает ответ Cache-Control: no-store (токены, секреты TOTP).
+func noStore(w http.ResponseWriter) {
+	w.Header().Set("Cache-Control", "no-store")
+}

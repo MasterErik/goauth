@@ -1,0 +1,11 @@
+{{template "head" .}}
+<p class="hint">Отсканируйте секрет в приложении-аутентификаторе вручную (значение секрета) или введите адрес otpauth. QR-код недоступен (см. отчёт этапа 6).</p>
+<dl>
+<dt>Секрет (base32)</dt><dd><code>{{.Secret}}</code></dd>
+<dt>Адрес otpauth</dt><dd><code>{{.OTPAuthURL}}</code></dd>
+</dl>
+<form method="post" action="/profile/totp/confirm">
+<label>Код из приложения <input type="text" name="code" required maxlength="16" inputmode="numeric" autocomplete="one-time-code"></label>
+<button type="submit">Активировать</button>
+</form>
+{{template "foot"}}

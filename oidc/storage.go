@@ -1,31 +1,35 @@
 // Адаптер op.Storage поверх store-интерфейсов.
 //
-// Хранение по местам (схема auth не имеет таблиц под pending auth-request,
-// мета refresh/access и tombstones кодов):
-//   - pending auth-requests, refresh/access-мета и tombstones — память
-//     процесса (как pending TOTP-challenge в broker этапа 4). Рестарт
-//     теряет pending-авторизации и мета refresh (refresh-токены БД при
-//     этом остаются валидны для broker.Refresh, но не для /token:
-//     TokenRequestByRefreshToken мета не найдёт). Многорепличная работа
-//     потребует таблиц auth_requests/refresh-мета — этап 6/ops.
+// Хранение по местам (этап 6, фикс medium-отклонения stage 5):
+//   - при заданном Config.Runtime (store.OIDCRuntimeStore, реализация —
+//     store/postgres поверх auth.oidc_runtime_states) pending auth-requests,
+//     refresh/access-мета и tombstones использованных кодов переживают
+//     рестарт: карта в памяти — write-through/read-through кэш поверх БД,
+//     payload содержит только несекретные данные (сырые токены в БД не
+//     попадают никогда). Без Runtime — прежнее поведение: только память.
+//   - рестарт между выдачей кода и /token покрывается реконструкцией
+//     auth-request из строки auth.oauth_codes (client/scope/challenge/
+//     nonce/sub/auth_time там есть): обмен кода работает, но исходная
+//     refresh-семья логина теряется — адаптер минтит НОВУЮ семью и отзывает
+//     старую (RevokeRefreshFamily), amr в этом пути = pwd (см. отчёт).
 //   - сами auth codes — в БД (auth.oauth_codes, только хэш, TTL<=60s):
 //     пишутся в SaveAuthCode, атомарно погашаются в AuthRequestByCode
 //     через EphemeralStore.ConsumeAuthCode. Reuse после погашения
-//     детектится tombstone в памяти (+ fallback-погашение строки БД,
-//     если pending потерян после рестарта, но строка ещё жива) и
-//     отзывает семью через RefreshStore.RevokeRefreshFamily.
+//     детектится tombstone (память + БД) и отзывает семью через
+//     RefreshStore.RevokeRefreshFamily.
 //   - refresh-токены — только хэш в БД; ротация store.RotateRefreshToken
 //     (family+grace в postgres), сырой токен брокер выдаёт при логине
 //     (FinalizeLogin) и при ротации — адаптер возвращает его клиенту
 //     из CreateAccessAndRefreshTokens, как задумано формой этапа 4.
 //   - access-токены существуют только как JWT (RS256); jti→scopes/
-//     client мета в памяти нужна лишь userinfo/introspection/revoke.
+//     client мета (память + БД) нужна userinfo/introspection/revoke.
 package oidc
 
 import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"slices"
@@ -47,6 +51,11 @@ var (
 	_ op.CanSetUserinfoFromRequest      = (*Storage)(nil)
 	_ op.CanGetPrivateClaimsFromRequest = (*Storage)(nil)
 )
+
+// usedCodeTombstoneTTL — сколько живёт tombstone погашенного кода в БД
+// (сверх expires_at самого кода): окно, в котором reuse ретроактивно
+// отзывает семью. Сырой код к этому моменту уже невосстановим (хэш).
+const usedCodeTombstoneTTL = 10 * time.Minute
 
 // Storage — реализация zitadel op.Storage поверх store/*.
 type Storage struct {
@@ -86,6 +95,48 @@ type accessMeta struct {
 	expiresAt time.Time
 }
 
+// --- персистентные payload'ы (JSON без секретов) ------------------------------
+
+type authRequestPersist struct {
+	Request   oidc.AuthRequest `json:"request"`
+	Subject   string           `json:"subject"`
+	Done      bool             `json:"done"`
+	AuthTime  time.Time        `json:"auth_time"`
+	CreatedAt time.Time        `json:"created_at"`
+	AMR       []string         `json:"amr,omitempty"`
+	Audience  []string         `json:"audience,omitempty"`
+}
+
+type refreshMetaPersist struct {
+	Subject   string    `json:"subject"`
+	ClientID  string    `json:"client_id"`
+	FamilyID  string    `json:"family_id"`
+	Scopes    []string  `json:"scopes,omitempty"`
+	Audience  []string  `json:"audience,omitempty"`
+	AMR       []string  `json:"amr,omitempty"`
+	AuthTime  time.Time `json:"auth_time"`
+	ExpiresAt time.Time `json:"expires_at"`
+}
+
+type accessMetaPersist struct {
+	Subject   string    `json:"subject"`
+	ClientID  string    `json:"client_id"`
+	Scopes    []string  `json:"scopes,omitempty"`
+	Audience  []string  `json:"audience,omitempty"`
+	ExpiresAt time.Time `json:"expires_at"`
+}
+
+type usedCodePersist struct {
+	FamilyID string `json:"family_id"`
+	Subject  string `json:"subject"`
+}
+
+// runtimeCleaner — опциональная ленивая чистка истёкших строк БД
+// (реализует store/postgres.DB; собственных тикеров нет).
+type runtimeCleaner interface {
+	CleanupRuntimeStates(ctx context.Context) error
+}
+
 // --- authRequestState ---------------------------------------------------------
 
 type authRequestState struct {
@@ -103,6 +154,9 @@ type authRequestState struct {
 	passwordUser *broker.AuthenticatedUser
 	codeHash     []byte
 	codeConsumed bool
+	// codeFamilyID — семья из строки oauth_codes (реконструкция после
+	// рестарта: login-результат потерян, семья минтится заново).
+	codeFamilyID string
 }
 
 func cloneAuthRequest(r *oidc.AuthRequest) oidc.AuthRequest {
@@ -240,7 +294,100 @@ func strPtrOrNil(s string) *string {
 	return &s
 }
 
-// purgeExpiredLocked лениво чистит истёкшие записи (без тикеров:
+func strValOrEmpty(p *string) string {
+	if p == nil {
+		return ""
+	}
+	return *p
+}
+
+// runtime возвращает персистентное хранилище или nil (режим памяти).
+func (s *Storage) runtime() store.OIDCRuntimeStore { return s.cfg.cfg.Runtime }
+
+// maybeCleanupRuntime — ленивая чистка истёкших runtime-строк без тикеров.
+func (s *Storage) maybeCleanupRuntime(ctx context.Context) {
+	rt := s.runtime()
+	if rt == nil {
+		return
+	}
+	if c, ok := rt.(runtimeCleaner); ok {
+		_ = c.CleanupRuntimeStates(ctx) // best-effort: чистка не блокирует флоу
+	}
+}
+
+// persistAuthRequest пишет снимок pending-авторизации (без результата
+// логина: сырые токены в БД не попадают). Вызывается вне s.mu.
+func (s *Storage) persistAuthRequest(ctx context.Context, st *authRequestState) error {
+	rt := s.runtime()
+	if rt == nil {
+		return nil
+	}
+	st.mu.Lock()
+	payload := authRequestPersist{
+		Request:   st.req,
+		Subject:   st.subject,
+		Done:      st.done,
+		AuthTime:  st.authTime,
+		CreatedAt: st.createdAt,
+		AMR:       append([]string(nil), st.amr...),
+		Audience:  append([]string(nil), st.audience...),
+	}
+	st.mu.Unlock()
+	raw, err := json.Marshal(payload)
+	if err != nil {
+		return fmt.Errorf("oidc: marshal auth request state: %w", err)
+	}
+	expiresAt := payload.CreatedAt.Add(s.cfg.authReqTTL)
+	if payload.Done && payload.AuthTime.After(payload.CreatedAt) {
+		if maxExp := payload.AuthTime.Add(s.cfg.authReqTTL); expiresAt.After(maxExp) {
+			expiresAt = maxExp
+		}
+	}
+	return rt.SaveRuntimeState(ctx, store.NewRuntimeState{
+		Kind:      store.RuntimeAuthRequest,
+		Key:       st.id,
+		Subject:   payload.Subject,
+		Payload:   raw,
+		ExpiresAt: expiresAt,
+	})
+}
+
+// hydrateAuthRequest восстанавливает pending-авторизацию из БД.
+func (s *Storage) hydrateAuthRequest(ctx context.Context, id string) (*authRequestState, error) {
+	rt := s.runtime()
+	if rt == nil {
+		return nil, ErrRequestNotFound
+	}
+	rs, err := rt.RuntimeState(ctx, store.RuntimeAuthRequest, id)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			return nil, ErrRequestNotFound
+		}
+		return nil, fmt.Errorf("oidc: load auth request state: %w", err)
+	}
+	var payload authRequestPersist
+	if err := json.Unmarshal(rs.Payload, &payload); err != nil {
+		return nil, fmt.Errorf("oidc: unmarshal auth request state: %w", err)
+	}
+	if s.cfg.now().After(rs.ExpiresAt) {
+		_ = rt.DeleteRuntimeState(ctx, store.RuntimeAuthRequest, id) // лениво
+		return nil, ErrRequestNotFound
+	}
+	// Результат логина сознательно не персистится: рестарт между логином
+	// и выдачей кода покрывается реконструкцией из строки oauth_codes.
+	return &authRequestState{
+		id:        id,
+		req:       payload.Request,
+		subject:   payload.Subject,
+		done:      payload.Done,
+		authTime:  payload.AuthTime,
+		createdAt: payload.CreatedAt,
+		amr:       payload.AMR,
+		audience:  payload.Audience,
+	}, nil
+}
+
+// purgeExpiredLocked лениво чистит истёкшие записи памяти (без тикеров:
 // вызывается из горячих путей с низкой частотой). s.mu должен быть взят.
 func (s *Storage) purgeExpiredLocked(now time.Time) {
 	for id, st := range s.pending {
@@ -278,6 +425,7 @@ func (s *Storage) purgeRefreshMetaFamilyLocked(familyID string) {
 	}
 }
 
+// lookupPendingLocked ищет pending только в памяти. s.mu взят.
 func (s *Storage) lookupPendingLocked(id string) (*authRequestState, error) {
 	st, ok := s.pending[id]
 	if !ok {
@@ -290,7 +438,219 @@ func (s *Storage) lookupPendingLocked(id string) (*authRequestState, error) {
 	return st, nil
 }
 
-// revokeFamily отзывает refresh-семью в БД и чистит её мету.
+// lookupPending — память, затем (при заданном Runtime) БД с кэшированием
+// в память. Вызывается вне s.mu.
+func (s *Storage) lookupPending(ctx context.Context, id string) (*authRequestState, error) {
+	s.mu.Lock()
+	st, err := s.lookupPendingLocked(id)
+	if err == nil {
+		s.mu.Unlock()
+		return st, nil
+	}
+	s.mu.Unlock()
+	if s.runtime() == nil {
+		return nil, err
+	}
+	st, err = s.hydrateAuthRequest(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	s.mu.Lock()
+	if cur, ok := s.pending[id]; ok {
+		s.mu.Unlock()
+		return cur, nil
+	}
+	s.pending[id] = st
+	s.mu.Unlock()
+	return st, nil
+}
+
+// --- refresh/access-мета: write-through/read-through память+БД ----------------
+
+func (s *Storage) putRefreshMeta(ctx context.Context, h string, m *refreshMeta) error {
+	s.mu.Lock()
+	s.refreshMeta[h] = m
+	s.mu.Unlock()
+	rt := s.runtime()
+	if rt == nil {
+		return nil
+	}
+	raw, err := json.Marshal(refreshMetaPersist{
+		Subject: m.subject, ClientID: m.clientID, FamilyID: m.familyID,
+		Scopes: m.scopes, Audience: m.audience, AMR: m.amr,
+		AuthTime: m.authTime, ExpiresAt: m.expiresAt,
+	})
+	if err != nil {
+		return fmt.Errorf("oidc: marshal refresh meta: %w", err)
+	}
+	if err := rt.SaveRuntimeState(ctx, store.NewRuntimeState{
+		Kind: store.RuntimeRefreshMeta, Key: h, Subject: m.subject, FamilyID: m.familyID,
+		Payload: raw, ExpiresAt: m.expiresAt,
+	}); err != nil {
+		return fmt.Errorf("oidc: persist refresh meta: %w", err)
+	}
+	return nil
+}
+
+func (s *Storage) getRefreshMeta(ctx context.Context, h string) *refreshMeta {
+	s.mu.Lock()
+	m, ok := s.refreshMeta[h]
+	s.mu.Unlock()
+	if ok {
+		return m
+	}
+	rt := s.runtime()
+	if rt == nil {
+		return nil
+	}
+	rs, err := rt.RuntimeState(ctx, store.RuntimeRefreshMeta, h)
+	if err != nil {
+		return nil
+	}
+	var p refreshMetaPersist
+	if err := json.Unmarshal(rs.Payload, &p); err != nil {
+		return nil
+	}
+	m = &refreshMeta{
+		subject: p.Subject, clientID: p.ClientID, familyID: p.FamilyID,
+		scopes: p.Scopes, audience: p.Audience, amr: p.AMR,
+		authTime: p.AuthTime, expiresAt: p.ExpiresAt,
+	}
+	s.mu.Lock()
+	if cur, ok := s.refreshMeta[h]; ok {
+		s.mu.Unlock()
+		return cur
+	}
+	s.refreshMeta[h] = m
+	s.mu.Unlock()
+	return m
+}
+
+func (s *Storage) deleteRefreshMeta(ctx context.Context, h string) {
+	s.mu.Lock()
+	delete(s.refreshMeta, h)
+	s.mu.Unlock()
+	if rt := s.runtime(); rt != nil {
+		_ = rt.DeleteRuntimeState(ctx, store.RuntimeRefreshMeta, h)
+	}
+}
+
+func (s *Storage) putAccessMeta(ctx context.Context, jti string, m *accessMeta) error {
+	s.mu.Lock()
+	s.accessMeta[jti] = m
+	s.mu.Unlock()
+	rt := s.runtime()
+	if rt == nil {
+		return nil
+	}
+	raw, err := json.Marshal(accessMetaPersist{
+		Subject: m.subject, ClientID: m.clientID, Scopes: m.scopes,
+		Audience: m.audience, ExpiresAt: m.expiresAt,
+	})
+	if err != nil {
+		return fmt.Errorf("oidc: marshal access meta: %w", err)
+	}
+	if err := rt.SaveRuntimeState(ctx, store.NewRuntimeState{
+		Kind: store.RuntimeAccessMeta, Key: jti, Subject: m.subject,
+		Payload: raw, ExpiresAt: m.expiresAt,
+	}); err != nil {
+		return fmt.Errorf("oidc: persist access meta: %w", err)
+	}
+	return nil
+}
+
+func (s *Storage) getAccessMeta(ctx context.Context, jti string) *accessMeta {
+	s.mu.Lock()
+	m, ok := s.accessMeta[jti]
+	s.mu.Unlock()
+	if ok {
+		return m
+	}
+	rt := s.runtime()
+	if rt == nil {
+		return nil
+	}
+	rs, err := rt.RuntimeState(ctx, store.RuntimeAccessMeta, jti)
+	if err != nil {
+		return nil
+	}
+	var p accessMetaPersist
+	if err := json.Unmarshal(rs.Payload, &p); err != nil {
+		return nil
+	}
+	m = &accessMeta{
+		subject: p.Subject, clientID: p.ClientID, scopes: p.Scopes,
+		audience: p.Audience, expiresAt: p.ExpiresAt,
+	}
+	s.mu.Lock()
+	if cur, ok := s.accessMeta[jti]; ok {
+		s.mu.Unlock()
+		return cur
+	}
+	s.accessMeta[jti] = m
+	s.mu.Unlock()
+	return m
+}
+
+func (s *Storage) deleteAccessMeta(ctx context.Context, jti string) {
+	s.mu.Lock()
+	delete(s.accessMeta, jti)
+	s.mu.Unlock()
+	if rt := s.runtime(); rt != nil {
+		_ = rt.DeleteRuntimeState(ctx, store.RuntimeAccessMeta, jti)
+	}
+}
+
+// lookupUsedCode — tombstone погашенного кода (память, затем БД).
+func (s *Storage) lookupUsedCode(ctx context.Context, h string) *usedCode {
+	s.mu.Lock()
+	u, ok := s.usedCodes[h]
+	s.mu.Unlock()
+	if ok {
+		return &u
+	}
+	rt := s.runtime()
+	if rt == nil {
+		return nil
+	}
+	rs, err := rt.RuntimeState(ctx, store.RuntimeUsedCode, h)
+	if err != nil {
+		return nil
+	}
+	var p usedCodePersist
+	if err := json.Unmarshal(rs.Payload, &p); err != nil {
+		return nil
+	}
+	u = usedCode{familyID: p.FamilyID, subject: p.Subject, expiresAt: rs.ExpiresAt}
+	s.mu.Lock()
+	s.usedCodes[h] = u
+	s.mu.Unlock()
+	return &u
+}
+
+func (s *Storage) saveUsedCode(ctx context.Context, h string, familyID, subject string, codeExpiresAt time.Time) error {
+	u := usedCode{familyID: familyID, subject: subject, expiresAt: codeExpiresAt.Add(usedCodeTombstoneTTL)}
+	s.mu.Lock()
+	s.usedCodes[h] = u
+	s.mu.Unlock()
+	rt := s.runtime()
+	if rt == nil {
+		return nil
+	}
+	raw, err := json.Marshal(usedCodePersist{FamilyID: familyID, Subject: subject})
+	if err != nil {
+		return fmt.Errorf("oidc: marshal used code: %w", err)
+	}
+	if err := rt.SaveRuntimeState(ctx, store.NewRuntimeState{
+		Kind: store.RuntimeUsedCode, Key: h, Subject: subject, FamilyID: familyID,
+		Payload: raw, ExpiresAt: u.expiresAt,
+	}); err != nil {
+		return fmt.Errorf("oidc: persist used code: %w", err)
+	}
+	return nil
+}
+
+// revokeFamily отзывает refresh-семью в БД и чистит её мету (память+БД).
 func (s *Storage) revokeFamily(ctx context.Context, familyID string) error {
 	if familyID == "" {
 		return nil
@@ -301,6 +661,9 @@ func (s *Storage) revokeFamily(ctx context.Context, familyID string) error {
 	s.mu.Lock()
 	s.purgeRefreshMetaFamilyLocked(familyID)
 	s.mu.Unlock()
+	if rt := s.runtime(); rt != nil {
+		_ = rt.DeleteRuntimeStateByFamily(ctx, familyID)
+	}
 	return nil
 }
 
@@ -317,31 +680,57 @@ func subjectAndClient(req op.TokenRequest) (string, string) {
 	return req.GetSubject(), clientID
 }
 
-// newAccessToken регистрирует access-мета и возвращает jti+exp.
-func (s *Storage) newAccessToken(req op.TokenRequest) (string, time.Time, error) {
+// newAccessToken регистрирует access-мету (память+БД) и возвращает jti+exp.
+func (s *Storage) newAccessToken(ctx context.Context, req op.TokenRequest) (string, time.Time, error) {
 	jti, err := randomID()
 	if err != nil {
 		return "", time.Time{}, err
 	}
 	subject, clientID := subjectAndClient(req)
 	exp := s.cfg.now().Add(s.cfg.accessTTL)
-	s.mu.Lock()
-	s.accessMeta[jti] = &accessMeta{
+	if err := s.putAccessMeta(ctx, jti, &accessMeta{
 		subject:   subject,
 		clientID:  clientID,
 		scopes:    req.GetScopes(),
 		audience:  req.GetAudience(),
 		expiresAt: exp,
+	}); err != nil {
+		return "", time.Time{}, err
 	}
-	s.mu.Unlock()
 	return jti, exp, nil
+}
+
+// stateFromAuthCode реконструирует auth-request из строки погашенного
+// кода (путь после рестарта: pending и login-результат потеряны).
+func (s *Storage) stateFromAuthCode(row store.AuthCode) *authRequestState {
+	return &authRequestState{
+		id: "code:" + hex.EncodeToString(row.CodeHash),
+		req: oidc.AuthRequest{
+			ClientID:            row.ClientID,
+			RedirectURI:         row.RedirectURI,
+			ResponseType:        oidc.ResponseTypeCode,
+			Scopes:              oidc.SpaceDelimitedArray(strings.Fields(row.Scope)),
+			Nonce:               strValOrEmpty(row.Nonce),
+			CodeChallenge:       strValOrEmpty(row.CodeChallenge),
+			CodeChallengeMethod: oidc.CodeChallengeMethod(strValOrEmpty(row.CodeChallengeMethod)),
+		},
+		subject:      row.Sub,
+		done:         true,
+		authTime:     row.AuthTime,
+		createdAt:    row.AuthTime,
+		amr:          []string{amrPassword},
+		audience:     []string{s.cfg.audience},
+		codeHash:     row.CodeHash,
+		codeConsumed: true,
+		codeFamilyID: row.FamilyID,
+	}
 }
 
 // --- op.Storage: AuthStorage ---------------------------------------------------
 
-// CreateAuthRequest сохраняет pending-авторизацию в памяти. PKCE S256
-// обязателен (поверх клиентской проверки challenge на /token) и openid
-// scope обязателен для OIDC code flow.
+// CreateAuthRequest сохраняет pending-авторизацию (память; при заданном
+// Runtime — и в БД). PKCE S256 обязателен (поверх клиентской проверки
+// challenge на /token) и openid scope обязателен для OIDC code flow.
 func (s *Storage) CreateAuthRequest(ctx context.Context, authReq *oidc.AuthRequest, userID string) (op.AuthRequest, error) {
 	if authReq.CodeChallenge == "" || authReq.CodeChallengeMethod != oidc.CodeChallengeMethodS256 {
 		return nil, oidc.ErrInvalidRequest().WithDescription("PKCE S256 is required")
@@ -371,13 +760,18 @@ func (s *Storage) CreateAuthRequest(ctx context.Context, authReq *oidc.AuthReque
 	s.purgeExpiredLocked(now)
 	s.pending[id] = st
 	s.mu.Unlock()
+	s.maybeCleanupRuntime(ctx)
+	if err := s.persistAuthRequest(ctx, st); err != nil {
+		s.mu.Lock()
+		delete(s.pending, id)
+		s.mu.Unlock()
+		return nil, err
+	}
 	return st, nil
 }
 
 func (s *Storage) AuthRequestByID(ctx context.Context, id string) (op.AuthRequest, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	st, err := s.lookupPendingLocked(id)
+	st, err := s.lookupPending(ctx, id)
 	if err != nil {
 		return nil, err
 	}
@@ -387,9 +781,7 @@ func (s *Storage) AuthRequestByID(ctx context.Context, id string) (op.AuthReques
 // SaveAuthCode пишет строку auth.oauth_codes (только хэш кода). Семья —
 // из LoginResult логина (FinalizeLogin при завершении авторизации).
 func (s *Storage) SaveAuthCode(ctx context.Context, id string, code string) error {
-	s.mu.Lock()
-	st, err := s.lookupPendingLocked(id)
-	s.mu.Unlock()
+	st, err := s.lookupPending(ctx, id)
 	if err != nil {
 		return err
 	}
@@ -438,20 +830,21 @@ func (s *Storage) SaveAuthCode(ctx context.Context, id string, code string) erro
 }
 
 // AuthRequestByCode атомарно погашает код в БД (ConsumeAuthCode) и ставит
-// tombstone. Повторное предъявление погашенного кода = reuse: семья,
-// выданная по коду, отзывается (RevokeRefreshFamily), запрос отклоняется.
+// tombstone (память+БД). Повторное предъявление погашенного кода = reuse:
+// семья, выданная по коду, отзывается (RevokeRefreshFamily), запрос
+// отклоняется. Если pending потерян (рестарт), auth-request
+// реконструируется из строки кода — обмен работает, семья минтится заново.
 func (s *Storage) AuthRequestByCode(ctx context.Context, code string) (op.AuthRequest, error) {
 	codeHash := store.HashToken(code)
 	h := hex.EncodeToString(codeHash)
 
-	s.mu.Lock()
-	if used, ok := s.usedCodes[h]; ok {
-		s.mu.Unlock()
+	if used := s.lookupUsedCode(ctx, h); used != nil {
 		if err := s.revokeFamily(ctx, used.familyID); err != nil {
 			return nil, err
 		}
 		return nil, fmt.Errorf("oidc: auth code reuse detected")
 	}
+	s.mu.Lock()
 	requestID, inPending := s.codes[h]
 	s.mu.Unlock()
 
@@ -460,48 +853,55 @@ func (s *Storage) AuthRequestByCode(ctx context.Context, code string) (op.AuthRe
 		if !errors.Is(err, store.ErrNotFound) {
 			return nil, fmt.Errorf("oidc: consume auth code: %w", err)
 		}
-		// Строки в БД нет. Если pending ещё жив и код не погашен — это
-		// истёкший код; если tombstone уже стоит, мы обрабатывали выше.
+		// Строки в БД нет: истёкший или неизвестный код (tombstone уже
+		// обработан выше — память и БД).
 		return nil, fmt.Errorf("oidc: auth code invalid or expired")
 	}
 	// Код погашен в БД: tombstone с семьёй из строки (или pending).
-	familyID := row.FamilyID
-	subject := row.Sub
-	s.mu.Lock()
-	s.usedCodes[h] = usedCode{familyID: familyID, subject: subject, expiresAt: s.cfg.now().Add(s.cfg.refreshTTL)}
-	s.mu.Unlock()
+	if err := s.saveUsedCode(ctx, h, row.FamilyID, row.Sub, row.ExpiresAt); err != nil {
+		return nil, err
+	}
 
 	if !inPending {
 		// Pending потерян (рестарт), но строка БД только что погашена
-		// этим первым предъявлением: обменять код не на что (нет
-		// auth-request/семьи логина), отклоняем без отзыва семьи —
-		// код никогда не был обменян. Reuse уже обменянного кода
-		// после рестарта ловится только tombstone в памяти (строка
-		// БД к тому моменту удалена) — отклонение без отзыва семьи.
-		return nil, fmt.Errorf("oidc: auth code invalid or expired")
+		// этим предъявлением: реконструируем auth-request из строки.
+		return s.stateFromAuthCode(row), nil
 	}
-	s.mu.Lock()
-	st, err := s.lookupPendingLocked(requestID)
-	s.mu.Unlock()
+	st, err := s.lookupPending(ctx, requestID)
 	if err != nil {
-		return nil, err
+		if !errors.Is(err, ErrRequestNotFound) {
+			return nil, err
+		}
+		// Pending в памяти потерян, но БД-гидратация не помогла (строки
+		// нет): реконструкция из строки кода.
+		return s.stateFromAuthCode(row), nil
 	}
 	st.mu.Lock()
 	st.codeConsumed = true
+	if st.codeFamilyID == "" {
+		st.codeFamilyID = row.FamilyID
+	}
 	st.mu.Unlock()
 	return st, nil
 }
 
 func (s *Storage) DeleteAuthRequest(ctx context.Context, id string) error {
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	st, ok := s.pending[id]
 	if !ok {
+		s.mu.Unlock()
+		if rt := s.runtime(); rt != nil {
+			_ = rt.DeleteRuntimeState(ctx, store.RuntimeAuthRequest, id)
+		}
 		return nil
 	}
 	delete(s.pending, id)
 	if st.codeHash != nil {
 		delete(s.codes, hex.EncodeToString(st.codeHash))
+	}
+	s.mu.Unlock()
+	if rt := s.runtime(); rt != nil {
+		_ = rt.DeleteRuntimeState(ctx, store.RuntimeAuthRequest, id)
 	}
 	return nil
 }
@@ -512,28 +912,41 @@ func (s *Storage) CreateAccessToken(ctx context.Context, request op.TokenRequest
 	if st, ok := request.(*authRequestState); ok {
 		st.mu.Lock()
 		var rawRefresh string
+		var familyID string
 		if st.login != nil {
 			rawRefresh = st.login.RefreshToken
 			st.login.RefreshToken = ""
+			familyID = st.login.RefreshFamilyID
+		} else {
+			familyID = st.codeFamilyID
 		}
 		st.mu.Unlock()
 		if rawRefresh != "" {
 			if err := s.cfg.cfg.Refresh.RevokeRefreshToken(ctx, rawRefresh); err != nil {
 				return "", time.Time{}, fmt.Errorf("oidc: revoke unused refresh token: %w", err)
 			}
+		} else if familyID != "" {
+			// Реконструкция после рестарта: сырой токен потерян, семью
+			// отзываем целиком (fail-safe).
+			if err := s.cfg.cfg.Refresh.RevokeRefreshFamily(ctx, familyID); err != nil {
+				return "", time.Time{}, fmt.Errorf("oidc: revoke unused refresh family: %w", err)
+			}
 		}
 	}
-	return s.newAccessToken(request)
+	return s.newAccessToken(ctx, request)
 }
 
 // CreateAccessAndRefreshTokens: code flow возвращает refresh-токен брокера
 // из логина; refresh flow ротирует через store (семья+grace) и сохраняет
 // клиент/scope/audience/amr/auth_time из исходной авторизации.
+// После рестарта (логин-результат потерян) code flow минтит НОВУЮ семью
+// и отзывает семью из строки кода.
 func (s *Storage) CreateAccessAndRefreshTokens(ctx context.Context, request op.TokenRequest, currentRefreshToken string) (string, string, time.Time, error) {
 	now := s.cfg.now()
 	s.mu.Lock()
 	s.purgeExpiredLocked(now)
 	s.mu.Unlock()
+	s.maybeCleanupRuntime(ctx)
 
 	if currentRefreshToken != "" {
 		return s.rotateRefresh(ctx, request, currentRefreshToken)
@@ -544,31 +957,67 @@ func (s *Storage) CreateAccessAndRefreshTokens(ctx context.Context, request op.T
 		return "", "", time.Time{}, fmt.Errorf("oidc: unsupported token request for code flow: %T", request)
 	}
 	st.mu.Lock()
-	if st.login == nil || st.login.RefreshToken == "" {
-		st.mu.Unlock()
-		return "", "", time.Time{}, fmt.Errorf("oidc: no refresh token issued for auth request (already used or not logged in)")
+	var raw, familyID string
+	var refreshExp time.Time
+	if st.login != nil && st.login.RefreshToken != "" {
+		raw = st.login.RefreshToken
+		familyID = st.login.RefreshFamilyID
+		refreshExp = st.login.RefreshExpiry
+		st.login.RefreshToken = "" // одноразово
+	} else if st.subject != "" {
+		familyID = st.codeFamilyID
 	}
-	raw := st.login.RefreshToken
-	familyID := st.login.RefreshFamilyID
-	refreshExp := st.login.RefreshExpiry
 	subject := st.subject
 	amr := append([]string(nil), st.amr...)
 	authTime := st.authTime
 	audience := append([]string(nil), st.audience...)
-	st.login.RefreshToken = "" // одноразово
+	clientID := st.req.ClientID
+	scopes := st.GetScopes()
+	codeHash := st.codeHash
 	st.mu.Unlock()
+
+	if raw == "" {
+		// Рестарт между логином и /token: минтим новую семью, старую
+		// (из строки кода) отзываем. amr/auth_time бережём из
+		// реконструкции (amr=pwd по умолчанию).
+		if subject == "" {
+			return "", "", time.Time{}, fmt.Errorf("oidc: no refresh token issued for auth request (already used or not logged in)")
+		}
+		user, err := s.cfg.cfg.Users.UserBySub(ctx, subject)
+		if err != nil {
+			return "", "", time.Time{}, fmt.Errorf("oidc: re-issue refresh user lookup: %w", err)
+		}
+		newFamily, newToken, err := s.cfg.cfg.Refresh.CreateRefreshFamily(ctx, user.ID, s.cfg.refreshTTL)
+		if err != nil {
+			return "", "", time.Time{}, fmt.Errorf("oidc: re-issue refresh family: %w", err)
+		}
+		if err := s.revokeFamily(ctx, familyID); err != nil {
+			return "", "", time.Time{}, err
+		}
+		// Tombstone кода теперь указывает на новую семью: reuse кода
+		// после рестарта обязан отозвать именно её.
+		if codeHash != nil {
+			if err := s.saveUsedCode(ctx, hex.EncodeToString(codeHash), newFamily, subject, now); err != nil {
+				return "", "", time.Time{}, err
+			}
+		}
+		raw = newToken
+		familyID = newFamily
+		refreshExp = now.Add(s.cfg.refreshTTL)
+	}
 	if refreshExp.IsZero() {
 		refreshExp = now.Add(s.cfg.refreshTTL)
 	}
 
-	s.mu.Lock()
-	s.refreshMeta[tokenHashHex(raw)] = &refreshMeta{
-		rawToken: raw, subject: subject, clientID: st.req.ClientID, familyID: familyID,
-		scopes: st.GetScopes(), audience: audience, amr: amr, authTime: authTime, expiresAt: refreshExp,
+	if err := s.putRefreshMeta(ctx, tokenHashHex(raw), &refreshMeta{
+		subject: subject, clientID: clientID, familyID: familyID,
+		scopes: scopes, audience: audience, amr: amr, authTime: authTime,
+		expiresAt: refreshExp,
+	}); err != nil {
+		return "", "", time.Time{}, err
 	}
-	s.mu.Unlock()
 
-	jti, exp, err := s.newAccessToken(request)
+	jti, exp, err := s.newAccessToken(ctx, request)
 	if err != nil {
 		return "", "", time.Time{}, err
 	}
@@ -577,26 +1026,22 @@ func (s *Storage) CreateAccessAndRefreshTokens(ctx context.Context, request op.T
 
 func (s *Storage) rotateRefresh(ctx context.Context, request op.TokenRequest, current string) (string, string, time.Time, error) {
 	h := tokenHashHex(current)
-	s.mu.Lock()
-	meta := s.refreshMeta[h]
-	s.mu.Unlock()
+	meta := s.getRefreshMeta(ctx, h)
 	if meta == nil {
 		return "", "", time.Time{}, oidc.ErrInvalidGrant().WithDescription("refresh token not found")
 	}
 	if s.cfg.now().After(meta.expiresAt) {
-		s.mu.Lock()
-		delete(s.refreshMeta, h)
-		s.mu.Unlock()
+		s.deleteRefreshMeta(ctx, h)
 		return "", "", time.Time{}, oidc.ErrInvalidGrant().WithDescription("refresh token expired")
 	}
 
 	newToken, userID, err := s.cfg.cfg.Refresh.RotateRefreshToken(ctx, current, s.cfg.refreshTTL, s.cfg.refreshGrace)
 	if err != nil {
 		if errors.Is(err, store.ErrTokenReuse) {
-			// store уже отозвал семью в БД; чистим мету семьи.
-			s.mu.Lock()
-			s.purgeRefreshMetaFamilyLocked(meta.familyID)
-			s.mu.Unlock()
+			// store уже отозвал семью в БД; чистим мету семьи (память+БД).
+			if err := s.revokeFamily(ctx, meta.familyID); err != nil {
+				return "", "", time.Time{}, err
+			}
 			return "", "", time.Time{}, oidc.ErrInvalidGrant().WithDescription("refresh token reuse detected")
 		}
 		return "", "", time.Time{}, oidc.ErrInvalidGrant().WithDescription("refresh token invalid")
@@ -611,15 +1056,15 @@ func (s *Storage) rotateRefresh(ctx context.Context, request op.TokenRequest, cu
 		return "", "", time.Time{}, oidc.ErrInvalidGrant().WithDescription("refresh token subject mismatch")
 	}
 
-	s.mu.Lock()
-	s.refreshMeta[tokenHashHex(newToken)] = &refreshMeta{
-		rawToken: newToken, subject: user.Sub, clientID: meta.clientID, familyID: meta.familyID,
+	if err := s.putRefreshMeta(ctx, tokenHashHex(newToken), &refreshMeta{
+		subject: user.Sub, clientID: meta.clientID, familyID: meta.familyID,
 		scopes: request.GetScopes(), audience: request.GetAudience(), amr: meta.amr,
 		authTime: meta.authTime, expiresAt: s.cfg.now().Add(s.cfg.refreshTTL),
+	}); err != nil {
+		return "", "", time.Time{}, err
 	}
-	s.mu.Unlock()
 
-	jti, exp, err := s.newAccessToken(request)
+	jti, exp, err := s.newAccessToken(ctx, request)
 	if err != nil {
 		return "", "", time.Time{}, err
 	}
@@ -628,12 +1073,10 @@ func (s *Storage) rotateRefresh(ctx context.Context, request op.TokenRequest, cu
 
 func (s *Storage) TokenRequestByRefreshToken(ctx context.Context, refreshToken string) (op.RefreshTokenRequest, error) {
 	h := tokenHashHex(refreshToken)
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	meta, ok := s.refreshMeta[h]
-	if !ok || s.cfg.now().After(meta.expiresAt) {
-		if ok {
-			delete(s.refreshMeta, h)
+	meta := s.getRefreshMeta(ctx, h)
+	if meta == nil || s.cfg.now().After(meta.expiresAt) {
+		if meta != nil {
+			s.deleteRefreshMeta(ctx, h)
 		}
 		return nil, op.ErrInvalidRefreshToken
 	}
@@ -674,16 +1117,18 @@ func (s *Storage) TerminateSession(ctx context.Context, userID string, clientID 
 		}
 	}
 	s.mu.Unlock()
+	if rt := s.runtime(); rt != nil {
+		_ = rt.DeleteRuntimeStateBySubject(ctx, store.RuntimeRefreshMeta, userID)
+		_ = rt.DeleteRuntimeStateBySubject(ctx, store.RuntimeAccessMeta, userID)
+	}
 	return nil
 }
 
 // GetRefreshTokenInfo: userID=sub, tokenID="refresh:<hex(hash)>".
 func (s *Storage) GetRefreshTokenInfo(ctx context.Context, clientID string, token string) (string, string, error) {
 	h := tokenHashHex(token)
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	meta, ok := s.refreshMeta[h]
-	if !ok || s.cfg.now().After(meta.expiresAt) {
+	meta := s.getRefreshMeta(ctx, h)
+	if meta == nil || s.cfg.now().After(meta.expiresAt) {
 		return "", "", op.ErrInvalidRefreshToken
 	}
 	if clientID != "" && meta.clientID != clientID {
@@ -692,44 +1137,52 @@ func (s *Storage) GetRefreshTokenInfo(ctx context.Context, clientID string, toke
 	return meta.subject, "refresh:" + h, nil
 }
 
-// RevokeToken: refresh — отзыв токена в store и чистка меты; access —
-// только чистка меты (JWT stateless, живёт до exp<=15 мин).
+// RevokeToken: refresh — отзыв токена в store и чистка меты (память+БД);
+// доступ — только чистка меты (JWT stateless, живёт до exp<=15 мин).
+// Для refresh из БД (после рестарта) сырой токен недоступен — отзыв идёт
+// по семье (fail-safe, шире одиночного токена).
 func (s *Storage) RevokeToken(ctx context.Context, tokenOrTokenID string, userID string, clientID string) *oidc.Error {
 	// Прямой refresh-токен или наш tokenID "refresh:<hex>".
 	if strings.HasPrefix(tokenOrTokenID, "refresh:") {
 		h := strings.TrimPrefix(tokenOrTokenID, "refresh:")
-		s.mu.Lock()
-		meta := s.refreshMeta[h]
-		s.mu.Unlock()
+		meta := s.getRefreshMeta(ctx, h)
 		if meta != nil {
 			if clientID != "" && meta.clientID != clientID {
 				return oidc.ErrInvalidClient().WithDescription("token was not issued for this client")
 			}
-			if err := s.cfg.cfg.Refresh.RevokeRefreshToken(ctx, meta.rawToken); err != nil {
+			if err := s.revokeRefreshMetaToken(ctx, h, meta); err != nil {
 				return oidc.ErrServerError().WithParent(err)
 			}
-			s.mu.Lock()
-			delete(s.refreshMeta, h)
-			s.mu.Unlock()
 		}
 		return nil
 	}
-	s.mu.Lock()
-	if meta, ok := s.refreshMeta[tokenHashHex(tokenOrTokenID)]; ok {
-		raw := meta.rawToken
-		h := tokenHashHex(tokenOrTokenID)
-		s.mu.Unlock()
-		if err := s.cfg.cfg.Refresh.RevokeRefreshToken(ctx, raw); err != nil {
+	if meta := s.getRefreshMeta(ctx, tokenHashHex(tokenOrTokenID)); meta != nil {
+		if err := s.revokeRefreshMetaToken(ctx, tokenHashHex(tokenOrTokenID), meta); err != nil {
 			return oidc.ErrServerError().WithParent(err)
 		}
-		s.mu.Lock()
-		delete(s.refreshMeta, h)
-		s.mu.Unlock()
 		return nil
 	}
 	// Access-token jti (или неизвестный токен — RFC 7009: успех).
-	delete(s.accessMeta, tokenOrTokenID)
-	s.mu.Unlock()
+	s.deleteAccessMeta(ctx, tokenOrTokenID)
+	return nil
+}
+
+// revokeRefreshMetaToken гасит токен: сырым токеном, если он ещё в памяти,
+// иначе отзывом всей семьи (персистентный путь после рестарта).
+func (s *Storage) revokeRefreshMetaToken(ctx context.Context, h string, meta *refreshMeta) error {
+	if meta.rawToken != "" {
+		if err := s.cfg.cfg.Refresh.RevokeRefreshToken(ctx, meta.rawToken); err != nil {
+			return fmt.Errorf("oidc: revoke refresh token: %w", err)
+		}
+		s.deleteRefreshMeta(ctx, h)
+		return nil
+	}
+	if meta.familyID != "" {
+		if err := s.revokeFamily(ctx, meta.familyID); err != nil {
+			return err
+		}
+	}
+	s.deleteRefreshMeta(ctx, h)
 	return nil
 }
 
@@ -795,12 +1248,11 @@ func (s *Storage) SetUserinfoFromRequest(ctx context.Context, userinfo *oidc.Use
 	return s.fillUserInfo(ctx, userinfo, token.GetSubject(), scopes)
 }
 
-// SetUserinfoFromToken (userinfo endpoint): scopes из access-меты по jti;
-// при промахе (рестарт) — только sub (безопасный минимум, без email).
+// SetUserinfoFromToken (userinfo endpoint): scopes из access-меты по jti
+// (память+БД); при полном промахе — только sub (безопасный минимум,
+// без email).
 func (s *Storage) SetUserinfoFromToken(ctx context.Context, userinfo *oidc.UserInfo, tokenID, subject, origin string) error {
-	s.mu.Lock()
-	meta := s.accessMeta[tokenID]
-	s.mu.Unlock()
+	meta := s.getAccessMeta(ctx, tokenID)
 	scopes := []string{oidc.ScopeOpenID}
 	if meta != nil {
 		if meta.subject != subject {
@@ -812,9 +1264,7 @@ func (s *Storage) SetUserinfoFromToken(ctx context.Context, userinfo *oidc.UserI
 }
 
 func (s *Storage) SetIntrospectionFromToken(ctx context.Context, introspection *oidc.IntrospectionResponse, tokenID, subject, clientID string) error {
-	s.mu.Lock()
-	meta := s.accessMeta[tokenID]
-	s.mu.Unlock()
+	meta := s.getAccessMeta(ctx, tokenID)
 	if meta == nil {
 		return fmt.Errorf("oidc: token not known")
 	}

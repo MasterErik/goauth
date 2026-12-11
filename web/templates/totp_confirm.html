@@ -1,0 +1,8 @@
+{{template "head" .}}
+<p class="hint">Сохраните резервные коды: показываются один раз.</p>
+<ul class="backup-codes">
+{{range .BackupCodes}}<li><code>{{.}}</code></li>{{end}}
+</ul>
+<p>2FA включена.</p>
+<p><a href="/profile">В профиль</a></p>
+{{template "foot"}}

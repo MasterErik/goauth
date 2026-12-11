@@ -186,6 +186,34 @@ CREATE INDEX idx_oauth_codes_client_id ON auth.oauth_codes (client_id);
 CREATE INDEX idx_oauth_codes_sub ON auth.oauth_codes (sub);
 CREATE INDEX idx_oauth_codes_expires_at ON auth.oauth_codes (expires_at);
 
+-- Персистентное runtime-состояние OP-адаптера (этап 6): pending
+-- auth-requests, меты refresh/access-токенов, tombstones использованных
+-- кодов. payload — JSON без секретов (сырые токены/коды хранению в БД
+-- не подлежат, ключ строки — hash). Логическая (не UNLOGGED) таблица:
+-- состояние обязано переживать рестарт, включая crash.
+CREATE TABLE auth.oidc_runtime_states (
+    id          BIGINT GENERATED ALWAYS AS IDENTITY,
+    kind        TEXT        NOT NULL,
+    state_key   TEXT        NOT NULL,
+    subject     TEXT,
+    family_id   TEXT,
+    payload     JSONB       NOT NULL,
+    expires_at  TIMESTAMPTZ NOT NULL,
+    created_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
+    CONSTRAINT pk_oidc_runtime_states PRIMARY KEY (id),
+    CONSTRAINT uq_oidc_runtime_states_kind_key UNIQUE (kind, state_key),
+    CONSTRAINT ck_oidc_runtime_states_kind
+        CHECK (kind IN ('auth_request', 'refresh_meta', 'access_meta',
+                        'used_code'))
+);
+CREATE INDEX idx_oidc_runtime_states_expires_at
+    ON auth.oidc_runtime_states (expires_at);
+CREATE INDEX idx_oidc_runtime_states_subject
+    ON auth.oidc_runtime_states (subject) WHERE subject IS NOT NULL;
+CREATE INDEX idx_oidc_runtime_states_family_id
+    ON auth.oidc_runtime_states (family_id) WHERE family_id IS NOT NULL;
+
 -- Линковка локального пользователя с upstream-идентичностью провайдера.
 CREATE TABLE auth.federated_identities (
     id         BIGINT GENERATED ALWAYS AS IDENTITY,

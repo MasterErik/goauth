@@ -1,0 +1,15 @@
+{{template "head" .}}
+<form method="post" action="/login">
+<input type="hidden" name="request_id" value="{{.RequestID}}">
+<label>Email <input type="email" name="email" required maxlength="254" autocomplete="username"></label>
+<label>Пароль <input type="password" name="password" required maxlength="1024" autocomplete="current-password"></label>
+<button type="submit">Войти</button>
+</form>
+{{if .RequestID}}<p>Вход выполняется по запросу приложения {{.ClientID}} (области: {{.Scopes}}).</p>{{end}}
+{{if .OAuthProviders}}
+<div class="oauth">
+{{range .OAuthProviders}}<a href="/oauth/{{.}}/begin">Войти через {{.}}</a>{{end}}
+</div>
+{{end}}
+<p><a href="/register">Регистрация</a> · <a href="/password-reset">Забыли пароль?</a></p>
+{{template "foot"}}

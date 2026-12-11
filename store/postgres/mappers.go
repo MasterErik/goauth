@@ -70,4 +70,15 @@ const (
 	stAuthCodeConsume  = "goauth.oidc.authCodeConsume"
 	stStateInsert      = "goauth.oidc.ephemeralStateInsert"
 	stStateConsume     = "goauth.oidc.ephemeralStateConsume"
+
+	stStateUpsert          = "goauth.runtime.stateUpsert"
+	stStateGet             = "goauth.runtime.stateGet"
+	stStateDelete          = "goauth.runtime.stateDelete"
+	stStateDeleteBySubject = "goauth.runtime.stateDeleteBySubject"
+	stStateDeleteByFamily  = "goauth.runtime.stateDeleteByFamily"
+	stStateCleanupExpired  = "goauth.runtime.stateCleanupExpired"
+	stFederatedLink        = "goauth.runtime.federatedLink"
+	stFederatedUser        = "goauth.runtime.federatedUser"
+	stSessionTouch         = "goauth.runtime.sessionTouchLastSeen"
+	stSessionRevokeByHash  = "goauth.runtime.sessionRevokeByHash"
 )

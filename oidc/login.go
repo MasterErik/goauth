@@ -47,11 +47,10 @@ type PendingAuthRequest struct {
 	ExpiresAt time.Time
 }
 
-// PendingRequest возвращает снимок pending auth-request по ID.
-func (s *Storage) PendingRequest(requestID string) (PendingAuthRequest, error) {
-	s.mu.Lock()
-	st, err := s.lookupPendingLocked(requestID)
-	s.mu.Unlock()
+// PendingRequest возвращает снимок pending auth-request по ID (память,
+// при заданном Runtime — и БД: страница логина работает после рестарта).
+func (s *Storage) PendingRequest(ctx context.Context, requestID string) (PendingAuthRequest, error) {
+	st, err := s.lookupPending(ctx, requestID)
 	if err != nil {
 		return PendingAuthRequest{}, err
 	}
@@ -66,10 +65,8 @@ func (s *Storage) PendingRequest(requestID string) (PendingAuthRequest, error) {
 	}, nil
 }
 
-func (s *Storage) pendingState(requestID string) (*authRequestState, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.lookupPendingLocked(requestID)
+func (s *Storage) pendingState(ctx context.Context, requestID string) (*authRequestState, error) {
+	return s.lookupPending(ctx, requestID)
 }
 
 // PasswordLogin — шаг 1: проверка пароля брокером. При включённом TOTP
@@ -78,7 +75,7 @@ func (s *Storage) PasswordLogin(ctx context.Context, requestID, email, password 
 	if s.cfg.cfg.Broker == nil {
 		return LoginOutcome{}, ErrNoBroker
 	}
-	st, err := s.pendingState(requestID)
+	st, err := s.pendingState(ctx, requestID)
 	if err != nil {
 		return LoginOutcome{}, err
 	}
@@ -108,7 +105,7 @@ func (s *Storage) TOTPLogin(ctx context.Context, requestID, code string) (LoginO
 	if s.cfg.cfg.Broker == nil {
 		return LoginOutcome{}, ErrNoBroker
 	}
-	st, err := s.pendingState(requestID)
+	st, err := s.pendingState(ctx, requestID)
 	if err != nil {
 		return LoginOutcome{}, err
 	}
@@ -145,7 +142,7 @@ func (s *Storage) CompleteLoginWithAMR(ctx context.Context, requestID string, us
 	if s.cfg.cfg.Broker == nil {
 		return broker.LoginResult{}, ErrNoBroker
 	}
-	st, err := s.pendingState(requestID)
+	st, err := s.pendingState(ctx, requestID)
 	if err != nil {
 		return broker.LoginResult{}, err
 	}
@@ -169,5 +166,11 @@ func (s *Storage) completeLogin(ctx context.Context, st *authRequestState, user 
 	// passwordUser больше не нужен: повторные шаги закрывает Done.
 	st.passwordUser = nil
 	st.mu.Unlock()
+	// Персистим снимок (done=true, без login-результата — секреты в БД
+	// не попадают); при рестарте между логином и кодом обмен кода
+	// реконструируется из строки oauth_codes.
+	if err := s.persistAuthRequest(ctx, st); err != nil {
+		return broker.LoginResult{}, fmt.Errorf("oidc: persist auth request: %w", err)
+	}
 	return res, nil
 }

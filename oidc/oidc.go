@@ -10,10 +10,11 @@
 //
 // Известные отклонения zitadel v3.51.8 от prelude (зафиксированы в отчёте
 // этапа 5): заголовок typ выпускаемых JWT — "JWT", а не "at+jwt" (Signer-
-// FromKey хардкодит WithType("JWT"), опции нет); pending auth-requests,
-// refresh-мета и tombstones использованных кодов живут в памяти процесса
-// (в схеме auth нет таблиц под них), коды при этом атомарно погашаются
-// в БД через EphemeralStore.ConsumeAuthCode.
+// FromKey хардкодит WithType("JWT"), опции нет). Runtime-состояние
+// адаптера (этап 6) персистится через store.OIDCRuntimeStore, когда Config.
+// Runtime задан (cmd/server передаёт store/postgres): pending auth-requests,
+// меты refresh/access-токенов и tombstones кодов переживают рестарт;
+// коды при этом атомарно погашаются в БД через EphemeralStore.ConsumeAuthCode.
 package oidc
 
 import (
@@ -89,6 +90,12 @@ type Config struct {
 	// refresh-семьи.
 	Sessions store.SessionStore
 	Refresh  store.RefreshStore
+	// Runtime (этап 6) — персистентное состояние OP-адаптера (pending
+	// auth-requests, refresh/access-мета, tombstones кодов). nil => всё
+	// состояние живёт в памяти процесса (режим тестов/одноразовых
+	// инстансов); рестарт процесса тогда теряет OIDC-выданные refresh
+	// для /token (брокерные refresh живут в БД и выживают всегда).
+	Runtime store.OIDCRuntimeStore
 
 	// Keyring — конверт для private_key_enc ключей подписи и вывод
 	// CryptoKey провайдера. Обязателен.

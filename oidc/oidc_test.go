@@ -51,6 +51,7 @@ type testEnv struct {
 	client    *http.Client
 	user      store.User
 	endpoints map[string]string
+	cfg       Config
 }
 
 func testKeyring(t *testing.T) *icrypto.Keyring {
@@ -123,6 +124,7 @@ func setupEnv(t *testing.T, refreshGrace time.Duration) *testEnv {
 		Ephemeral:    fake,
 		Sessions:     fake,
 		Refresh:      fake,
+		Runtime:      fake,
 		Keyring:      kr,
 		RefreshGrace: bcfg.RefreshGrace,
 	})
@@ -135,6 +137,42 @@ func setupEnv(t *testing.T, refreshGrace time.Duration) *testEnv {
 	env := &testEnv{
 		fake: fake, storage: storage, brokerSvc: svc, keyring: kr,
 		hasher: hasher, srv: srv, user: user,
+		cfg: Config{ // для «рестарта»: новый провайдер поверх тех же store'ов
+			Issuer:       testIssuer,
+			Audience:     testAudience,
+			LoginURL:     "/login",
+			Broker:       svc,
+			Users:        fake,
+			Clients:      fake,
+			Keys:         fake,
+			Ephemeral:    fake,
+			Sessions:     fake,
+			Refresh:      fake,
+			Runtime:      fake,
+			Keyring:      kr,
+			RefreshGrace: bcfg.RefreshGrace,
+		},
+		client: &http.Client{CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			return http.ErrUseLastResponse
+		}},
+	}
+	env.endpoints = env.discovery(t)
+	return env
+}
+
+// restart имитирует рестарт процесса: новый Storage и новый HTTP-сервер
+// поверх тех же fake-store'ов (runtime-состояние и строки БД общие).
+func (e *testEnv) restart(t *testing.T) *testEnv {
+	t.Helper()
+	provider, storage, err := NewProvider(context.Background(), e.cfg)
+	if err != nil {
+		t.Fatalf("provider after restart: %v", err)
+	}
+	srv := httptest.NewServer(provider)
+	t.Cleanup(srv.Close)
+	env := &testEnv{
+		fake: e.fake, storage: storage, brokerSvc: e.brokerSvc, keyring: e.keyring,
+		hasher: e.hasher, srv: srv, user: e.user, cfg: e.cfg,
 		client: &http.Client{CheckRedirect: func(req *http.Request, via []*http.Request) error {
 			return http.ErrUseLastResponse
 		}},
@@ -905,5 +943,109 @@ func TestAuthorizeBadRedirectURI(t *testing.T) {
 	loc := resp.Header.Get("Location")
 	if strings.Contains(loc, "evil.example") {
 		t.Errorf("redirected to unregistered uri: %q (status %d)", loc, resp.StatusCode)
+	}
+}
+
+// --- рестарт-персистентность (этап 6, поправка A) ------------------------------
+
+// TestRestartRefreshGrantSurvives: refresh-токен, выданный до «рестарта»,
+// проходит refresh_grant на новом инстансе Storage поверх тех же store'ов.
+func TestRestartRefreshGrantSurvives(t *testing.T) {
+	env := setupEnv(t, 120*time.Millisecond)
+	tr := env.fullFlow(t, defaultScopes)
+	if tr.RefreshToken == "" {
+		t.Fatalf("no refresh token in code flow")
+	}
+
+	env2 := env.restart(t)
+	status, tr2 := env2.refreshGrant(t, tr.RefreshToken)
+	if status != http.StatusOK {
+		t.Fatalf("refresh after restart: status %d: %+v", status, tr2)
+	}
+	if tr2.AccessToken == "" {
+		t.Fatalf("refresh after restart: no access token")
+	}
+	if tr2.RefreshToken == "" || tr2.RefreshToken == tr.RefreshToken {
+		t.Fatalf("refresh after restart: refresh not rotated: %q", tr2.RefreshToken)
+	}
+
+	// И новый refresh тоже ротируется (мета новой строки персистится).
+	status, tr3 := env2.refreshGrant(t, tr2.RefreshToken)
+	if status != http.StatusOK || tr3.RefreshToken == "" || tr3.RefreshToken == tr2.RefreshToken {
+		t.Fatalf("second refresh after restart: status %d rotated=%v", status, tr3.RefreshToken != "" && tr3.RefreshToken != tr2.RefreshToken)
+	}
+
+	// Старый (уже ротированный) refresh после grace-окна = reuse =>
+	// invalid_grant (grace короткий, 120мс).
+	time.Sleep(250 * time.Millisecond)
+	env3 := env2.restart(t)
+	status, tr4 := env3.refreshGrant(t, tr.RefreshToken)
+	if status == http.StatusOK {
+		t.Fatalf("reused pre-restart refresh accepted after restart: %+v", tr4)
+	}
+}
+
+// TestRestartCodeExchangeAndReuseRevokesFamily: код, выданный до рестарта,
+// обменивается после рестарта (реконструкция из строки oauth_codes),
+// повторное предъявление кода отзывает выданную семью.
+func TestRestartCodeExchangeAndReuseRevokesFamily(t *testing.T) {
+	env := setupEnv(t, 0)
+	rid, resp := env.authorize(t, defaultScopes, s256(testVerifier), "S256")
+	if resp.StatusCode != http.StatusFound || rid == "" {
+		t.Fatalf("authorize status %d", resp.StatusCode)
+	}
+	env.login(t, rid)
+	code := env.callbackCode(t, rid)
+
+	// Рестарт: обмен кода на новом инстансе.
+	env2 := env.restart(t)
+	status, tr := env2.exchangeCode(t, code, testVerifier)
+	if status != http.StatusOK {
+		t.Fatalf("exchange after restart: status %d: %+v", status, tr)
+	}
+	if tr.RefreshToken == "" {
+		t.Fatalf("exchange after restart: no refresh token")
+	}
+
+	// Reuse того же кода — invalid_grant и отзыв только что выданной семьи.
+	status2, tr2 := env2.exchangeCode(t, code, testVerifier)
+	if status2 == http.StatusOK {
+		t.Fatalf("code reuse after restart accepted: %+v", tr2)
+	}
+	status3, tr3 := env2.refreshGrant(t, tr.RefreshToken)
+	if status3 == http.StatusOK {
+		t.Fatalf("refresh of family issued for reused code still valid: %+v", tr3)
+	}
+}
+
+// TestUserinfoEmailOnlyWithScope (поправка F): без scope email userinfo
+// отдаёт только sub, email/email_verified отсутствуют.
+func TestUserinfoEmailOnlyWithScope(t *testing.T) {
+	env := setupEnv(t, 0)
+	tr := env.fullFlow(t, "openid") // без email и offline_access
+
+	req, _ := http.NewRequest(http.MethodGet, env.srv.URL+env.endpoints["userinfo_endpoint"], nil)
+	req.Header.Set("Authorization", "Bearer "+tr.AccessToken)
+	uresp, err := env.client.Do(req)
+	if err != nil {
+		t.Fatalf("userinfo: %v", err)
+	}
+	defer func() { _ = uresp.Body.Close() }()
+	if uresp.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(uresp.Body)
+		t.Fatalf("userinfo status %d: %s", uresp.StatusCode, body)
+	}
+	var ui map[string]any
+	if err := json.NewDecoder(uresp.Body).Decode(&ui); err != nil {
+		t.Fatalf("userinfo decode: %v", err)
+	}
+	if ui["sub"] != env.user.Sub {
+		t.Errorf("userinfo sub = %v, want %q", ui["sub"], env.user.Sub)
+	}
+	if _, ok := ui["email"]; ok {
+		t.Errorf("userinfo email present without email scope: %v", ui["email"])
+	}
+	if _, ok := ui["email_verified"]; ok {
+		t.Errorf("userinfo email_verified present without email scope: %v", ui["email_verified"])
 	}
 }
