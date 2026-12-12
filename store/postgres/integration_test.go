@@ -818,6 +818,209 @@ func TestFederatedLinkAndLookup(t *testing.T) {
 	}
 }
 
+// --- Истёкший auth code: погашение неуспешно, пригодной строки нет ------------
+
+func TestAuthCodeExpiredConsume(t *testing.T) {
+	ctx := context.Background()
+	email := uniqueEmail("expired-code")
+	u := mustCreateUser(t, email)
+	if _, err := testDB.pool.Exec(ctx,
+		`INSERT INTO auth.clients (client_id) VALUES ('web') ON CONFLICT DO NOTHING`); err != nil {
+		t.Fatalf("insert client: %v", err)
+	}
+
+	codeHash := store.HashToken("expired-code-" + email)
+	err := testDB.SaveAuthCode(ctx, store.NewAuthCode{
+		CodeHash: codeHash, ClientID: "web", Sub: u.Sub,
+		RedirectURI: "https://app.example/cb",
+		Scope:       "openid", AuthTime: time.Now(),
+		ExpiresAt: time.Now().Add(time.Second),
+		FamilyID:  "fam-" + email,
+	})
+	if err != nil {
+		t.Fatalf("save auth code: %v", err)
+	}
+	time.Sleep(1200 * time.Millisecond)
+	// Истёкший код ведёт себя как отсутствующий: ErrNotFound, строки,
+	// пригодной для выдачи токенов, нет.
+	for i := 0; i < 2; i++ {
+		if _, err := testDB.ConsumeAuthCode(ctx, codeHash); !errors.Is(err, store.ErrNotFound) {
+			t.Fatalf("expired code consume #%d: got %v, want ErrNotFound", i+1, err)
+		}
+	}
+}
+
+// --- Ленивая чистка runtime-состояний: истёкшая строка ведёт себя как
+// отсутствующая, CleanupRuntimeStates удаляет только истёкшие ------------------
+
+func TestRuntimeStateLazyExpiryAndCleanup(t *testing.T) {
+	ctx := context.Background()
+	// oidc_runtime_states не имеет CHECK на expires_at: вставляем истёкшую
+	// строку напрямую, чтобы не зависеть от часов.
+	expiredKey := "req-expired-" + uniqueEmail("rk")
+	validKey := "req-valid-" + uniqueEmail("rk")
+	if err := testDB.SaveRuntimeState(ctx, store.NewRuntimeState{
+		Kind: store.RuntimeAuthRequest, Key: expiredKey, Subject: "sub-1",
+		Payload:   []byte(`{"expired":true}`),
+		ExpiresAt: time.Now().Add(time.Hour),
+	}); err != nil {
+		t.Fatalf("save expired: %v", err)
+	}
+	if _, err := testDB.pool.Exec(ctx,
+		`UPDATE auth.oidc_runtime_states SET expires_at = now() - interval '1 second' WHERE kind = $1 AND state_key = $2`,
+		store.RuntimeAuthRequest, expiredKey); err != nil {
+		t.Fatalf("expire row: %v", err)
+	}
+	if err := testDB.SaveRuntimeState(ctx, store.NewRuntimeState{
+		Kind: store.RuntimeAuthRequest, Key: validKey, Subject: "sub-1",
+		Payload: []byte(`{"valid":true}`), ExpiresAt: time.Now().Add(time.Hour),
+	}); err != nil {
+		t.Fatalf("save valid: %v", err)
+	}
+
+	// Чтение мимо expires_at — строка ведёт себя как отсутствующая.
+	if _, err := testDB.RuntimeState(ctx, store.RuntimeAuthRequest, expiredKey); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("read expired state: got %v, want ErrNotFound", err)
+	}
+	if _, err := testDB.RuntimeState(ctx, store.RuntimeAuthRequest, validKey); err != nil {
+		t.Fatalf("read valid state: %v", err)
+	}
+
+	// Cleanup: истёкшая строка удалена, действующая пережила чистку.
+	if err := testDB.CleanupRuntimeStates(ctx); err != nil {
+		t.Fatalf("cleanup runtime states: %v", err)
+	}
+	var n int
+	if err := testDB.pool.QueryRow(ctx,
+		`SELECT count(*) FROM auth.oidc_runtime_states WHERE kind = $1 AND state_key = $2`,
+		store.RuntimeAuthRequest, expiredKey).Scan(&n); err != nil {
+		t.Fatalf("count expired: %v", err)
+	}
+	if n != 0 {
+		t.Errorf("expired runtime state must be removed, rows = %d", n)
+	}
+	if err := testDB.pool.QueryRow(ctx,
+		`SELECT count(*) FROM auth.oidc_runtime_states WHERE kind = $1 AND state_key = $2`,
+		store.RuntimeAuthRequest, validKey).Scan(&n); err != nil {
+		t.Fatalf("count valid: %v", err)
+	}
+	if n != 1 {
+		t.Errorf("valid runtime state must survive cleanup, rows = %d", n)
+	}
+}
+
+// --- Not-found error paths: sentinel наружу, без текста драйвера --------------
+
+func TestUserMutationNotFoundPaths(t *testing.T) {
+	ctx := context.Background()
+	const missing = int64(424242)
+	if err := testDB.SetEmailVerified(ctx, missing); !errors.Is(err, store.ErrNotFound) {
+		t.Errorf("SetEmailVerified missing user: got %v, want ErrNotFound", err)
+	}
+	if err := testDB.UpdatePasswordHash(ctx, missing, "$argon2id$x"); !errors.Is(err, store.ErrNotFound) {
+		t.Errorf("UpdatePasswordHash missing user: got %v, want ErrNotFound", err)
+	}
+	if err := testDB.EnableTOTP(ctx, missing); !errors.Is(err, store.ErrNotFound) {
+		t.Errorf("EnableTOTP missing user: got %v, want ErrNotFound", err)
+	}
+}
+
+// --- Ленивое истечение и CleanupExpired: границы (только что истёкшая строка
+// удалена/недоступна, действующая переживает) -----------------------------------
+
+func TestCleanupAndLazyExpiryBoundaries(t *testing.T) {
+	ctx := context.Background()
+	u := mustCreateUser(t, uniqueEmail("cleanup"))
+	email := uniqueEmail("cleanup-tok")
+
+	// Сессии: bulk-чистки нет — истечение ленивое на чтении. Только что
+	// истёкшая сессия читается как отсутствующая, действующая — как есть.
+	expSessHash := store.HashToken("sess-exp-" + email)
+	liveSessHash := store.HashToken("sess-live-" + email)
+	for _, hc := range []struct {
+		hash []byte
+		ttl  time.Duration
+	}{{expSessHash, time.Second}, {liveSessHash, time.Hour}} {
+		if _, err := testDB.CreateSession(ctx, store.NewSession{
+			TokenHash: hc.hash, Sub: u.Sub,
+			AuthTime: time.Now(), ExpiresAt: time.Now().Add(hc.ttl),
+		}); err != nil {
+			t.Fatalf("create session %s: %v", hc.hash, err)
+		}
+	}
+	time.Sleep(1200 * time.Millisecond)
+	if _, err := testDB.SessionByTokenHash(ctx, expSessHash); !errors.Is(err, store.ErrNotFound) {
+		t.Errorf("expired session read: got %v, want ErrNotFound", err)
+	}
+	if _, err := testDB.SessionByTokenHash(ctx, liveSessHash); err != nil {
+		t.Errorf("live session read: %v", err)
+	}
+
+	// Email-токены: то же — ленивое истечение на погашении.
+	token, err := testDB.Issue(ctx, u.ID, store.KindConfirmEmail)
+	if err != nil {
+		t.Fatalf("issue: %v", err)
+	}
+	if _, err := testDB.pool.Exec(ctx,
+		`UPDATE auth.email_tokens SET expires_at = now() - interval '1 second', created_at = now() - interval '1 hour' WHERE token_hash = $1`,
+		store.HashToken(token)); err != nil {
+		t.Fatalf("expire token: %v", err)
+	}
+	if _, err := testDB.Consume(ctx, store.KindConfirmEmail, token); !errors.Is(err, store.ErrNotFound) {
+		t.Errorf("expired email token consume: got %v, want ErrNotFound", err)
+	}
+
+	// Эфемерные states: только что истёкший — как отсутствующий.
+	if _, err := testDB.pool.Exec(ctx,
+		`INSERT INTO auth.clients (client_id) VALUES ('web') ON CONFLICT DO NOTHING`); err != nil {
+		t.Fatalf("insert client: %v", err)
+	}
+	expState := store.HashToken("state-exp-" + email)
+	if err := testDB.SaveEphemeralState(ctx, store.NewEphemeralState{
+		StateHash: expState, ClientID: "web",
+		RedirectURI: "https://app.example/cb", Scope: "openid",
+		ExpiresAt: time.Now().Add(time.Second),
+	}); err != nil {
+		t.Fatalf("save state: %v", err)
+	}
+	time.Sleep(1200 * time.Millisecond)
+	if _, err := testDB.ConsumeEphemeralState(ctx, expState); !errors.Is(err, store.ErrNotFound) {
+		t.Errorf("expired ephemeral consume: got %v, want ErrNotFound", err)
+	}
+
+	// CleanupExpired затрагивает refresh-токены: истёкшая семья удалена,
+	// действующая переживает (отозванные без expires_at не удаляются).
+	_, expiredTok, err := testDB.CreateRefreshFamily(ctx, u.ID, time.Second)
+	if err != nil {
+		t.Fatalf("expired family: %v", err)
+	}
+	liveFam, _, err := testDB.CreateRefreshFamily(ctx, u.ID, time.Hour)
+	if err != nil {
+		t.Fatalf("live family: %v", err)
+	}
+	time.Sleep(1200 * time.Millisecond)
+	if err := testDB.CleanupExpired(ctx); err != nil {
+		t.Fatalf("cleanup: %v", err)
+	}
+	var n int
+	if err := testDB.pool.QueryRow(ctx,
+		`SELECT count(*) FROM auth.refresh_tokens WHERE family_id = $1`,
+		expiredTok).Scan(&n); err != nil {
+		t.Fatalf("count expired family: %v", err)
+	}
+	if n != 0 {
+		t.Errorf("expired refresh rows must be removed, rows = %d", n)
+	}
+	if err := testDB.pool.QueryRow(ctx,
+		`SELECT count(*) FROM auth.refresh_tokens WHERE family_id = $1`,
+		liveFam).Scan(&n); err != nil {
+		t.Fatalf("count live family: %v", err)
+	}
+	if n != 1 {
+		t.Errorf("live refresh rows must survive cleanup, rows = %d", n)
+	}
+}
+
 // --- сессии: touch/одиночный отзыв (этап 6) --------------------------------------
 
 func TestSessionTouchAndRevoke(t *testing.T) {

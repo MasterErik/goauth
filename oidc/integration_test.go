@@ -360,6 +360,32 @@ func TestPGRestartCodeReuseRevokesFamily(t *testing.T) {
 	}
 }
 
+// TestPGRestartPendingAuthRequest: pending auth-request персистится в БД —
+// authorize делает provider #1, дальнейший флоу (PasswordLogin → callback →
+// обмен кода) выполняет НОВЫЙ Provider+Storage поверх той же БД.
+func TestPGRestartPendingAuthRequest(t *testing.T) {
+	env := newPgEnv(t, 0)
+
+	rid := env.authorize(t)
+	if rid == "" {
+		t.Fatal("authorize must produce request_id")
+	}
+
+	env2 := env.restart(t)
+	out, err := env2.storage.PasswordLogin(context.Background(), rid, pgEmailOf(t, env), testPassword)
+	if err != nil || !out.Done {
+		t.Fatalf("login after restart: done=%v err=%v", out.Done, err)
+	}
+	code := env2.callbackCode(t, rid)
+	status, tr := env2.exchangeCode(t, code)
+	if status != http.StatusOK {
+		t.Fatalf("exchange after restart: %d: %+v", status, tr)
+	}
+	if tr.IDToken == "" {
+		t.Fatal("id_token must be issued")
+	}
+}
+
 func pgEmailOf(t *testing.T, e *pgEnv) string {
 	t.Helper()
 	u, err := testDB.UserBySub(context.Background(), e.userSub)
