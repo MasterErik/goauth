@@ -27,11 +27,11 @@ test-race:
 # пустой dev-БД (ATLAS_DEV_URL) и генерирует миграцию в db/migrations.
 db-diff:
 	@test -n "$(ATLAS_DEV_URL)" || { echo "ATLAS_DEV_URL не задан: нужна отдельная пустая dev-БД" >&2; exit 1; }
-	$(ATLAS) migrate diff init_auth --env goauth --dev-url "$(ATLAS_DEV_URL)"
+	$(ATLAS) migrate diff init_auth --env goauth --config file://db/atlas.hcl --dev-url "$(ATLAS_DEV_URL)"
 
 db-apply:
 	@test -n "$(DATABASE_URL)" || { echo "DATABASE_URL не задан" >&2; exit 1; }
-	$(ATLAS) migrate apply --env goauth --url "$(DATABASE_URL)"
+	$(ATLAS) migrate apply --env goauth --config file://db/atlas.hcl --url "$(DATABASE_URL)"
 
 # Сверка живой БД с декларативной схемой: после db-apply дифф должен быть пуст.
 db-schema-diff:
