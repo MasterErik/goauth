@@ -14,7 +14,7 @@ grep только если CodeGraph вернул пусто.
 | `docs/database.md` | Правила БД: `id BIGINT` у всех таблиц, именование, ограничения, индексы |
 | `docs/TESTING.md` | Гейты, интеграционные тесты (DSN из env, `-p 1`), Conformance Suite не запускался |
 | `README.md` | Что это, quickstart wiring, таблица env-конфига, ограничения |
-| `db/schema.sql` / `db/atlas.hcl` | Desired schema (единственный источник истины) / Atlas-конфиг; миграции генерируются `atlas migrate diff`, вручную не пишутся |
+| `db/schema.hcl` / `db/atlas.hcl` | Desired schema (единственный источник истины; `db/schema.sql` — сгенерированный артефакт) / Atlas-конфиг; миграции генерируются `atlas migrate diff`, вручную не пишутся |
 | `Makefile` | `check` (единственный гейт этапов), `db-diff`, `db-apply`, `build` |
 
 ## Размещение md-файлов (конвенция)
@@ -92,13 +92,14 @@ db/                # schema.sql + atlas.hcl (без docker-compose: локаль
 
 - Локальная PostgreSQL; все объекты — только в схеме `auth` (`CREATE SCHEMA IF NOT EXISTS auth`); docker-compose не используется.
 - У всех таблиц `id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY` (внутренний PK только для join'ов; наружу — `sub`/`client_id`/`kid`).
-- `db/schema.sql` — desired schema, единственный источник истины; миграции генерируются `atlas migrate diff` против отдельной пустой dev-БД (`--dev-url`), к живой БД — `migrate apply`, применённые не редактируются; `updated_at` выставляется в SQL мапперов, триггеров нет.
+- Источник истины по схеме — `db/schema.hcl`; `db/schema.sql` — сгенерированный артефакт (`make db-schema-sql`), вручную не редактируется (существует для интеграционных тестов и `psql -f` на одноразовой базе). Миграции генерируются `atlas migrate diff` против отдельной пустой dev-БД (`--dev-url`), к живой БД — `migrate apply`, применённые не редактируются; `updated_at` выставляется в SQL мапперов, триггеров нет.
+- Диагностика схемы — через `atlas schema inspect` (`make db-inspect`): `atlas migrate diff` не видит ручных изменений в живой БД. Перед коммитом — гейт `make db-verify` (db-inspect + db-schema-diff + db-status). `atlas schema apply` не используется (единственный деструктивный путь).
 - SQL только в `store/postgres` (juice XML-мапперы), квалификация `auth.…` везде; сырой текст ошибок драйвера наружу не течёт.
 - OIDС runtime-состояние (pending auth-requests, refresh/access meta, tombstones кодов) хранится в `auth.oidc_runtime_states` — после рестарта refresh-flow и reuse-детект продолжают работать; семантика восстановления кода из `oauth_codes` описана в ARCHITECTURE.md/SECURITY.md.
 
 ## Тестирование
 
-- Гейт каждого этапа — один `make check` (на Windows без make: эквиваленты `gofmt -l` пуст, `go vet ./...`, `go build ./...`, `go test ./...`). Этап не принят при красном гейте.
+- Гейт каждого этапа — один `make check` (на Windows без make: эквиваленты `gofmt -l` пуст, `go vet ./...`, `go build ./...`, `go test ./...`); `make check` включает `db-validate` (валидация журнала миграций Atlas без БД). Этап не принят при красном гейте.
 - Unit-тесты: table-driven для чистых функций, ручные fake-хранилища у интерфейсов; интеграционные — `//go:build integration`, DSN только из `GOAUTH_TEST_DATABASE_URL`, без него при теге — `t.Fatal` (не skip). Интеграцию гонять с `-p 1`: пакеты store и oidc пересоздают схему `auth` в одной БД.
 - Для тестов использовать отдельную одноразовую БД (например `goauth_test`) и удалять её после; пароль пользователя не писать в код, тесты и отчёты.
 - `-race` по ключевым пакетам (`web`, `oidc`, `broker`, `internal/...`) должен быть чист.

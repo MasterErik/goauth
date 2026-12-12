@@ -60,10 +60,31 @@
 
 ## Миграции (Atlas)
 
-- Единственный источник истины по схеме — декларативный `db/schema.sql`
-  (desired state). Миграции в `db/migrations/` генерируются
-  `atlas migrate diff` против отдельной пустой dev-БД (`ATLAS_DEV_URL`);
-  вручную миграции не пишутся.
+- Источник истины по схеме — декларативный `db/schema.hcl` (desired state).
+  `db/schema.sql` — сгенерированный артефакт (`make db-schema-sql`),
+  вручную не редактируется; он существует для интеграционных тестов
+  (schemaPath) и для `psql -f` на одноразовой базе. Миграции в
+  `db/migrations/` генерируются `atlas migrate diff` против отдельной
+  пустой dev-БД (`ATLAS_DEV_URL`); вручную миграции не пишутся.
+- Диагностика схемы начинается с инспекции: `make db-inspect`
+  (`atlas schema inspect --url "$DATABASE_URL" --schema auth --format '{{ sql . }}'`).
+  `atlas migrate diff` сравнивает историю миграций с desired-состоянием и
+  НЕ видит ручных изменений в живой БД — по его выводу содержимое базы
+  описывать нельзя.
+- Порядок проверки: `db-inspect` (что реально в БД) → `db-schema-diff`
+  (БД против desired) → `db-status` (применённые ревизии). Агрегат —
+  `make db-verify` (гейт перед коммитом).
+- `--schema auth` — то, что удерживает `atlas_schema_revisions` вне
+  диффа (без него Atlas предлагает `DROP SCHEMA atlas_schema_revisions
+  CASCADE`); `--exclude "atlas_schema_revisions.*"` — страховка, а не
+  механизм.
+- `atlas schema apply` в проекте не используется: это единственный
+  деструктивный путь. Деплой — `atlas migrate apply` с новыми
+  forward-файлами.
+- `db/migrations/` содержит только файлы миграций: любой посторонний
+  `.sql` ломает `atlas.sum` (checksum mismatch).
+- `make db-diff MIGRATION_NAME=<имя>` — имя миграции задаётся явно,
+  не хардкодится.
 - Применённые миграции не редактируются; исправление — новая
   forward-миграция через diff. Expand → migrate → contract сохраняется
   как принцип планирования релизов.
@@ -76,9 +97,12 @@
   `make db-reset`.
 - `db-schema-diff` исключает `atlas_schema_revisions.*`: после apply
   живая БД без этого исключения не считается «чистой» относительно
-  `db/schema.sql`.
+  desired-схемы.
 - Данные и схему в одной миграции не смешивать без необходимости;
   backfill — отдельной, батчами.
+- На этом хосте MSYS make не наследует экспортированные переменные —
+  передавать явно: `make db-verify DATABASE_URL=... ATLAS_DEV_URL=...`
+  (или `env VAR=... make ...`).
 
 ## Доступ из Go
 
@@ -96,7 +120,8 @@
 ## Тестирование схемы
 
 - Соответствие живой БД desired-схеме проверяется Atlas'ом:
-  `make db-schema-diff` (ожидаемо пусто — «Schemas are synced»);
-  чистота миграций — `make db-status` (Pending Files: 0).
+  `make db-verify` (db-inspect + db-schema-diff + db-status; после apply
+  дифф ожидаемо пуст — «Schemas are synced»). Валидация журнала миграций
+  без БД — `make db-validate`, входит в `make check`.
 - Интеграционные тесты (`//go:build integration`) гоняются на реальном
   PostgreSQL, не на моках драйвера (см. `docs/TESTING.md`).

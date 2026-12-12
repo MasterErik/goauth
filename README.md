@@ -91,7 +91,9 @@ go test -race ./web/... ./oidc/... ./broker/... ./internal/...
 
 ## Миграции (Atlas, PostgreSQL): runbook
 
-Источник истины по схеме — декларативный `db/schema.sql`; миграции в
+Источник истины по схеме — декларативный `db/schema.hcl`;
+`db/schema.sql` — сгенерированный артефакт (`make db-schema-sql`),
+вручную не редактируется. Миграции в
 `db/migrations/` генерируются Atlas'ом, вручную не пишутся и после
 применения не редактируются (правка только новой миграцией через diff).
 Atlas ведёт журнал ревизий в **отдельной** схеме `atlas_schema_revisions`
@@ -129,24 +131,28 @@ set -a; source .env; set +a
 ```bash
 make db-apply         # применяет миграции на DATABASE_URL
 make db-status        # ожидаемо: Current Version = 20261212102130, Pending Files: 0
-make db-schema-diff   # живая БД против db/schema.sql: ожидаемо "Schemas are synced"
+make db-inspect       # дамп живой схемы (atlas schema inspect) — что реально в БД
+make db-schema-diff   # живая БД против db/schema.hcl: ожидаемо "Schemas are synced"
+make db-verify        # агрегат: db-inspect + db-schema-diff + db-status
 ```
 
-`make db-init` = `db-apply` + `db-schema-diff` одним вызовом (сами базы
+`make db-init` = `db-apply` + `db-verify` одним вызовом (сами базы
 он не создаёт — это работа оператора, см. шаг (a)).
 
 ### (c) Изменение схемы
 
 ```bash
-# правите db/schema.sql, затем:
-make db-diff          # на ATLAS_DEV_URL -> db/migrations/<timestamp>_*.sql + atlas.sum
+# правите db/schema.hcl, затем:
+make db-schema-sql    # перегенерировать db/schema.sql из HCL (не редактировать вручную)
+make db-diff MIGRATION_NAME=<имя>   # на ATLAS_DEV_URL -> db/migrations/<timestamp>_*.sql + atlas.sum
                       # СГЕНЕРИРОВАННЫЙ SQL ПРОСМОТРЕТЬ перед коммитом
 make db-apply         # применяет новую миграцию
 make db-schema-diff   # ожидаемо пустой вывод ("Schemas are synced")
 make db-status        # Pending Files: 0
 ```
 
-Коммит: `db/schema.sql` + новая миграция + `atlas.sum` одним коммитом.
+Коммит: `db/schema.hcl` + перегенерированный `db/schema.sql` +
+новая миграция + `atlas.sum` одним коммитом.
 
 ### (d) Rollback: полная очистка/сброс
 
@@ -159,7 +165,9 @@ make db-reset         # то же + повторное применение ми
 ```
 
 Быстрый первый запуск без Atlas (локально): `psql "$DATABASE_URL" -f
-db/schema.sql` создаёт схему `auth` со всеми таблицами сразу. Учтите:
+db/schema.sql` создаёт схему `auth` со всеми таблицами сразу
+(`db/schema.sql` сгенерирован из `db/schema.hcl`, править нельзя —
+менять HCL и перегенерировать `make db-schema-sql`). Учтите:
 Atlas применённые так миграции не знает, для консистентности предпочитайте
 `make db-apply`.
 
@@ -183,9 +191,16 @@ Atlas применённые так миграции не знает, для к�
   и `atlas_schema_revisions`) и повторите. Рабочая БД при этом может
   содержать журнал ревизий — он исключается (`--exclude
   "atlas_schema_revisions.*"` уже в таргете).
-- `db-schema-diff` не пуст после `db-apply`: причину искать в `schema.sql`
+- `db-schema-diff` не пуст после `db-apply`: причину искать в `schema.hcl`
   (типы, дефолты, partial-индексы, UNLOGGED) и перегенерировать миграцию
   до коммита; на ещё не боевой чистой базе допустимо `make db-reset`.
+- `db-diff` пуст, но схема «не та» (например, после ручного ALTER TABLE):
+  `atlas migrate diff` не смотрит в живую БД — начинать с `make db-inspect`
+  (что реально в БД), затем `make db-schema-diff` (БД против desired).
+  Компенсация — новой forward-миграцией, `atlas schema apply` не используется.
+- На этом хосте MSYS make не наследует экспортированные переменные:
+  передавать явно — `make db-verify DATABASE_URL=... ATLAS_DEV_URL=...`
+  (или `env VAR=... make ...`).
 - Интеграционные тесты миграциями не являются: отдельный
   `GOAUTH_TEST_DATABASE_URL`, одноразовая БД (пересоздаёт схему `auth`),
   запускать с `-p 1` (см. `docs/TESTING.md`).
