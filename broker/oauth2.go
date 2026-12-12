@@ -533,8 +533,10 @@ func (s *AuthService) publicKeyForKID(ctx context.Context, p OAuthProvider, kid 
 // trustedForLinking: провайдер разрешён конфигом И это не facebook.
 // Facebook email для линковки не доверяем никогда (plain OAuth2, email
 // может быть неподтверждённым/чужим) — только новый аккаунт.
+// providerID нормализуется (trim + lower): регистровая вариация "Facebook"
+// или " FACEBOOK " не должна обойти исключение.
 func trustedForLinking(providerID string, p OAuthProvider) bool {
-	if providerID == "facebook" {
+	if strings.ToLower(strings.TrimSpace(providerID)) == "facebook" {
 		return false
 	}
 	return p.TrustEmailForLinking

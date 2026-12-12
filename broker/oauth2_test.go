@@ -627,3 +627,34 @@ func TestOAuthIDTokenAudienceArray(t *testing.T) {
 		t.Fatalf("result: %+v", res)
 	}
 }
+
+// TestTrustedForLinkingFacebookNormalization: исключение facebook не
+// обходится регистром/пробелами в providerID; разрешённые id проходят по
+// TrustEmailForLinking конфига.
+func TestTrustedForLinkingFacebookNormalization(t *testing.T) {
+	trusted := OAuthProvider{TrustEmailForLinking: true}
+	untrusted := OAuthProvider{TrustEmailForLinking: false}
+	tests := []struct {
+		name       string
+		providerID string
+		p          OAuthProvider
+		want       bool
+	}{
+		{"google trusted", "google", trusted, true},
+		{"github trusted", "github", trusted, true},
+		{"google untrusted config", "google", untrusted, false},
+		{"facebook", "facebook", trusted, false},
+		{"Facebook", "Facebook", trusted, false},
+		{"FACEBOOK", "FACEBOOK", trusted, false},
+		{"facebook padded", " facebook ", trusted, false},
+		{"FACEBOOK padded upper", " FACEBOOK ", trusted, false},
+		{"facebook untrusted config", "facebook", untrusted, false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := trustedForLinking(tt.providerID, tt.p); got != tt.want {
+				t.Fatalf("trustedForLinking(%q) = %v, want %v", tt.providerID, got, tt.want)
+			}
+		})
+	}
+}
