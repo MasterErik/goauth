@@ -91,42 +91,74 @@ CGO_ENABLED=0 go build -trimpath -ldflags='-s -w' -o goauth-server ./cmd/server
 go test -race ./web/... ./oidc/... ./broker/... ./internal/...
 ```
 
-## Миграции (Atlas, PostgreSQL)
+## Миграции (Atlas, PostgreSQL): runbook
 
 Источник истины по схеме — декларативный `db/schema.sql`; миграции в
 `db/migrations/` генерируются Atlas'ом, вручную не пишутся и после
 применения не редактируются (правка только новой миграцией через diff).
+Atlas ведёт журнал ревизий в **отдельной** схеме `atlas_schema_revisions`
+(таблица `atlas_schema_revisions.atlas_schema_revisions`) — она не часть
+схемы `auth`. Поэтому rollback «дропом одной схемы auth» не работает:
+после него `db-apply` считает миграции уже применёнными и не создаёт
+схему заново (проверено: после `DROP SCHEMA auth` — «No migration files
+to execute»). Полная очистка обязана дропать обе схемы — так делают
+`make db-clean-schema` / `make db-reset` (с защитой от случайного
+запуска на рабочей базе: разрешены только базы `*_test`/`*_atlas_dev`,
+иначе — `GOAUTH_ALLOW_DESTRUCTIVE=yes`).
 
-Подготовка:
+### (a) Один раз: создать три базы и записать .env
 
 ```bash
-# Две отдельные базы: рабочая и пустая dev (только для вычисления diff)
-createdb goauth             # DATABASE_URL
-createdb goauth_atlas_dev   # ATLAS_DEV_URL, должна быть пустой и одноразовой
+createdb goauth             # DATABASE_URL            — рабочая БД приложения
+createdb goauth_atlas_dev   # ATLAS_DEV_URL           — пустая песочница Atlas для diff
+createdb goauth_test        # GOAUTH_TEST_DATABASE_URL — одноразовая БД интеграционных тестов
 
-# .env в корне проекта (в .gitignore, в git не попадает; сервер сам .env не читает)
+# .env в корне (в .gitignore). Шаблон: .env.example
 DATABASE_URL=postgres://postgres:***@localhost:5432/goauth?sslmode=disable
 ATLAS_DEV_URL=postgres://postgres:***@localhost:5432/goauth_atlas_dev?sslmode=disable
+GOAUTH_TEST_DATABASE_URL=postgres://postgres:***@localhost:5432/goauth_test?sslmode=disable
 
 # Atlas CLI: официальный бинарь в PATH или go install ariga.io/atlas/cmd/atlas@latest;
-# если бинарь не в PATH — make ATLAS=/path/to/atlas db-diff
+# если бинарь не в PATH — make ATLAS=/path/to/atlas db-apply
 set -a; source .env; set +a
 ```
 
-Рабочий цикл:
+Сервер и make сам `.env` не читают — перед любой командой ниже переменные
+нужно загрузить в окружение (`set -a; source .env; set +a`).
+
+### (b) Первый запуск и проверка
 
 ```bash
-make db-diff          # на ATLAS_DEV_URL -> db/migrations/<timestamp>_*.sql + atlas.sum
-                      # СГЕНЕРИРОВАННЫЙ SQL ПРОСМОТРЕТЬ перед коммитом
-make db-apply         # на DATABASE_URL -> применяет неприменённые миграции
+make db-apply         # применяет миграции на DATABASE_URL
+make db-status        # ожидаемо: Current Version = 20261212102130, Pending Files: 0
 make db-schema-diff   # живая БД против db/schema.sql: ожидаемо "Schemas are synced"
-atlas migrate status --env goauth --config file://db/atlas.hcl --url "$DATABASE_URL"
-                      # ожидаемо: Current Version = последняя, Pending Files: 0
 ```
 
-Изменение схемы: правится только `db/schema.sql` → `make db-diff` (новая
-миграция) → ревью SQL → `make db-apply` → `make db-schema-diff` пуст →
-коммит `schema.sql` + миграция + `atlas.sum` одним коммитом.
+`make db-init` = `db-apply` + `db-schema-diff` одним вызовом (сами базы
+он не создаёт — это работа оператора, см. шаг (a)).
+
+### (c) Изменение схемы
+
+```bash
+# правите db/schema.sql, затем:
+make db-diff          # на ATLAS_DEV_URL -> db/migrations/<timestamp>_*.sql + atlas.sum
+                      # СГЕНЕРИРОВАННЫЙ SQL ПРОСМОТРЕТЬ перед коммитом
+make db-apply         # применяет новую миграцию
+make db-schema-diff   # ожидаемо пустой вывод ("Schemas are synced")
+make db-status        # Pending Files: 0
+```
+
+Коммит: `db/schema.sql` + новая миграция + `atlas.sum` одним коммитом.
+
+### (d) Rollback: полная очистка/сброс
+
+ВНИМАНИЕ — уничтожает все данные в целевой базе:
+
+```bash
+make db-clean-schema  # DROP SCHEMA auth + atlas_schema_revisions (только *_test/*_atlas_dev)
+make db-reset         # то же + повторное применение миграций с нуля
+# намеренный сброс рабочей базы: GOAUTH_ALLOW_DESTRUCTIVE=yes make db-reset
+```
 
 Быстрый первый запуск без Atlas (локально): `psql "$DATABASE_URL" -f
 db/schema.sql` создаёт схему `auth` со всеми таблицами сразу. Учтите:
@@ -141,11 +173,21 @@ Atlas применённые так миграции не знает, для к�
   hash --env goauth --config file://db/atlas.hcl` и закоммитить новый
   `atlas.sum`; если содержимое реально правили — не rehash'ить, нужна
   новая forward-миграция.
+- После дропа только `auth` и `db-apply` выводит «No migration files
+  to execute», а таблиц нет: журнал ревизий остался в
+  `atlas_schema_revisions`. Лечится `make db-clean-schema` + `make db-apply`.
 - `db-diff`/`db-schema-diff` жалуются на dev-базу: `ATLAS_DEV_URL` должен
   указывать на отдельную пустую одноразовую БД, не на рабочую.
+- `db-schema-diff` требует ПУСТУЮ dev-базу: если она жалуется
+  «connected database is not clean: found schema
+  atlas_schema_revisions» — в `ATLAS_DEV_URL` остались ревизии Atlas
+  (например, после `db-diff`/apply). Очистите dev-базу (drop схем `auth`
+  и `atlas_schema_revisions`) и повторите. Рабочая БД при этом может
+  содержать журнал ревизий — он исключается (`--exclude
+  "atlas_schema_revisions.*"` уже в таргете).
 - `db-schema-diff` не пуст после `db-apply`: причину искать в `schema.sql`
   (типы, дефолты, partial-индексы, UNLOGGED) и перегенерировать миграцию
-  до коммита; на ещё не боевой чистой базе допустимо пересоздать схему.
+  до коммита; на ещё не боевой чистой базе допустимо `make db-reset`.
 - Интеграционные тесты миграциями не являются: отдельный
   `GOAUTH_TEST_DATABASE_URL`, одноразовая БД (пересоздаёт схему `auth`),
   запускать с `-p 1` (см. `docs/TESTING.md`).

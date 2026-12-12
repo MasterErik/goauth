@@ -3,7 +3,7 @@ ATLAS ?= atlas
 DATABASE_URL ?=
 ATLAS_DEV_URL ?=
 
-.PHONY: check fmt-check vet build test test-race db-diff db-apply db-schema-diff
+.PHONY: check fmt-check vet build test test-race db-diff db-apply db-schema-diff db-status db-clean-schema db-reset db-init
 
 check: fmt-check vet build test
 
@@ -37,4 +37,42 @@ db-apply:
 db-schema-diff:
 	@test -n "$(DATABASE_URL)" || { echo "DATABASE_URL не задан" >&2; exit 1; }
 	@test -n "$(ATLAS_DEV_URL)" || { echo "ATLAS_DEV_URL не задан: нужна отдельная пустая dev-БД" >&2; exit 1; }
-	$(ATLAS) schema diff --from "$(DATABASE_URL)" --to file://db/schema.sql --dev-url "$(ATLAS_DEV_URL)" --schema auth
+	$(ATLAS) schema diff --from "$(DATABASE_URL)" --to file://db/schema.sql --dev-url "$(ATLAS_DEV_URL)" --schema auth --exclude "atlas_schema_revisions.*"
+
+# Статус применённых миграций на рабочей БД: ожидаемо Current Version = последняя, Pending Files: 0.
+db-status:
+	@test -n "$(DATABASE_URL)" || { echo "DATABASE_URL не задан" >&2; exit 1; }
+	$(ATLAS) migrate status --env goauth --config file://db/atlas.hcl --url "$(DATABASE_URL)"
+
+# Внутренняя проверка: деструктивные цели разрешены только для *_test / *_atlas_dev
+# баз (или при GOAUTH_ALLOW_DESTRUCTIVE=yes). Имя базы берём с самого сервера,
+# а не из DSN-строки — psql "select current_database()".
+define destructive_guard
+	dbname=$$(psql "$(DATABASE_URL)" -Atc "select current_database()" | tr -d '\r\n') || exit 1; \
+	case "$$dbname" in \
+	  *_test|*_atlas_dev) ;; \
+	  *) if [ "$$GOAUTH_ALLOW_DESTRUCTIVE" != "yes" ]; then \
+	       echo "ОТКАЗ: база '$$dbname' не оканчивается на _test/_atlas_dev; для сброса рабочей БД задайте GOAUTH_ALLOW_DESTRUCTIVE=yes" >&2; \
+	       exit 1; \
+	     fi ;; \
+	esac
+endef
+
+# Очистка: дропает схему auth И журнал ревизий Atlas (atlas_schema_revisions).
+# Журнал живёт в ОТДЕЛЬНОЙ схеме atlas_schema_revisions — если дропнуть только
+# auth, последующий db-apply считает миграции уже применёнными и схему не создаст.
+db-clean-schema:
+	@test -n "$(DATABASE_URL)" || { echo "DATABASE_URL не задан" >&2; exit 1; }
+	@$(destructive_guard)
+	psql "$(DATABASE_URL)" -c 'DROP SCHEMA IF EXISTS auth CASCADE'
+	psql "$(DATABASE_URL)" -c 'DROP SCHEMA IF EXISTS atlas_schema_revisions CASCADE'
+
+# Полный сброс рабочей БД: очистка (обе схемы) + повторное применение миграций.
+db-reset: db-clean-schema
+	@$(MAKE) db-apply
+
+# Применение миграций + сверка живой схемы с db/schema.sql.
+# Примечание: сами базы (goauth, goauth_atlas_dev, goauth_test) создаёт
+# оператор один раз (createdb, см. README «Миграции») — это работа с
+# окружением, а не с репозиторием.
+db-init: db-apply db-schema-diff
