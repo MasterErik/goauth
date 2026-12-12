@@ -34,7 +34,9 @@ env-конфигурация fail-fast, wiring, graceful shutdown.
 ## Быстрый старт (cmd/server)
 
 ```bash
-# Схема БД (PostgreSQL 14+)
+# Схема БД (PostgreSQL 14+). db/schema.sql генерируется из db/schema.hcl
+# (`make db-schema-sql`) — руками файл не править; для консистентных ревизий
+# Atlas предпочтителен `make db-apply`
 psql "$DATABASE_URL" -f db/schema.sql
 
 # Переменные окружения
