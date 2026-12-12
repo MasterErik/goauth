@@ -109,10 +109,20 @@ func (s *Server) opEndpoints(next http.Handler) http.Handler {
 				}
 				// Прочие ошибки парсинга — на усмотрение OP-хендлера
 				// (invalid_request), как раньше.
-			} else if clientID := r.Form.Get("client_id"); clientID != "" &&
-				!s.perClientToken.Allow("client:"+clientID) {
-				retryAfter(w)
-				return
+			} else {
+				// Пустой/отсутствующий client_id не должен открывать
+				// нелимитированный путь: общий fallback-бакет на IP,
+				// валидный client_id — свой собственный бакет.
+				key := r.Form.Get("client_id")
+				if key == "" {
+					key = "client:unknown|" + ratelimit.ClientIP(r, s.cfg.cfg.TrustedProxies)
+				} else {
+					key = "client:" + key
+				}
+				if !s.perClientToken.Allow(key) {
+					retryAfter(w)
+					return
+				}
 			}
 		}
 		next.ServeHTTP(w, r)
