@@ -64,6 +64,89 @@ server, _ := web.New(web.Config{ Broker: svc, Provider: provider, Storage: stora
 mux := http.NewServeMux(); server.Mount(mux)
 ```
 
+## Компиляция
+
+Требования: Go (в `go.mod` директива `go 1.25` — минимум для потребителей
+библиотеки; разработка проверена на 1.26), для миграций ниже — Atlas CLI и
+PostgreSQL 14+ (проверено на 18). Версии juice v1.25.19 и zitadel/oidc
+v3.51.8 запинены именно под go 1.25: перед bump любой зависимости проверять
+`go`-директиву в её `.mod` (новые версии требуют 1.26+).
+
+```bash
+# Библиотека целиком: все пакеты, vet, тесты
+go build ./...
+go vet ./...
+go test ./...
+make check    # то же одним гейтом: gofmt-check + vet + build + test
+              # (на Windows без make — команды выше по отдельности)
+
+# Исполняемый сервер (cmd/server): статический обрезанный бинарь, ~18,1 МБ
+CGO_ENABLED=0 go build -trimpath -ldflags='-s -w' -o goauth-server ./cmd/server
+./goauth-server   # нужны обязательные env из таблицы ниже + применённая схема БД
+
+# Гоночный режим тестов (ключевые пакеты):
+go test -race ./web/... ./oidc/... ./broker/... ./internal/...
+```
+
+## Миграции (Atlas, PostgreSQL)
+
+Источник истины по схеме — декларативный `db/schema.sql`; миграции в
+`db/migrations/` генерируются Atlas'ом, вручную не пишутся и после
+применения не редактируются (правка только новой миграцией через diff).
+
+Подготовка:
+
+```bash
+# Две отдельные базы: рабочая и пустая dev (только для вычисления diff)
+createdb goauth             # DATABASE_URL
+createdb goauth_atlas_dev   # ATLAS_DEV_URL, должна быть пустой и одноразовой
+
+# .env в корне проекта (в .gitignore, в git не попадает; сервер сам .env не читает)
+DATABASE_URL=postgres://postgres:***@localhost:5432/goauth?sslmode=disable
+ATLAS_DEV_URL=postgres://postgres:***@localhost:5432/goauth_atlas_dev?sslmode=disable
+
+# Atlas CLI: официальный бинарь в PATH или go install ariga.io/atlas/cmd/atlas@latest;
+# если бинарь не в PATH — make ATLAS=/path/to/atlas db-diff
+set -a; source .env; set +a
+```
+
+Рабочий цикл:
+
+```bash
+make db-diff          # на ATLAS_DEV_URL -> db/migrations/<timestamp>_*.sql + atlas.sum
+                      # СГЕНЕРИРОВАННЫЙ SQL ПРОСМОТРЕТЬ перед коммитом
+make db-apply         # на DATABASE_URL -> применяет неприменённые миграции
+make db-schema-diff   # живая БД против db/schema.sql: ожидаемо "Schemas are synced"
+atlas migrate status --env goauth --config file://db/atlas.hcl --url "$DATABASE_URL"
+                      # ожидаемо: Current Version = последняя, Pending Files: 0
+```
+
+Изменение схемы: правится только `db/schema.sql` → `make db-diff` (новая
+миграция) → ревью SQL → `make db-apply` → `make db-schema-diff` пуст →
+коммит `schema.sql` + миграция + `atlas.sum` одним коммитом.
+
+Быстрый первый запуск без Atlas (локально): `psql "$DATABASE_URL" -f
+db/schema.sql` создаёт схему `auth` со всеми таблицами сразу. Учтите:
+Atlas применённые так миграции не знает, для консистентности предпочитайте
+`make db-apply`.
+
+Типичные проблемы:
+
+- `checksum mismatch` после checkout на Windows: файлы миграций обязаны
+  быть LF (`.gitattributes`: `*.sql` и `db/migrations/atlas.sum` уже с
+  `eol=lf`). Если содержимое не менялось, а только EOL — `atlas migrate
+  hash --env goauth --config file://db/atlas.hcl` и закоммитить новый
+  `atlas.sum`; если содержимое реально правили — не rehash'ить, нужна
+  новая forward-миграция.
+- `db-diff`/`db-schema-diff` жалуются на dev-базу: `ATLAS_DEV_URL` должен
+  указывать на отдельную пустую одноразовую БД, не на рабочую.
+- `db-schema-diff` не пуст после `db-apply`: причину искать в `schema.sql`
+  (типы, дефолты, partial-индексы, UNLOGGED) и перегенерировать миграцию
+  до коммита; на ещё не боевой чистой базе допустимо пересоздать схему.
+- Интеграционные тесты миграциями не являются: отдельный
+  `GOAUTH_TEST_DATABASE_URL`, одноразовая БД (пересоздаёт схему `auth`),
+  запускать с `-p 1` (см. `docs/TESTING.md`).
+
 ## Переменные окружения cmd/server
 
 | Переменная | Обязательна | Дефолт | Смысл |
@@ -85,8 +168,9 @@ mux := http.NewServeMux(); server.Mount(mux)
 | `PASSWORD_SEMAPHORE_CAP` | нет | `2` | предел параллельных хэширований |
 | `HTTP_READ_HEADER_TIMEOUT` / `HTTP_READ_TIMEOUT` / `HTTP_WRITE_TIMEOUT` / `HTTP_IDLE_TIMEOUT` / `HTTP_SHUTDOWN_TIMEOUT` | нет | 10s/30s/60s/2m/10s | таймауты http.Server и drain |
 
-Секреты передаются только через env; в репозитории — лишь
-`.env.example` без значений.
+Секреты передаются только через env; локальный `.env` в корне проекта
+в .gitignore и в репозиторий не попадает (сервер сам `.env` не читает —
+значения нужно загрузить в окружение, см. «Миграции»).
 
 ## Ограничения (текущие)
 
@@ -110,4 +194,4 @@ go test -race ./...
 GOAUTH_TEST_DATABASE_URL=... go test -tags integration ./store/... ./oidc/...
 ```
 
-51 модуль в графе зависимостей (`go list -m all`). Go 1.25+.
+52 модуля в графе зависимостей (`go list -m all`). Go 1.25+.
