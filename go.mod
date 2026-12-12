@@ -1,6 +1,6 @@
 module goauth
 
-go 1.26.0
+go 1.25.0
 
 require (
 	github.com/go-jose/go-jose/v4 v4.1.4
@@ -10,7 +10,7 @@ require (
 	github.com/zitadel/oidc/v3 v3.51.8
 	golang.org/x/crypto v0.55.0
 	golang.org/x/oauth2 v0.36.0
-	golang.org/x/time v0.16.0
+	golang.org/x/time v0.15.0
 )
 
 require (
