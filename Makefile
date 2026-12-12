@@ -2,10 +2,13 @@ GO ?= go
 ATLAS ?= atlas
 DATABASE_URL ?=
 ATLAS_DEV_URL ?=
+MIGRATION_NAME ?= change
+INSPECT_OUT ?= $(TMPDIR)/goauth-inspect.sql
+MIGCHECK_DIR ?= $(CURDIR)/.hermes/tmp/migcheck
 
-.PHONY: check fmt-check vet build test test-race db-diff db-apply db-schema-diff db-status db-clean-schema db-reset db-init
+.PHONY: check fmt-check vet build test test-race db-diff db-apply db-schema-diff db-status db-clean-schema db-reset db-init db-inspect db-schema-sql db-diff-dry db-validate db-verify
 
-check: fmt-check vet build test
+check: fmt-check vet build test db-validate
 
 fmt-check:
 	@files=$$(gofmt -l broker oidc web store internal cmd); \
@@ -27,7 +30,7 @@ test-race:
 # пустой dev-БД (ATLAS_DEV_URL) и генерирует миграцию в db/migrations.
 db-diff:
 	@test -n "$(ATLAS_DEV_URL)" || { echo "ATLAS_DEV_URL не задан: нужна отдельная пустая dev-БД" >&2; exit 1; }
-	$(ATLAS) migrate diff init_auth --env goauth --config file://db/atlas.hcl --dev-url "$(ATLAS_DEV_URL)"
+	$(ATLAS) migrate diff "$(MIGRATION_NAME)" --env goauth --config file://db/atlas.hcl --dev-url "$(ATLAS_DEV_URL)"
 
 db-apply:
 	@test -n "$(DATABASE_URL)" || { echo "DATABASE_URL не задан" >&2; exit 1; }
@@ -75,4 +78,34 @@ db-reset: db-clean-schema
 # Примечание: сами базы (goauth, goauth_atlas_dev, goauth_test) создаёт
 # оператор один раз (createdb, см. README «Миграции») — это работа с
 # окружением, а не с репозиторием.
-db-init: db-apply db-schema-diff
+db-init: db-apply db-verify
+
+# Read-only dump живой схемы (только чтение, БД не изменяется).
+db-inspect:
+	@test -n "$(DATABASE_URL)" || { echo "DATABASE_URL не задан" >&2; exit 1; }
+	@mkdir -p "$(dir $(INSPECT_OUT))"
+	$(ATLAS) schema inspect --url "$(DATABASE_URL)" --schema auth --format '{{ sql . }}' > "$(INSPECT_OUT)"
+	@echo "schema dump: $(INSPECT_OUT)"
+
+# Перегенерация db/schema.sql из db/schema.hcl (только чтение HCL и dev-БД).
+# Повторный запуск не должен менять файл.
+db-schema-sql:
+	@test -n "$(ATLAS_DEV_URL)" || { echo "ATLAS_DEV_URL не задан: нужна отдельная пустая dev-БД" >&2; exit 1; }
+	@printf '%s\n' '-- СГЕНЕРИРОВАНО из db/schema.hcl (atlas schema inspect). Не редактировать вручную.' > db/schema.sql
+	$(ATLAS) schema inspect --url "file://db/schema.hcl" --schema auth --dev-url "$(ATLAS_DEV_URL)" --format '{{ sql . }}' >> db/schema.sql
+
+# Пробная генерация миграции во временную копию db/migrations: репозиторий не изменяется.
+db-diff-dry:
+	@test -n "$(ATLAS_DEV_URL)" || { echo "ATLAS_DEV_URL не задан: нужна отдельная пустая dev-БД" >&2; exit 1; }
+	rm -rf "$(MIGCHECK_DIR)"
+	@mkdir -p "$(MIGCHECK_DIR)"
+	cp -r db/migrations/. "$(MIGCHECK_DIR)"/
+	$(ATLAS) migrate diff probe --dir "file://$(MIGCHECK_DIR)" --to "file://db/schema.hcl" --dev-url "$(ATLAS_DEV_URL)"
+	rm -rf "$(MIGCHECK_DIR)"
+
+# Валидация журнала миграций Atlas без БД.
+db-validate:
+	$(ATLAS) migrate validate --env goauth --config file://db/atlas.hcl
+
+# Только чтение: дамп живой схемы, сверка с декларативной, статус миграций.
+db-verify: db-inspect db-schema-diff db-status
