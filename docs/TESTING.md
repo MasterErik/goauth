@@ -9,10 +9,16 @@ gofmt -l .                    # пусто
 go vet ./...                  # 0 предупреждений
 go build ./...
 go test -count=1 ./...        # все unit-пакеты
-go test -race -count=1 ./...  # минимум: web, oidc, broker, internal, cmd
 ```
 
-`make check` = fmt-check + vet + build + test.
+`make check` = fmt-check + vet + build + test; на Windows без make —
+команды выше напрямую.
+
+`go test -race ./...` на текущем Windows-хосте падает по среде, а не по
+коду: ThreadSanitizer не может выделить память
+(`ERROR: ThreadSanitizer failed to allocate ... (error code: 87)`) на
+любом пакете, включая тривиальные. Это ограничение окружения (TSan на
+этой машине), не дефект кода; race-детект гоняется на CI/других хостах.
 
 ## Unit-тесты
 
@@ -27,19 +33,31 @@ go test -race -count=1 ./...  # минимум: web, oidc, broker, internal, cmd
   отдают свои 400.
 - `cmd/server`: unit-тесты loadConfig (обязательные переменные,
   дефолты, hex/base64 master-key, невалидные значения, fail-fast).
-- Coverage по состоянию этапа 6: `web` ~64%, `oidc` ~73%; `broker`
-  и `internal/*` — выше (см. отчёты фаз). Порог 90% из AGENTS.md для
-  полного `internal/` пока не достигнут всей суммой — известный долг,
-  приоритет — ветки безопасности покрыты.
+- Coverage (`go test -cover ./...`, без тегов, фактически измерено):
+  `internal/crypto` 96.2%, `internal/totp` 95.8%, `internal/ratelimit`
+  82.2%, `broker` 76.7%, `oidc` 68.5%, `web` 64.6%, `cmd/server` 50.6%;
+  `store` — 0.0% (только интерфейсы/модели), `store/postgres` — 3.1%
+  (реализация почти целиком под тегом `integration`). Долг против
+  порога 90% из AGENTS.md на `internal/` — известный, приоритет —
+  ветки безопасности покрыты.
 
 ## Интеграционные тесты (тег `integration`)
 
 Поднимают реальный PostgreSQL по DSN из окружения (секрет только в env,
-в файлах его нет):
+в файлах его нет). DSN-переменные:
+
+- `GOAUTH_TEST_DATABASE_URL` — `store/postgres` и `oidc` (пересоздают
+  схему `auth`, поэтому строго `-p 1`);
+- `GOAUTH_TEST_BROKER_DATABASE_URL` — интеграционные тесты `broker`
+  (`broker/integration_test.go`);
+
+- `GOAUTH_E2E_DATABASE_URL` — e2e (`cmd/server/e2e_test.go`, см. ниже).
 
 ```bash
 GOAUTH_TEST_DATABASE_URL='postgres://user@127.0.0.1:5432/goauth_test?sslmode=disable' \
   go test -tags integration -count=1 -p 1 ./store/... ./oidc/...
+GOAUTH_TEST_BROKER_DATABASE_URL='postgres://user@127.0.0.1:5432/goauth_test?sslmode=disable' \
+  go test -tags integration -count=1 ./broker/...
 ```
 
 - `-p 1` обязателен при нескольких пакетах: оба пересоздают схему `auth`
@@ -54,10 +72,20 @@ GOAUTH_TEST_DATABASE_URL='postgres://user@127.0.0.1:5432/goauth_test?sslmode=dis
 
 ## E2E (тег `e2e`)
 
-Полный цикл login → token → refresh → logout с запуском приложения —
-билд-тег `//go:build e2e`, запускает только главный планировщик один раз
-за фазу (`go test -tags e2e ./...`). Исполнители/суб-агенты E2E не
-запускают.
+`cmd/server/e2e_test.go` (`//go:build e2e`, TestE2EFullFlow) поднимает
+полный стек: реальный PostgreSQL + broker + zitadel OP + web на
+эфемерном https-листенере — и проверяет end-to-end: login → token →
+refresh → logout, `typ=JWT` access-токена, `no-store` на `/oauth/token`,
+`iss`/`aud` из конфига, непрозрачный `sub`, не совпадающий с числовым
+`users.id`. Нужен DSN:
+
+```bash
+GOAUTH_E2E_DATABASE_URL='postgres://user@127.0.0.1:5432/goauth_test?sslmode=disable' \
+  go test -tags e2e ./cmd/server/...
+```
+
+Запускает только главный планировщик один раз за фазу. Исполнители/
+суб-агенты E2E не запускают.
 
 ## Conformance Suite (честная оговорка)
 
@@ -70,9 +98,9 @@ introspection, TOTP amr. Запуск Suite остаётся TODO до появ�
 
 ## Известные не-запуски
 
-- `go test -race` не прогонялся для полного `./...` одним вызовом
-  (время); прогнаны все пакеты с собственными конкурентными путями:
-  web, oidc, broker, internal/*, cmd/server, а также
-  `-race -tags integration ./store/postgres`.
+- `go test -race` на текущем Windows-хосте не выполняется (TSan
+  error code 87 — среда, см. раздел «Гейты»); прогнаны вручную пакеты с
+  собственными конкурентными путями на других машинах в прошлых фазах,
+  а также `-race -tags integration ./store/postgres` там же.
 - `make` в окружении воркера отсутствовал — команды go запускались
   напрямую, эквивалентно целям Makefile.

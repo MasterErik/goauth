@@ -60,7 +60,9 @@ restart-семантика — `docs/SECURITY.md` §5.
 endpoints (`/authorize`, `/oauth/token`, discovery, JWKS, userinfo,
 introspection, revoke, end-session). Runtime-состояние OP
 (pending auth-requests, refresh-мета, tombstones кодов) — таблица
-`auth.oauth_runtime_state` (переживает рестарт). Ключи подписи RS256 —
+`auth.oidc_runtime_states` (переживает рестарт). Журнал ревизий Atlas
+живёт в отдельной схеме `atlas_schema_revisions` (не часть `auth`,
+не public — учёт в rollback, см. `docs/database.md`). Ключи подписи RS256 —
 `auth.signing_keys`, приватный ключ в AES-GCM конверте; JWKS отдаёт
 только публичные компоненты. Отклонение `typ=JWT` vs RFC 9068 —
 `docs/SECURITY.md` §4.

@@ -125,7 +125,20 @@ rsc.io/qr (BSD-Go, не MIT, ~52 КиБ), tuotoo/qrcode (~3 МиБ) — ни о�
 поддерживают ручной ввод. Пересмотр решения — при появлении подходящей
 библиотеки или выделенном бюджете на аудит собственного энкодера.
 
-## 7. Политика раскрытия уязвимостей
+## 8. Инварианты: реализация и подтверждение тестами
+
+| Инвариант | Реализация (path:line) | Тест (name) |
+|---|---|---|
+| PHC argon2id + канальный семафор параллельных хэширований | `internal/crypto/password.go:122` (acquire), `:154` (Hash) | `internal/crypto/password_test.go`: TestPasswordSemaphoreLimit, TestPasswordSemaphoreContextCancel; PHC — TestPasswordRoundtrip, TestParsePasswordHashInvalid |
+| Конверт AES-256-GCM + HKDF-субключи по назначению | `internal/crypto/envelope.go:122` (DeriveKey), `:55` (NewRowAAD), `:64` (NewPurposeAAD) | `internal/crypto/password_test.go`: TestHKDFPurposeSeparation, TestEnvelopeAADSubstitutionFails, TestEnvelopeRoundtripAndKeyIDRotation |
+| Строгая линковка без Facebook | `broker/oauth2.go:539` (trustedForLinking) — нормализация `strings.ToLower(strings.TrimSpace(providerID))`: старое регистро-зависимое сравнение пропускало вариант «Facebook»; исправлено в этом прогоне | `broker/oauth2_test.go`: TestTrustedForLinkingFacebookNormalization, TestOAuthFacebookNotTrustedForLinking, TestOAuthPreHijackUnverifiedLocalDenied |
+| Upstream state-cookie (`__Host-goauth-oauth-state`, constant-time до обмена кода) | `broker/oauth2.go:33` (имя), `:276` (constant-time compare) | `broker/oauth2_test.go`: TestOAuthStateCookieCSRFAndTamper; `web/web_test.go`: TestOAuthBeginRedirectsAndSetsStateCookie |
+| Auth-коды / refresh-семьи (hash, TTL, grace, reuse-отзыв) | `store/postgres` (интеграционные) + `oidc/storage.go` | `store/postgres/integration_test.go`: TestAuthCodeConsumeAtomic, TestAuthCodeExpiredConsume, TestRefreshRotationGraceAndReuse, TestRefreshReuseOfRevokedRevokesSiblings, TestRuntimeStateLazyExpiryAndCleanup, TestCleanupAndLazyExpiryBoundaries; `oidc/integration_test.go`: TestPGRestartPendingAuthRequest (рестарт реального OP) |
+| `typ=JWT` вместо RFC 9068 `at+jwt` — известное отклонение zitadel, не «чинится» | `oidc/client.go:75` (AccessTokenType), `oidc/oidc.go:12` | `oidc/oidc_test.go` (TestAuthorizeTokenFlow: assert typ=JWT), e2e `cmd/server/e2e_test.go` (TestE2EFullFlow: end-to-end) |
+| `Cache-Control: no-store` на `/oauth/token`, `/profile`, TOTP-setup | `web/middleware.go:95` (opEndpoints), `:138` (noStore) | `web` unit-тесты (no-store incl. oversized 413) + e2e TestE2EFullFlow |
+| Rate limit `/oauth/token` по client_id (600/мин); пустой/невалидный client_id не обходит лимитер — fallback-бакет `client:unknown|<IP>` | `web/web.go:41`, `web/middleware.go:113-118` | `web/web_ratelimit_token_test.go`: TestTokenRateLimitMissingClientID, TestTokenRateLimitIndependentBuckets, TestTokenRateLimitDistinctClients |
+
+## 9. Политика раскрытия уязвимостей
 
 - Контакт: **security@goauth.example** (ЗАГЛУШКА — заменить до
   публикации), PGP-ключ будет опубликован там же (ЗАГЛУШКА — до
