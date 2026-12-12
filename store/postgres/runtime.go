@@ -62,7 +62,7 @@ func (db *DB) DeleteRuntimeState(ctx context.Context, kind store.OIDCRuntimeKind
 	}{kind, key}
 	ctx, cancel := withTimeout(ctx)
 	defer cancel()
-	if _, err := juice.ExecContext(juice.ContextWithManager(ctx, db.engine), stStateDelete, param); err != nil {
+	if _, err := juice.ExecContext(ctx, db.engine, stStateDelete, param); err != nil {
 		return fmt.Errorf("postgres: delete runtime state: %w", mapErr(err))
 	}
 	return nil
@@ -75,7 +75,7 @@ func (db *DB) DeleteRuntimeStateBySubject(ctx context.Context, kind store.OIDCRu
 	}{kind, subject}
 	ctx, cancel := withTimeout(ctx)
 	defer cancel()
-	if _, err := juice.ExecContext(juice.ContextWithManager(ctx, db.engine), stStateDeleteBySubject, param); err != nil {
+	if _, err := juice.ExecContext(ctx, db.engine, stStateDeleteBySubject, param); err != nil {
 		return fmt.Errorf("postgres: delete runtime state by subject: %w", mapErr(err))
 	}
 	return nil
@@ -84,7 +84,7 @@ func (db *DB) DeleteRuntimeStateBySubject(ctx context.Context, kind store.OIDCRu
 func (db *DB) DeleteRuntimeStateByFamily(ctx context.Context, familyID string) error {
 	ctx, cancel := withTimeout(ctx)
 	defer cancel()
-	if _, err := juice.ExecContext(juice.ContextWithManager(ctx, db.engine), stStateDeleteByFamily, struct{ FamilyID string }{familyID}); err != nil {
+	if _, err := juice.ExecContext(ctx, db.engine, stStateDeleteByFamily, struct{ FamilyID string }{familyID}); err != nil {
 		return fmt.Errorf("postgres: delete runtime state by family: %w", mapErr(err))
 	}
 	return nil
@@ -95,7 +95,7 @@ func (db *DB) DeleteRuntimeStateByFamily(ctx context.Context, familyID string) e
 func (db *DB) CleanupRuntimeStates(ctx context.Context) error {
 	ctx, cancel := withTimeout(ctx)
 	defer cancel()
-	if _, err := juice.ExecContext(juice.ContextWithManager(ctx, db.engine), stStateCleanupExpired, nil); err != nil {
+	if _, err := juice.ExecContext(ctx, db.engine, stStateCleanupExpired, nil); err != nil {
 		return fmt.Errorf("postgres: cleanup runtime states: %w", mapErr(err))
 	}
 	return nil
@@ -127,7 +127,7 @@ func (db *DB) LinkFederatedIdentity(ctx context.Context, userID int64, provider,
 	}{userID, provider, subject}
 	ctx, cancel := withTimeout(ctx)
 	defer cancel()
-	res, err := juice.ExecContext(juice.ContextWithManager(ctx, db.engine), stFederatedLink, param)
+	res, err := juice.ExecContext(ctx, db.engine, stFederatedLink, param)
 	if err != nil {
 		return fmt.Errorf("postgres: link federated identity: %w", mapErr(err))
 	}
@@ -149,7 +149,7 @@ func (db *DB) TouchSessionLastSeen(ctx context.Context, tokenHash []byte, now ti
 	}{tokenHash, now}
 	ctx, cancel := withTimeout(ctx)
 	defer cancel()
-	if _, err := juice.ExecContext(juice.ContextWithManager(ctx, db.engine), stSessionTouch, param); err != nil {
+	if _, err := juice.ExecContext(ctx, db.engine, stSessionTouch, param); err != nil {
 		return fmt.Errorf("postgres: touch session: %w", mapErr(err))
 	}
 	return nil
@@ -160,7 +160,7 @@ func (db *DB) RevokeSessionByTokenHash(ctx context.Context, tokenHash []byte) er
 	param := struct{ Hash []byte }{tokenHash}
 	ctx, cancel := withTimeout(ctx)
 	defer cancel()
-	if _, err := juice.ExecContext(juice.ContextWithManager(ctx, db.engine), stSessionRevokeByHash, param); err != nil {
+	if _, err := juice.ExecContext(ctx, db.engine, stSessionRevokeByHash, param); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil // идемпотентно
 		}

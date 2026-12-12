@@ -66,13 +66,12 @@ mux := http.NewServeMux(); server.Mount(mux)
 
 ## Компиляция
 
-Требования: Go 1.25+ (go.mod directive `go 1.25`; verified locally on
-go1.26.0), для миграций ниже — Atlas CLI и PostgreSQL 14+ (проверено
-на 18). Версии juice v1.25.19 и zitadel/oidc v3.51.8 требуют лишь
-go 1.25; `golang.org/x/time` запинен на v0.15.0 — первая версия с
-требованием `go 1.26.0` (v0.16.0): перед bump любой
-зависимости проверять `go`-директиву в её `.mod` и синхронно обновлять
-`go.mod`.
+Требования: Go 1.27+ (директива `go 1.27.0`, toolchain зафиксирован на
+go1.27.5; проверено на go1.27.0 windows/amd64), для миграций ниже —
+Atlas CLI и PostgreSQL 14+ (проверено на 18). Зависимости подняты до
+последних версий (juice v1.27.2, zitadel/oidc v3.55.1, x/time v0.16.0,
+pgx v5.13.0); перед bump любой зависимости проверять `go`-директиву в её
+`.mod` и синхронно обновлять `go.mod`.
 
 ```bash
 # Библиотека целиком: все пакеты, vet, тесты
@@ -238,5 +237,5 @@ go test -race ./...
 GOAUTH_TEST_DATABASE_URL=... go test -tags integration ./store/... ./oidc/...
 ```
 
-52 модуля в графе зависимостей (`go list -m all`). Go 1.25+ (директива
-`go 1.25`; floor удержан пином `golang.org/x/time` на v0.15.0; проверено на toolchain go1.26.0).
+52 модуля в графе зависимостей (`go list -m all`). Go 1.27+ (директива
+`go 1.27.0`, toolchain зафиксирован на go1.27.5).

@@ -31,7 +31,7 @@ func randomToken() (string, error) {
 func (db *DB) exec(ctx context.Context, m juice.Manager, id string, param any) error {
 	ctx, cancel := withTimeout(ctx)
 	defer cancel()
-	res, err := juice.ExecContext(juice.ContextWithManager(ctx, m), id, param)
+	res, err := juice.ExecContext(ctx, m, id, param)
 	if err != nil {
 		return mapErr(err)
 	}
@@ -46,7 +46,7 @@ func query[T any](ctx context.Context, m juice.Manager, id string, param any) (T
 	var zero T
 	ctx, cancel := withTimeout(ctx)
 	defer cancel()
-	v, err := juice.QueryContext[T](juice.ContextWithManager(ctx, m), id, param)
+	v, err := juice.QueryContext[T](ctx, m, id, param)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return zero, store.ErrNotFound
@@ -146,7 +146,7 @@ func (db *DB) SoftDeleteUser(ctx context.Context, userID int64) error {
 		// Шаги по определению меняют состояние; ноль строк допустим
 		// (сущностей может не быть), поэтому ErrNotFound здесь не ошибка.
 		ctx, cancel := withTimeout(ctx)
-		_, err := juice.ExecContext(juice.ContextWithManager(ctx, tx), s.id, s.param)
+		_, err := juice.ExecContext(ctx, tx, s.id, s.param)
 		cancel()
 		if err != nil {
 			return fmt.Errorf("postgres: soft delete step %s: %w", s.id, err)
@@ -200,7 +200,7 @@ func (db *DB) ActiveSigningKey(ctx context.Context) (store.SigningKey, error) {
 func (db *DB) SigningKeys(ctx context.Context) ([]store.SigningKey, error) {
 	ctx, cancel := withTimeout(ctx)
 	defer cancel()
-	keys, err := juice.QueryListContext[store.SigningKey](juice.ContextWithManager(ctx, db.engine), stSigningKeys, nil)
+	keys, err := juice.QueryListContext[store.SigningKey](ctx, db.engine, stSigningKeys, nil)
 	if err != nil {
 		return nil, fmt.Errorf("postgres: signing keys: %w", mapErr(err))
 	}
@@ -226,14 +226,14 @@ func (db *DB) EnsureActiveSigningKey(ctx context.Context, candidate store.NewSig
 	defer func() { _ = tx.Rollback() }() // после Commit ошибка rollback игнорируется
 
 	ctxLock, cancel := withTimeout(ctx)
-	_, err := juice.QueryContext[bool](juice.ContextWithManager(ctxLock, tx), stSigningKeyLock, nil)
+	_, err := juice.QueryContext[bool](ctxLock, tx, stSigningKeyLock, nil)
 	cancel()
 	if err != nil {
 		return store.SigningKey{}, fmt.Errorf("postgres: signing key advisory lock: %w", mapErr(err))
 	}
 
 	ctxSel, cancel := withTimeout(ctx)
-	existing, err := juice.QueryContext[store.SigningKey](juice.ContextWithManager(ctxSel, tx), stSigningKeyActive, nil)
+	existing, err := juice.QueryContext[store.SigningKey](ctxSel, tx, stSigningKeyActive, nil)
 	cancel()
 	if err == nil {
 		if err := tx.Commit(); err != nil {
@@ -247,7 +247,7 @@ func (db *DB) EnsureActiveSigningKey(ctx context.Context, candidate store.NewSig
 
 	candidate.Status = "active" // Ensure создаёт именно активный ключ
 	ctxIns, cancel := withTimeout(ctx)
-	created, err := juice.QueryContext[store.SigningKey](juice.ContextWithManager(ctxIns, tx), stSigningKeyInsert, candidate)
+	created, err := juice.QueryContext[store.SigningKey](ctxIns, tx, stSigningKeyInsert, candidate)
 	cancel()
 	if err != nil {
 		return store.SigningKey{}, fmt.Errorf("postgres: ensure signing key insert: %w", mapErr(err))
@@ -294,7 +294,7 @@ func (db *DB) RotateSession(ctx context.Context, oldHash, newHash []byte) error 
 func (db *DB) RevokeUserSessions(ctx context.Context, userID int64) error {
 	ctx, cancel := withTimeout(ctx)
 	defer cancel()
-	if _, err := juice.ExecContext(juice.ContextWithManager(ctx, db.engine), stSessionDeleteByUser, struct{ UserID int64 }{userID}); err != nil {
+	if _, err := juice.ExecContext(ctx, db.engine, stSessionDeleteByUser, struct{ UserID int64 }{userID}); err != nil {
 		return fmt.Errorf("postgres: revoke user sessions: %w", mapErr(err))
 	}
 	return nil
@@ -434,7 +434,7 @@ func (db *DB) RotateRefreshToken(ctx context.Context, oldToken string, ttl, grac
 	defer func() { _ = tx.Rollback() }() // после Commit ошибка rollback игнорируется
 
 	ctxLock, cancel := withTimeout(ctx)
-	old, err := juice.QueryContext[store.RefreshToken](juice.ContextWithManager(ctxLock, tx), stRefreshByHashLock, struct{ Hash []byte }{oldHash})
+	old, err := juice.QueryContext[store.RefreshToken](ctxLock, tx, stRefreshByHashLock, struct{ Hash []byte }{oldHash})
 	cancel()
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
@@ -474,7 +474,7 @@ func (db *DB) RotateRefreshToken(ctx context.Context, oldToken string, ttl, grac
 		return "", 0, err
 	}
 	ctxIns, cancel := withTimeout(ctx)
-	newID, err := juice.QueryContext[int64](juice.ContextWithManager(ctxIns, tx), stRefreshInsert, struct {
+	newID, err := juice.QueryContext[int64](ctxIns, tx, stRefreshInsert, struct {
 		FamilyID   string
 		UserID     int64
 		TokenHash  []byte
@@ -486,7 +486,7 @@ func (db *DB) RotateRefreshToken(ctx context.Context, oldToken string, ttl, grac
 	}
 
 	ctxRep, cancel := withTimeout(ctx)
-	_, err = juice.ExecContext(juice.ContextWithManager(ctxRep, tx), stRefreshMarkReplaced, struct {
+	_, err = juice.ExecContext(ctxRep, tx, stRefreshMarkReplaced, struct {
 		ID           int64
 		NewID        int64
 		GraceSeconds int
@@ -506,7 +506,7 @@ func (db *DB) RotateRefreshToken(ctx context.Context, oldToken string, ttl, grac
 func revokeFamily(ctx context.Context, tx *juice.BasicTxManager, familyID string) error {
 	ctx, cancel := withTimeout(ctx)
 	defer cancel()
-	if _, err := juice.ExecContext(juice.ContextWithManager(ctx, tx), stRefreshRevokeFamily, struct{ FamilyID string }{familyID}); err != nil {
+	if _, err := juice.ExecContext(ctx, tx, stRefreshRevokeFamily, struct{ FamilyID string }{familyID}); err != nil {
 		return fmt.Errorf("postgres: revoke family: %w", mapErr(err))
 	}
 	return nil
@@ -517,7 +517,7 @@ func (db *DB) RevokeRefreshToken(ctx context.Context, token string) error {
 	param := struct{ Hash []byte }{store.HashToken(token)}
 	ctx, cancel := withTimeout(ctx)
 	defer cancel()
-	_, err := juice.ExecContext(juice.ContextWithManager(ctx, db.engine), stRefreshRevokeByHash, param)
+	_, err := juice.ExecContext(ctx, db.engine, stRefreshRevokeByHash, param)
 	if err != nil {
 		return fmt.Errorf("postgres: revoke refresh token: %w", mapErr(err))
 	}
@@ -528,7 +528,7 @@ func (db *DB) RevokeRefreshToken(ctx context.Context, token string) error {
 func (db *DB) RevokeUserRefreshTokens(ctx context.Context, userID int64) error {
 	ctx, cancel := withTimeout(ctx)
 	defer cancel()
-	if _, err := juice.ExecContext(juice.ContextWithManager(ctx, db.engine), stRefreshRevokeByUser, struct{ UserID int64 }{userID}); err != nil {
+	if _, err := juice.ExecContext(ctx, db.engine, stRefreshRevokeByUser, struct{ UserID int64 }{userID}); err != nil {
 		return fmt.Errorf("postgres: revoke user refresh tokens: %w", mapErr(err))
 	}
 	return nil
@@ -539,7 +539,7 @@ func (db *DB) RevokeUserRefreshTokens(ctx context.Context, userID int64) error {
 func (db *DB) RevokeRefreshFamily(ctx context.Context, familyID string) error {
 	ctx, cancel := withTimeout(ctx)
 	defer cancel()
-	if _, err := juice.ExecContext(juice.ContextWithManager(ctx, db.engine), stRefreshRevokeFamily, struct{ FamilyID string }{familyID}); err != nil {
+	if _, err := juice.ExecContext(ctx, db.engine, stRefreshRevokeFamily, struct{ FamilyID string }{familyID}); err != nil {
 		return fmt.Errorf("postgres: revoke refresh family: %w", mapErr(err))
 	}
 	return nil
@@ -550,7 +550,7 @@ func (db *DB) RevokeRefreshFamily(ctx context.Context, familyID string) error {
 func (db *DB) CleanupExpired(ctx context.Context) error {
 	ctx, cancel := withTimeout(ctx)
 	defer cancel()
-	if _, err := juice.ExecContext(juice.ContextWithManager(ctx, db.engine), stRefreshCleanup, nil); err != nil {
+	if _, err := juice.ExecContext(ctx, db.engine, stRefreshCleanup, nil); err != nil {
 		return fmt.Errorf("postgres: cleanup expired: %w", mapErr(err))
 	}
 	return nil
@@ -571,7 +571,7 @@ func (db *DB) RegisterTOTPFailure(ctx context.Context, userID int64, maxAttempts
 	row, err := juice.QueryContext[struct {
 		FailedAttempts int        `column:"totp_failed_attempts"`
 		LockedUntil    *time.Time `column:"totp_locked_until"`
-	}](juice.ContextWithManager(ctx, db.engine), stTOTPRegisterFailure, param)
+	}](ctx, db.engine, stTOTPRegisterFailure, param)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return false, fmt.Errorf("postgres: totp failure: %w", store.ErrNotFound)
@@ -598,7 +598,7 @@ func (db *DB) UpdateTOTPLastTimestep(ctx context.Context, userID int64, timestep
 	}{userID, timestep}
 	ctx, cancel := withTimeout(ctx)
 	defer cancel()
-	_, err := juice.QueryContext[int64](juice.ContextWithManager(ctx, db.engine), stTOTPUpdateTimestep, param)
+	_, err := juice.QueryContext[int64](ctx, db.engine, stTOTPUpdateTimestep, param)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return store.ErrTOTPReplay
@@ -639,14 +639,14 @@ func (db *DB) SetBackupCodeHashes(ctx context.Context, userID int64, hashes [][]
 	defer func() { _ = tx.Rollback() }() // после Commit ошибка rollback игнорируется
 
 	ctxDel, cancel := withTimeout(ctx)
-	_, err := juice.ExecContext(juice.ContextWithManager(ctxDel, tx), stBackupCodeDeleteByUser, struct{ UserID int64 }{userID})
+	_, err := juice.ExecContext(ctxDel, tx, stBackupCodeDeleteByUser, struct{ UserID int64 }{userID})
 	cancel()
 	if err != nil {
 		return fmt.Errorf("postgres: delete backup codes: %w", mapErr(err))
 	}
 	for _, h := range hashes {
 		ctxIns, cancel := withTimeout(ctx)
-		_, err := juice.QueryContext[int64](juice.ContextWithManager(ctxIns, tx), stBackupCodeInsert, struct {
+		_, err := juice.QueryContext[int64](ctxIns, tx, stBackupCodeInsert, struct {
 			UserID   int64
 			CodeHash []byte
 		}{userID, h})

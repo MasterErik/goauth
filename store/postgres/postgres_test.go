@@ -6,6 +6,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/go-juicedev/juice"
+
 	"github.com/mastererik/goauth/store"
 )
 
@@ -33,7 +35,7 @@ func TestMappersCompile(t *testing.T) {
 		stStateInsert, stStateConsume,
 	}
 	for _, id := range ids {
-		if _, err := conf.GetStatement(id); err != nil {
+		if _, err := conf.Statement(juice.StatementID(id)); err != nil {
 			t.Errorf("statement %q: %v", id, err)
 		}
 	}
