@@ -1,46 +1,50 @@
 # AGENTS.md — goAuth Project Code Requirements
 
-Статус: репозиторий новый, кода ещё нет. Раздел «Ключевые пакеты» —
-целевая структура: пакеты добавляются по мере реализации, пустые каталоги
-не плодить. При расхождении документа с фактическим кодом править документ.
+Библиотека авторизации и OIDC-провайдера на Go: локальный вход, брокер
+внешних OAuth2-провайдеров, OIDC поверх zitadel, встроенный Web UI.
+Для поиска по коду и понимания структуры сначала вызывай codegraph_*.
+grep только если CodeGraph вернул пусто.
 
 ## Документация (on-demand, не в постоянный context)
 
 | Файл | Содержание |
 |---|---|
-| `docs/ARCHITECTURE.md` | Единый источник правды: поток авторизации, провайдеры, токены/сессии, shutdown |
-| `docs/SECURITY.md` | Модель угроз, хранение секретов, политики паролей и токенов, аудит |
-| `docs/database.md` | Правила БД: у всех таблиц синтетический ключ `id BIGINT`, именование, ограничения, индексы, миграции |
-| `docs/TESTING.md` | Интеграционные тесты, SLA |
-| `.env.example` / `config.yaml` | Шаблон окружения / несекретные параметры |
-
-Файл создаётся только когда тема реально возникает; таблицу дополнять
-вместе с созданием файла.
+| `docs/ARCHITECTURE.md` | Фактическая структура, поток авторизации, токены/сессии, restart-семантика oidc |
+| `docs/SECURITY.md` | Модель угроз, инварианты безопасности, известные отклонения (typ=JWT, QR-fallback), политика раскрытия уязвимостей |
+| `docs/database.md` | Правила БД: `id BIGINT` у всех таблиц, именование, ограничения, индексы |
+| `docs/TESTING.md` | Гейты, интеграционные тесты (DSN из env, `-p 1`), Conformance Suite не запускался |
+| `README.md` | Что это, quickstart wiring, таблица env-конфига, ограничения |
+| `db/schema.sql` / `db/atlas.hcl` | Desired schema (единственный источник истины) / Atlas-конфиг; миграции генерируются `atlas migrate diff`, вручную не пишутся |
+| `Makefile` | `check` (единственный гейт этапов), `db-diff`, `db-apply`, `build` |
 
 ## Размещение md-файлов (конвенция)
 
-- **Проектные доки** (ARCHITECTURE, SECURITY, TESTING и т.п.) — в `docs/`, коммитятся.
-- **Личные/рабочие md** (планы фаз, заметки, черновики, fix-plan и т.п.) — в `.hermes/plans/` (не коммитятся; каталог скилла plan).
-- **Секреты и runtime-материалы** (`.env`, ключи, дампы базы, реальные токены) — НЕ коммитятся и НЕ кладутся в `docs/`; только `.env.example` без значений.
+- **Проектные доки** (ARCHITECTURE, SECURITY, TESTING, database) — в `docs/`, коммитятся; `README.md` — в корне.
+- **Личные/рабочие md** (планы фаз, отчёты, заметки, fix-plan) — в `.hermes/plans/` (не коммитятся).
+- **Секреты и runtime-материалы** (`.env`, ключи, дампы базы, реальные токены) — НЕ коммитятся и НЕ кладутся в `docs/`; секреты только из окружения.
 
-## Ключевые пакеты (целевая структура)
+## Ключевые пакеты
 
 ```
-internal/
-├── config/     # Config: env + config.yaml, валидация на старте (fail-fast)
-├── server/     # HTTP-сервер, роутинг, handlers (login/register/refresh/logout)
-├── auth/       # Бизнес-логика: регистрация, логин, политики паролей, провайдеры идентичности
-├── token/      # Access/refresh токены: выпуск, валидация, ротация, отзыв (revocation)
-├── session/    # Stateful-сессии (если применимо): создание, инвалидация, TTL
-├── store/      # Репозитории: пользователи, токены/сессии; интерфейс + реализация (БД/Redis)
-├── middleware/ # AuthN/AuthZ, rate limiting, security headers
-├── logger/     # slog-инициализация, аудит-события авторизации
-└── common/     # Общие типы, доменные ошибки, sentinel errors
+broker/            # публичный: AuthService (Register/Login/Refresh/Reset/Change),
+                   # строгий linking, OAuth2+PKCE, Mailer-интерфейс, Telegram verify
+oidc/              # публичный: zitadel/oidc/v3 OP + наш op.Storage-адаптер,
+                   # ключи RS256 из БД, login-seam поверх broker (VerifyPassword/VerifyTOTP/FinalizeLogin)
+web/               # публичный: ServeMux, handlers login/2FA/register/reset/profile,
+                   # middleware (CSP без inline, no-store, rate limit, MaxBytes), сессии
+store/             # публичный, driver-free: модели + интерфейсы (User/Client/Session/
+                   # Ephemeral/Key/EmailToken/Refresh/Totp/OIDCRuntime/FederatedIdentity)
+store/postgres/    # реализация store: juice XML-мапперы (//go:embed), pgxpool
+internal/crypto/   # НЕ публичный: argon2id PHC + канальный семафор, AES-256-GCM конверт + HKDF
+internal/totp/     # НЕ публичный: обёртка над pquerna/otp, backup-коды, lockout/anti-replay
+internal/ratelimit/# НЕ публичный: Registry поверх x/time/rate без тикера
+cmd/server/        # пример бинаря: env fail-fast конфиг, wiring всего, graceful shutdown
+db/                # schema.sql + atlas.hcl (без docker-compose: локальная PostgreSQL)
 ```
 
-- Один пакет — одна ответственность; зависимости только вниз по списку
-  (server → auth/token → store), без циклических импортов.
-- Интерфейсы хранилища объявляются у потребителя, реализации — в `store/`.
+- Публичная поверхность минимальна: крипто/TOTP/ratelimit-примитивы живут в `internal/` без semver-обязательств; публично только сценарии (`broker`, `oidc`, `web`, `store`).
+- Зависимости только вниз: `web` → `broker`/`oidc` → интерфейсы `store` → `store/postgres`; `internal/*` не импортируется наружу; без циклических импортов.
+- Один пакет — одна ответственность. Интерфейсы объявляются у потребителя или в driver-free `store/`; pgx/juice импорты в `store/` запрещены.
 
 ## Язык и стиль
 
@@ -48,47 +52,68 @@ internal/
 
 ## Go-требования
 
-- Go 1.22+ (локально проверено: 1.26); `gofmt` / `goimports` перед коммитом; `go vet ./...` — ноль предупреждений.
-- Standard project layout (`test/`, `internal/`); нет циклических зависимостей.
+- `go.mod`: директива `go 1.25` — публичная библиотека не заставляет потребителей обновляться; новейший тулчейн держится только в CI. Локально проверено на 1.26.
+- Версии juice (v1.25.19) и zitadel/oidc (v3.51.8) запинены именно под go 1.25: перед bump проверять `go`-директиву в их `.mod` (новые версии требуют 1.26+).
+- `gofmt` пуст перед коммитом (`.gitattributes` пинит `eol=lf` для `*.go`/`*.xml` — на Windows без этого `gofmt -l` шумит на CRLF); `go vet ./...` — ноль предупреждений; `go mod tidy` перед коммитом.
 
-## Concurrency & Safety (ОБЯЗАТЕЛЬНО)
+## Concurrency, память и фоновые горутины
 
-- Shared state: `sync.Mutex` / `sync.RWMutex` или каналы. Для goAuth критично: кэши токенов/сессий, счётчики попыток логина, rate-limit.
-- Каждая долгоживущая горутина принимает `context.Context`, соблюдает `ctx.Done()`.
-- Graceful shutdown: SIGINT/SIGTERM → cancel context → drain channels → close resources → flush logs.
-- Goroutine leaks: каждый `go` statement имеет ясный путь выхода.
-- Channel discipline: отправитель закрывает канал; буферизация обоснована; только `select`.
-- `go test -race ./...` чист; гонки в auth/token-пути недопустимы.
+- Бюджет проекта: 10–15 МБ RAM в простое (цель дизайна; idle RSS запущенного сервиса отдельно не измерялся — не выдавать за измеренное).
+- Собственных тикеров и воркеров НЕТ: `NewTicker`/`time.Tick` в своём коде запрещены, очистка истёкшего — ленивая внутри методов store, истечение проверяется при валидации.
+- Известные служебные горутины зависимостей — норма и учитываются в RSS: health-check pgxpool (`HealthCheckPeriod` выставлен 5 мин) и `database/sql` (`connectionOpener`). `ConnMaxIdleTime` в `database/sql` не задаём (idle закрывает pgxpool).
+- Пул БД: `MaxConns: 3`, `MinConns: 0`, `MaxConnIdleTime: 1m`.
+- Каждая долгоживущая горутина принимает `context.Context` и соблюдает `ctx.Done()` (пример: ожидание семафора argon2 — `select` с отменой).
+- Graceful shutdown (`cmd/server`): SIGINT/SIGTERM → drain HTTP → close DB. Каналы: отправитель закрывает, буферизация обоснована, только `select`.
 
 ## Обработка ошибок
 
-- Никаких `panic()` в production-коде (исключение — только фатальная инициализация в `main`, где процесс всё равно завершается).
-- Каждая ошибка: `fmt.Errorf("context: %w", err)`. Доменные ошибки — sentinel через `errors.Is/As`, не строковые сравнения.
-- Сетевые вызовы и запросы к БД/Redis: `context.WithTimeout`; exponential backoff при реконнектах.
-- Логирование: `log/slog` (structured logging); `_ = err` — только с комментарием.
-- Не светить пользователю внутренние детали ошибок: наружу — generic-сообщения, детали только в лог (и без секретов, см. «Безопасность»).
+- Никаких `panic()` в production-коде (исключение — фатальная инициализация в `main`, где процесс завершается сам).
+- Каждая ошибка: `fmt.Errorf("context: %w", err)`; доменные ошибки — sentinel'ы через `errors.Is/As`, не строковые сравнения.
+- Сетевые вызовы и запросы к БД: `context.WithTimeout`; наружу — generic-тексты без внутренних деталей, секретов и токенов в логах нет (даже в log-mailer из `cmd/server`).
+- Логирование: `log/slog` (structured); `_ = err` — только с комментарием.
 
-## Безопасность (ОБЯЗАТЕЛЬНО для auth-проекта)
+## Безопасность (ОБЯЗАТЕЛЬНО; полное описание — docs/SECURITY.md)
 
-- Пароли: только bcrypt/argon2id с уникальной солью; пароль в открытом виде нигде не храним, не логируем, не возвращаем в ответах.
-- Секреты (ключи подписи токенов, DSN, креды БД) — только из env/secret store; в репозиторий попадают лишь `.env.example` и несекретный `config.yaml`.
-- Токены/секреты в логах маскируются или не пишутся; логи аудита фиксируют факт и subject, но не значение секрета.
-- Сравнение токенов/HMAC — constant-time (`crypto/subtle.ConstantTimeCompare`).
-- Валидация всего входящего на границе (handlers/middleware): типы, длины, допустимые значения; невалидный ввод отклоняется до бизнес-логики.
-- Rate limiting на login/register/refresh; защита от перебора и credential stuffing — на уровне middleware.
-- Cookie-сессии (если используются): `HttpOnly`, `Secure`, `SameSite`; доступ по небезопасному транспорту запрещён.
-- Каждая новая поверхность (endpoint, провайдер, способ входа) — запись в `docs/SECURITY.md` до мержа.
+- Пароли: argon2id, PHC-строка с параметрами внутри (`$argon2id$v=19$m=…,t=…,p=…$…`), rehash при логине; длина входа ограничена (256 байт) ДО хеширования; параллельные вычисления ограничены канальным семафором (дефолт cap=2); несуществующий пользователь — dummy-verify теми же параметрами; наружу один generic-error.
+- Конверт шифрования: AES-256-GCM `version|key_id|nonce|ct`, AAD = таблица|колонка|id строки (для однофайловых секретов — purpose), субключи на назначения через HKDF из мастер-ключа; ротация мастер-ключа — новый `key_id`.
+- Account linking строгий: существующий аккаунт линкуется только при локальном `email_verified=true` И доверенном провайдере с `email_verified=true`; email от Facebook для линковки не доверяется никогда (только новый аккаунт) — защита от pre-hijacking.
+- Upstream OAuth2: `state`/PKCE verifier/`nonce` — в зашифрованной `__Host-`-cookie (Secure, HttpOnly, SameSite=Lax, Path=/), не в БД; state сверяется constant-time ДО обмена кода; проверяются `nonce`, `iss`, `aud`, `exp`, подпись RS256/JWKS.
+- OIDC: issuer только из конфига, никогда из `Host`; `redirect_uri`/`post_logout_redirect_uri` — точные строки из зарегистрированных; auth code — только hash, TTL ≤ 60 с, одноразовое атомарное погашение, повторное предъявление отзывает выданную refresh-семью; PKCE S256 обязателен.
+- Токены: access JWT TTL 15 мин, `aud`/`iss` из конфига, `sub` — непрозрачный случайный (НЕ `id BIGINT`); denylist нет — отзыв действует по истечении ≤15 мин (зафиксировано в SECURITY.md). Известное отклонение: zitadel хардкодит `typ=JWT` вместо RFC 9068 `at+jwt` — не «чинить» ожиданием `at+jwt`, см. SECURITY.md.
+- Refresh: только hash, `family_id`, grace-окно 10 с, reuse после grace отзывает всю семью; отозванные не удалять до `expires_at` (иначе теряется детект повторного использования).
+- Сессии: cookie `__Host-`, в БД только hash id, ротация при логине и после 2FA, absolute 24 ч / idle 12 ч. Soft-delete (`deleted_at`) одной транзакцией отзывает сессии и refresh-семьи; уникальность активного email — partial unique `WHERE deleted_at IS NULL`.
+- 2FA (TOTP): секрет конвертом, `totp_enabled` только после подтверждающего кода; anti-replay по последнему time-step; счётчик неудач + блокировка на пользователя (дефолт 5 / 15 мин); backup-коды — только hash, погашение атомарное.
+- Rate limiting: `/login`, `/login/2fa`, `/register`, `/password-reset` — по IP И аккаунту/email; `/token` — по `client_id`, не по IP; IPv6 по /64; реальный IP только от доверенных прокси из конфига; без тикера, вытеснение только полностью восстановленных лимитеров.
+- HTTP: таймауты `http.Server` из конфига, `MaxBytesReader` на всех телах (oversized → 413 на своих страницах и `/oauth/token`), CSRF-origin проверка POST, CSP без inline-скриптов (`frame-ancestors 'none'`, `Referrer-Policy: no-referrer`), `Cache-Control: no-store` на `/token`, `/profile` и страницах с `otpauth://`.
+- Секреты (`APP_MASTER_KEY`, `DATABASE_URL`, `TELEGRAM_BOT_TOKEN`) — только из env/secret store; в репозиторий и логи не попадают. Каждая новая поверхность — запись в `docs/SECURITY.md` до мержа.
+
+## База данных
+
+- Локальная PostgreSQL; все объекты — только в схеме `auth` (`CREATE SCHEMA IF NOT EXISTS auth`); docker-compose не используется.
+- У всех таблиц `id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY` (внутренний PK только для join'ов; наружу — `sub`/`client_id`/`kid`).
+- `db/schema.sql` — desired schema, единственный источник истины; миграции генерируются `atlas migrate diff` против отдельной пустой dev-БД (`--dev-url`), к живой БД — `migrate apply`, применённые не редактируются; `updated_at` выставляется в SQL мапперов, триггеров нет.
+- SQL только в `store/postgres` (juice XML-мапперы), квалификация `auth.…` везде; сырой текст ошибок драйвера наружу не течёт.
+- OIDС runtime-состояние (pending auth-requests, refresh/access meta, tombstones кодов) хранится в `auth.oidc_runtime_states` — после рестарта refresh-flow и reuse-детект продолжают работать; семантика восстановления кода из `oauth_codes` описана в ARCHITECTURE.md/SECURITY.md.
 
 ## Тестирование
 
-- Каждый пакет имеет `<name>_test.go`; покрытие минимум 90% для `internal/`, для `auth/` и `token/` — стремиться к полному покрытию веток (успех, неверный пароль, истёкший/отозванный токен, replay refresh).
-- Моки через ручные stub'ы или gomock; table-driven tests для чистых функций.
-- Интеграционные тесты: `*_integration_test.go` с билд-тегом `//go:build integration` (поднимают реальные БД/Redis).
-- E2E-тесты (запуск полного приложения, полный цикл login → token → refresh → logout) — билд-тег `//go:build e2e`. Их запускает ТОЛЬКО главный планировщик один раз за фазу; исполнители/суб-агенты их не запускают. Команда: `go test -tags e2e ./...`.
+- Гейт каждого этапа — один `make check` (на Windows без make: эквиваленты `gofmt -l` пуст, `go vet ./...`, `go build ./...`, `go test ./...`). Этап не принят при красном гейте.
+- Unit-тесты: table-driven для чистых функций, ручные fake-хранилища у интерфейсов; интеграционные — `//go:build integration`, DSN только из `GOAUTH_TEST_DATABASE_URL`, без него при теге — `t.Fatal` (не skip). Интеграцию гонять с `-p 1`: пакеты store и oidc пересоздают схему `auth` в одной БД.
+- Для тестов использовать отдельную одноразовую БД (например `goauth_test`) и удалять её после; пароль пользователя не писать в код, тесты и отчёты.
+- `-race` по ключевым пакетам (`web`, `oidc`, `broker`, `internal/...`) должен быть чист.
+- E2E (`go test -tags e2e ./...`) запускает только главный планировщик один раз за фазу.
+- OpenID Conformance Suite локально не запускался — не выдавать checklist-тесты за conformance.
+
+## Известные ограничения (не обещать обратное)
+
+- QR-код для TOTP не вендорится: ни одна библиотека не прошла критерии MIT + ≤~25 КБ + без CDN; UI показывает секрет и `otpauth://` URI текстом (fallback). Свой QR-encoder не писать.
+- Клиенты только публичные (`AuthMethodNone`); `client_secret`-аутентификации, implicit/hybrid, device, token-exchange нет; discovery zitadel при этом рекламирует implicit response types — клиентские настройки ограничивают только `code`.
+- Модуль локально называется просто `goauth`; перед публикацией реальный владелец в пути `github.com/<owner>/goauth` уточняется владельцем (нижний регистр обязателен).
+- Контакт и PGP в политике раскрытия `docs/SECURITY.md` — заглушки TODO до публикации.
 
 ## Зависимости и Git
 
-- Точные версии в `go.mod`; `go mod tidy` перед коммитом.
-- main — стабильная ветка; feat/<name> — фичи; Conventional commits.
-- Секреты не коммитятся: `.env`, ключи и дампы в `.gitignore`.
-- Pre-commit: `go fmt ./... && go vet ./... && go test -race ./...`.
+- Точные версии в `go.mod`; `go mod tidy` перед коммитом; новые зависимости проверять по `go`-директиве их `.mod` (см. выше про juice/zitadel).
+- main — стабильная ветка; Conventional commits. Секреты не коммитятся (`.gitignore`: `.env*`, бинари, локальные планы).
+- Pre-commit: `make check` (или эквиваленты выше).
+
