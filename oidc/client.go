@@ -13,7 +13,7 @@ import (
 	"github.com/zitadel/oidc/v3/pkg/oidc"
 	"github.com/zitadel/oidc/v3/pkg/op"
 
-	"goauth/store"
+	"github.com/mastererik/goauth/store"
 )
 
 var _ op.Client = (*opClient)(nil)

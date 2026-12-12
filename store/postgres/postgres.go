@@ -21,7 +21,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/jackc/pgx/v5/stdlib"
 
-	"goauth/store"
+	"github.com/mastererik/goauth/store"
 )
 
 // Имя database/sql-драйвера, под которым регистрируется адаптер pgxpool.

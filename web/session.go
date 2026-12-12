@@ -8,7 +8,7 @@ import (
 	"net/http"
 	"time"
 
-	"goauth/store"
+	"github.com/mastererik/goauth/store"
 )
 
 type sessionKey struct{}

@@ -6,8 +6,8 @@ import (
 	"fmt"
 	"strings"
 
-	"goauth/internal/totp"
-	"goauth/store"
+	"github.com/mastererik/goauth/internal/totp"
+	"github.com/mastererik/goauth/store"
 )
 
 // Аккаунтные флоу: сброс пароля, смена пароля, TOTP-enrollment.

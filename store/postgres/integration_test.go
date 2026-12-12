@@ -17,7 +17,7 @@ import (
 	"testing"
 	"time"
 
-	"goauth/store"
+	"github.com/mastererik/goauth/store"
 )
 
 var testDB *DB

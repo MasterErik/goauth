@@ -108,7 +108,7 @@ db/                # schema.sql + atlas.hcl (без docker-compose: локаль
 
 - QR-код для TOTP не вендорится: ни одна библиотека не прошла критерии MIT + ≤~25 КБ + без CDN; UI показывает секрет и `otpauth://` URI текстом (fallback). Свой QR-encoder не писать.
 - Клиенты только публичные (`AuthMethodNone`); `client_secret`-аутентификации, implicit/hybrid, device, token-exchange нет; discovery zitadel при этом рекламирует implicit response types — клиентские настройки ограничивают только `code`.
-- Модуль локально называется просто `goauth`; перед публикацией реальный владелец в пути `github.com/<owner>/goauth` уточняется владельцем (нижний регистр обязателен).
+- Модуль называется `github.com/mastererik/goauth` (нижний регистр обязателен; репозиторий — `MasterErik/goauth`); импорты внутри проекта идут полным путём модуля, относительных импортов в Go нет.
 - Контакт и PGP в политике раскрытия `docs/SECURITY.md` — заглушки TODO до публикации.
 
 ## Зависимости и Git

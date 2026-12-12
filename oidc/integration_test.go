@@ -24,10 +24,10 @@ import (
 
 	"github.com/jackc/pgx/v5/pgxpool"
 
-	"goauth/broker"
-	icrypto "goauth/internal/crypto"
-	"goauth/store"
-	"goauth/store/postgres"
+	"github.com/mastererik/goauth/broker"
+	icrypto "github.com/mastererik/goauth/internal/crypto"
+	"github.com/mastererik/goauth/store"
+	"github.com/mastererik/goauth/store/postgres"
 )
 
 var testDB *postgres.DB

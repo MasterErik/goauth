@@ -14,7 +14,7 @@ import (
 
 	"github.com/go-juicedev/juice"
 
-	"goauth/store"
+	"github.com/mastererik/goauth/store"
 )
 
 // randomToken выдаёт непрозрачный токен: tokenEntropy байт энтропии

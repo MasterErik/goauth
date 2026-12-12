@@ -15,7 +15,7 @@ import (
 	"fmt"
 	"time"
 
-	"goauth/broker"
+	"github.com/mastererik/goauth/broker"
 )
 
 // AMR-значения (OIDC стандарт: pwd — пароль, otp — одноразовый код).

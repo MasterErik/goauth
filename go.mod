@@ -1,4 +1,4 @@
-module goauth
+module github.com/mastererik/goauth
 
 go 1.25.0
 

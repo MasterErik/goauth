@@ -18,9 +18,9 @@ import (
 	"time"
 	"unicode"
 
-	"goauth/internal/crypto"
-	"goauth/internal/totp"
-	"goauth/store"
+	"github.com/mastererik/goauth/internal/crypto"
+	"github.com/mastererik/goauth/internal/totp"
+	"github.com/mastererik/goauth/store"
 )
 
 // Kind-алиасы email-токенов хранилища.

@@ -16,7 +16,7 @@ import (
 	"github.com/pquerna/otp/hotp"
 	pqtotp "github.com/pquerna/otp/totp"
 
-	"goauth/store"
+	"github.com/mastererik/goauth/store"
 )
 
 // Sentinel-ошибки TOTP-обёртки. Наружу broker отдаёт generic-тексты;

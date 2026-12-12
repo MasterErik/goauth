@@ -14,11 +14,11 @@ import (
 	"syscall"
 	"time"
 
-	"goauth/broker"
-	icrypto "goauth/internal/crypto"
-	"goauth/oidc"
-	"goauth/store/postgres"
-	"goauth/web"
+	"github.com/mastererik/goauth/broker"
+	icrypto "github.com/mastererik/goauth/internal/crypto"
+	"github.com/mastererik/goauth/oidc"
+	"github.com/mastererik/goauth/store/postgres"
+	"github.com/mastererik/goauth/web"
 )
 
 // logMailer — Mailer без SMTP: письма не отправляются, факт регистрации/

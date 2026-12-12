@@ -18,9 +18,9 @@ import (
 
 	"github.com/jackc/pgx/v5/pgxpool"
 
-	"goauth/internal/totp"
-	"goauth/store"
-	"goauth/store/postgres"
+	"github.com/mastererik/goauth/internal/totp"
+	"github.com/mastererik/goauth/store"
+	"github.com/mastererik/goauth/store/postgres"
 )
 
 var testDB *postgres.DB

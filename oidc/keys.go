@@ -20,8 +20,8 @@ import (
 	jose "github.com/go-jose/go-jose/v4"
 	"github.com/zitadel/oidc/v3/pkg/op"
 
-	"goauth/internal/crypto"
-	"goauth/store"
+	"github.com/mastererik/goauth/internal/crypto"
+	"github.com/mastererik/goauth/store"
 )
 
 // signingKeyAdapter реализует op.SigningKey.

@@ -6,7 +6,7 @@ import (
 	"testing"
 	"time"
 
-	"goauth/store"
+	"github.com/mastererik/goauth/store"
 )
 
 // Мапперы обязаны компилироваться, а каждый канонический идентификатор

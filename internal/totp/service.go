@@ -6,7 +6,7 @@ import (
 	"fmt"
 	"time"
 
-	"goauth/store"
+	"github.com/mastererik/goauth/store"
 )
 
 // BackupCodeStore — потребительский интерфейс резервных кодов: ровно та же

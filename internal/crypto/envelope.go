@@ -118,7 +118,7 @@ func validateKeyID(id string) error {
 func (k *Keyring) ActiveKeyID() string { return k.active }
 
 // DeriveKey выводит HKDF-субключ назначения для конкретного key_id.
-// Разделение назначений — info = "goauth/<purpose>".
+// Разделение назначений — info = "github.com/mastererik/goauth/<purpose>".
 func (k *Keyring) DeriveKey(purpose, keyID string) ([]byte, error) {
 	master, ok := k.keys[keyID]
 	if !ok {
@@ -127,7 +127,7 @@ func (k *Keyring) DeriveKey(purpose, keyID string) ([]byte, error) {
 	if purpose == "" {
 		return nil, fmt.Errorf("%w: empty purpose", ErrInvalidKeyring)
 	}
-	sub, err := hkdf.Key(sha256.New, master, nil, "goauth/"+purpose, envelopeKeyLen)
+	sub, err := hkdf.Key(sha256.New, master, nil, "github.com/mastererik/goauth/"+purpose, envelopeKeyLen)
 	if err != nil {
 		return nil, fmt.Errorf("crypto: derive key: %w", err)
 	}

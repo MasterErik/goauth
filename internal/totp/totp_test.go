@@ -8,7 +8,7 @@ import (
 	"testing"
 	"time"
 
-	"goauth/store"
+	"github.com/mastererik/goauth/store"
 )
 
 // fakeTotpStore — in-memory TotpStore с семантикой SQL-мапперов postgres:

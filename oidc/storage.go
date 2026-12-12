@@ -41,9 +41,9 @@ import (
 	"github.com/zitadel/oidc/v3/pkg/oidc"
 	"github.com/zitadel/oidc/v3/pkg/op"
 
-	"goauth/broker"
-	"goauth/internal/crypto"
-	"goauth/store"
+	"github.com/mastererik/goauth/broker"
+	"github.com/mastererik/goauth/internal/crypto"
+	"github.com/mastererik/goauth/store"
 )
 
 var (

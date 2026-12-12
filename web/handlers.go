@@ -11,9 +11,9 @@ import (
 	"strings"
 	"time"
 
-	"goauth/broker"
-	"goauth/oidc"
-	"goauth/store"
+	"github.com/mastererik/goauth/broker"
+	"github.com/mastererik/goauth/oidc"
+	"github.com/mastererik/goauth/store"
 )
 
 // ErrInvalidConfig — конфигурация Server невалидна.

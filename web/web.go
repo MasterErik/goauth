@@ -15,10 +15,10 @@ import (
 
 	"github.com/zitadel/oidc/v3/pkg/op"
 
-	"goauth/broker"
-	"goauth/internal/ratelimit"
-	"goauth/oidc"
-	"goauth/store"
+	"github.com/mastererik/goauth/broker"
+	"github.com/mastererik/goauth/internal/ratelimit"
+	"github.com/mastererik/goauth/oidc"
+	"github.com/mastererik/goauth/store"
 )
 
 // Cookie-имена. __Host- префикс требует Secure, Path=/ и без Domain —

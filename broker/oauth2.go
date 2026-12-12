@@ -18,8 +18,8 @@ import (
 
 	"golang.org/x/oauth2"
 
-	"goauth/internal/crypto"
-	"goauth/store"
+	"github.com/mastererik/goauth/internal/crypto"
+	"github.com/mastererik/goauth/store"
 )
 
 // External OAuth2/OIDC: authorize/code + PKCE S256, state в зашифрованной

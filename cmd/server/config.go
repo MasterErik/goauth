@@ -13,7 +13,7 @@ import (
 	"strings"
 	"time"
 
-	icrypto "goauth/internal/crypto"
+	icrypto "github.com/mastererik/goauth/internal/crypto"
 )
 
 // Config — окружение сервера после валидации.

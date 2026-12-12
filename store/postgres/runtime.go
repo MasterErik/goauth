@@ -12,7 +12,7 @@ import (
 
 	"github.com/go-juicedev/juice"
 
-	"goauth/store"
+	"github.com/mastererik/goauth/store"
 )
 
 var (

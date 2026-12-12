@@ -12,9 +12,9 @@ import (
 	"testing"
 	"time"
 
-	"goauth/internal/crypto"
-	"goauth/internal/totp"
-	"goauth/store"
+	"github.com/mastererik/goauth/internal/crypto"
+	"github.com/mastererik/goauth/internal/totp"
+	"github.com/mastererik/goauth/store"
 )
 
 // --- Fake store: один фейк на все интерфейсы store (broker-тесты по задаче).

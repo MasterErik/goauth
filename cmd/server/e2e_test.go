@@ -31,11 +31,11 @@ import (
 
 	"github.com/jackc/pgx/v5/pgxpool"
 
-	"goauth/broker"
-	icrypto "goauth/internal/crypto"
-	"goauth/oidc"
-	"goauth/store/postgres"
-	"goauth/web"
+	"github.com/mastererik/goauth/broker"
+	icrypto "github.com/mastererik/goauth/internal/crypto"
+	"github.com/mastererik/goauth/oidc"
+	"github.com/mastererik/goauth/store/postgres"
+	"github.com/mastererik/goauth/web"
 )
 
 const (

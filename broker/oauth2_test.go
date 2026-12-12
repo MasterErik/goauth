@@ -18,7 +18,7 @@ import (
 	"testing"
 	"time"
 
-	"goauth/internal/totp"
+	"github.com/mastererik/goauth/internal/totp"
 )
 
 // Fake upstream-провайдер: OIDC (token с id_token + JWKS + userinfo)

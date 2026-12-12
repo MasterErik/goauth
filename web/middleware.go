@@ -8,7 +8,7 @@ import (
 	"net/http"
 	"strings"
 
-	"goauth/internal/ratelimit"
+	"github.com/mastererik/goauth/internal/ratelimit"
 )
 
 // securityHeadersMiddleware применяет заголовки ко всем ответам web.
