@@ -122,6 +122,89 @@ func TestLoadConfigOverrides(t *testing.T) {
 	}
 }
 
+func TestLoadConfigTrustedProxies(t *testing.T) {
+	cases := []struct {
+		name  string
+		raw   string
+		valid bool
+		want  int
+	}{
+		{"single ip", "10.0.0.1", true, 1},
+		{"ip and cidr", "10.0.0.1, 10.0.0.0/8", true, 2},
+		{"ipv6 cidr", "fd00::/64", true, 1},
+		{"garbage", "proxy.example.com", false, 0},
+		{"empty item", "10.0.0.1,,10.0.0.2", false, 0},
+		{"whitespace only", "  ,  ", false, 0},
+	}
+	for _, tc := range cases {
+		env := validEnv()
+		env["TRUSTED_PROXIES"] = tc.raw
+		cfg, err := loadConfig(envMap(env))
+		if tc.valid {
+			if err != nil {
+				t.Fatalf("%s: unexpected error: %v", tc.name, err)
+			}
+			if len(cfg.TrustedProxies) != tc.want {
+				t.Fatalf("%s: proxies = %d, want %d", tc.name, len(cfg.TrustedProxies), tc.want)
+			}
+			continue
+		}
+		if err == nil || !strings.Contains(err.Error(), "TRUSTED_PROXIES") {
+			t.Fatalf("%s: err = %v, want TRUSTED_PROXIES error", tc.name, err)
+		}
+	}
+}
+
+func TestLoadConfigIssuerHostMismatch(t *testing.T) {
+	env := validEnv()
+	env["BASE_URL"] = "https://other.example.com"
+	_, err := loadConfig(envMap(env))
+	if err == nil || !strings.Contains(err.Error(), "ISSUER") {
+		t.Fatalf("err = %v, want ISSUER host mismatch", err)
+	}
+	env["BASE_URL"] = "https://auth.example.com:8443"
+	if _, err := loadConfig(envMap(env)); err != nil {
+		t.Fatalf("same host, different port: %v", err)
+	}
+}
+
+func TestLoadConfigDuplicateProviderPrefix(t *testing.T) {
+	env := validEnv()
+	env["OAUTH_PROVIDER_IDS"] = "Google,google"
+	env["OAUTH_GOOGLE_CLIENT_ID"] = "g"
+	env["OAUTH_GOOGLE_AUTH_URL"] = "https://g/auth"
+	env["OAUTH_GOOGLE_TOKEN_URL"] = "https://g/token"
+	_, err := loadConfig(envMap(env))
+	if err == nil || !strings.Contains(err.Error(), "duplicate provider prefix") {
+		t.Fatalf("err = %v, want duplicate provider prefix", err)
+	}
+	if !strings.Contains(err.Error(), `"GOOGLE"`) {
+		t.Fatalf("err = %v, want GOOGLE prefix in message", err)
+	}
+}
+
+func TestLoadConfigValidProviders(t *testing.T) {
+	env := validEnv()
+	env["TRUSTED_PROXIES"] = "10.0.0.1, fd00::/64"
+	env["OAUTH_PROVIDER_IDS"] = "google,google-eu"
+	env["OAUTH_GOOGLE_CLIENT_ID"] = "g1"
+	env["OAUTH_GOOGLE_AUTH_URL"] = "https://g/auth"
+	env["OAUTH_GOOGLE_TOKEN_URL"] = "https://g/token"
+	env["OAUTH_GOOGLE_EU_CLIENT_ID"] = "g2"
+	env["OAUTH_GOOGLE_EU_AUTH_URL"] = "https://g-eu/auth"
+	env["OAUTH_GOOGLE_EU_TOKEN_URL"] = "https://g-eu/token"
+	cfg, err := loadConfig(envMap(env))
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if len(cfg.OAuthProviders) != 2 {
+		t.Fatalf("providers = %d, want 2", len(cfg.OAuthProviders))
+	}
+	if len(cfg.TrustedProxies) != 2 {
+		t.Fatalf("proxies = %d, want 2", len(cfg.TrustedProxies))
+	}
+}
+
 func TestDecodeMasterKeyBase64(t *testing.T) {
 	key := make([]byte, 32)
 	for i := range key {

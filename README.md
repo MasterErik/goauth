@@ -212,8 +212,8 @@ Atlas применённые так миграции не знает, для к�
 | Переменная | Обязательна | Дефолт | Смысл |
 |---|---|---|---|
 | `DATABASE_URL` | да | — | DSN PostgreSQL |
-| `ISSUER` | да | — | issuer OIDC (только https) |
-| `BASE_URL` | да | — | абсолютный URL приложения (ссылки писем) |
+| `ISSUER` | да | — | issuer OIDC (только https); host должен совпадать с host BASE_URL (порт не учитывается) |
+| `BASE_URL` | да | — | абсолютный URL приложения (ссылки писем); host должен совпадать с host ISSUER |
 | `APP_MASTER_KEY` | да | — | мастер-ключ конвертов (hex/base64, ≥32 байт) |
 | `APP_MASTER_KEY_ID` | нет | `master` | id активного ключа keyring |
 | `ACCESS_TTL` | нет | `15m` | TTL access-токена (окно отзыва) |
@@ -221,12 +221,12 @@ Atlas применённые так миграции не знает, для к�
 | `REFRESH_GRACE` | нет | `10s` | grace повторного использования refresh |
 | `SESSION_ABSOLUTE_TTL` | нет | `24h` | абсолютный TTL сессии |
 | `SESSION_IDLE_TTL` | нет | `12h` | idle-таймаут сессии |
-| `TRUSTED_PROXIES` | нет | пусто | IP/CIDR через запятую для X-Forwarded-For |
+| `TRUSTED_PROXIES` | нет | пусто | IP/CIDR через запятую для X-Forwarded-For; каждый элемент обязан быть валидным IP или CIDR (IPv6 — по /64), иначе fail-fast при старте |
 | `TELEGRAM_BOT_TOKEN` | нет | пусто | резервируется (endpoint логина ещё не смонтирован) |
 | `TOTP_ISSUER` | нет | `goauth` | issuer в otpauth-URI |
 | `ARGON_MEMORY_KIB` / `ARGON_ITERATIONS` / `ARGON_PARALLELISM` | нет | 19456/2/1 | параметры argon2id |
 | `PASSWORD_SEMAPHORE_CAP` | нет | `2` | предел параллельных хэширований |
-| `OAUTH_PROVIDER_IDS` | нет | пусто | список id внешних провайдеров через запятую (порядок сохраняется) |
+| `OAUTH_PROVIDER_IDS` | нет | пусто | список id внешних провайдеров через запятую (порядок сохраняется); префиксы id (`OAUTH_<PREFIX>_`) обязаны быть уникальными (`Google,google` — ошибка при старте) |
 | `OAUTH_<ID>_*` | `CLIENT_ID`/`AUTH_URL`/`TOKEN_URL` — да | см. `docs/INTEGRATION.md` | переменные провайдера с id `<ID>` (префикс `OAUTH_` + верхний регистр id); детальная таблица и bootstrap-политика — `docs/INTEGRATION.md` |
 | `HTTP_READ_HEADER_TIMEOUT` / `HTTP_READ_TIMEOUT` / `HTTP_WRITE_TIMEOUT` / `HTTP_IDLE_TIMEOUT` / `HTTP_SHUTDOWN_TIMEOUT` | нет | 10s/30s/60s/2m/10s | таймауты http.Server и drain |
 
