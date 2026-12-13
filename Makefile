@@ -6,9 +6,9 @@ MIGRATION_NAME ?= change
 INSPECT_OUT ?= $(TMPDIR)/goauth-inspect.sql
 MIGCHECK_DIR ?= $(CURDIR)/.hermes/tmp/migcheck
 
-.PHONY: check fmt-check vet build test test-race db-diff db-apply db-schema-diff db-status db-clean-schema db-reset db-init db-inspect db-schema-sql db-diff-dry db-validate db-verify
+.PHONY: check fmt-check vet build test test-race db-diff db-apply db-schema-diff db-status db-clean-schema db-reset db-init db-inspect db-schema-sql db-schema-drift db-diff-dry db-validate db-verify
 
-check: fmt-check vet build test db-validate
+check: fmt-check vet build test db-validate db-schema-drift
 
 fmt-check:
 	@files=$$(gofmt -l broker oidc web store internal cmd); \
@@ -93,6 +93,26 @@ db-schema-sql:
 	@test -n "$(ATLAS_DEV_URL)" || { echo "ATLAS_DEV_URL не задан: нужна отдельная пустая dev-БД" >&2; exit 1; }
 	@printf '%s\n' '-- СГЕНЕРИРОВАНО из db/schema.hcl (atlas schema inspect). Не редактировать вручную.' > db/schema.sql
 	$(ATLAS) schema inspect --url "file://db/schema.hcl" --schema auth --dev-url "$(ATLAS_DEV_URL)" --format '{{ sql . }}' >> db/schema.sql
+
+DRIFT_OUT ?= $(CURDIR)/.hermes/tmp/schema-drift.sql
+
+# Гейт дрейфа: db/schema.sql (коммитнутый артефакт) должен совпадать с fresh-выводом.
+# Без ATLAS_DEV_URL — предупреждение и пропуск (check остаётся runnable без dev-БД).
+db-schema-drift:
+	@if [ -z "$(ATLAS_DEV_URL)" ]; then \
+		echo "ATLAS_DEV_URL не задан: проверка дрейфа db/schema.sql пропущена" >&2; \
+	else \
+		mkdir -p "$(dir $(DRIFT_OUT))"; \
+		printf '%s\n' '-- СГЕНЕРИРОВАНО из db/schema.hcl (atlas schema inspect). Не редактировать вручную.' > "$(DRIFT_OUT)"; \
+		$(ATLAS) schema inspect --url "file://db/schema.hcl" --schema auth --dev-url "$(ATLAS_DEV_URL)" --format '{{ sql . }}' >> "$(DRIFT_OUT)" || { rm -f "$(DRIFT_OUT)"; exit 1; }; \
+		if diff -u db/schema.sql "$(DRIFT_OUT)" > /dev/null; then \
+			echo "db/schema.sql: дрейфа нет"; \
+		else \
+			echo "db/schema.sql: обнаружен дрейф с db/schema.hcl — запусти make db-schema-sql" >&2; \
+			rm -f "$(DRIFT_OUT)"; exit 1; \
+		fi; \
+		rm -f "$(DRIFT_OUT)"; \
+	fi
 
 # Пробная генерация миграции во временную копию db/migrations: репозиторий не изменяется.
 db-diff-dry:
