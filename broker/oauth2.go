@@ -272,18 +272,29 @@ func (c userInfoClaims) subject() string {
 	return c.ID
 }
 
+// upstreamHTTPClient — собственный клиент для upstream-вызовов при
+// cfg.HTTPClient == nil (http.DefaultClient глобально не мутируем и не
+// используем). Timeout НЕ задан: лимит каждого вызова — контекстный
+// (cfg.UpstreamTimeout).
+var upstreamHTTPClient = &http.Client{}
+
+// httpClient возвращает клиент для userinfo/JWKS: пользовательский из
+// конфига либо package-level upstreamHTTPClient.
 func (s *AuthService) httpClient(ctx context.Context) *http.Client {
 	if s.cfg.HTTPClient != nil {
 		return s.cfg.HTTPClient
 	}
-	return http.DefaultClient
+	return upstreamHTTPClient
 }
 
+// exchangeCtx кладёт выбранный HTTP-клиент в ctx для oauth2 (token exchange).
 func (s *AuthService) exchangeCtx(ctx context.Context) context.Context {
-	if s.cfg.HTTPClient != nil {
-		return context.WithValue(ctx, oauth2.HTTPClient, s.cfg.HTTPClient)
-	}
-	return ctx
+	return context.WithValue(ctx, oauth2.HTTPClient, s.httpClient(ctx))
+}
+
+// upstreamCtx ограничивает один upstream-сетевой вызов cfg.UpstreamTimeout.
+func (s *AuthService) upstreamCtx(ctx context.Context) (context.Context, context.CancelFunc) {
+	return context.WithTimeout(ctx, s.cfg.UpstreamTimeout)
 }
 
 func constantTimeStringEqual(a, b string) bool {
@@ -319,7 +330,9 @@ func (s *AuthService) HandleOAuthCallback(ctx context.Context, providerID, code,
 		return LoginResult{}, fmt.Errorf("%w: state mismatch", ErrOAuthStateInvalid)
 	}
 	cfg := s.oauthConfig(p)
-	token, err := cfg.Exchange(s.exchangeCtx(ctx), code, oauth2.VerifierOption(payload.Verifier))
+	exCtx, cancel := s.upstreamCtx(ctx)
+	defer cancel()
+	token, err := cfg.Exchange(s.exchangeCtx(exCtx), code, oauth2.VerifierOption(payload.Verifier))
 	if err != nil {
 		return LoginResult{}, fmt.Errorf("%w: token exchange: %w", ErrOAuthFailed, err)
 	}
@@ -394,12 +407,14 @@ func (s *AuthService) upstreamIdentity(ctx context.Context, providerID string, p
 }
 
 func (s *AuthService) fetchUserInfo(ctx context.Context, p OAuthProvider, token *oauth2.Token) (userInfoClaims, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, p.UserInfoURL, nil)
+	uiCtx, cancel := s.upstreamCtx(ctx)
+	defer cancel()
+	req, err := http.NewRequestWithContext(uiCtx, http.MethodGet, p.UserInfoURL, nil)
 	if err != nil {
 		return userInfoClaims{}, fmt.Errorf("%w: userinfo request: %w", ErrOAuthFailed, err)
 	}
 	token.SetAuthHeader(req)
-	resp, err := s.httpClient(ctx).Do(req)
+	resp, err := s.httpClient(uiCtx).Do(req)
 	if err != nil {
 		return userInfoClaims{}, fmt.Errorf("%w: userinfo: %w", ErrOAuthFailed, err)
 	}
@@ -511,11 +526,13 @@ func (s *AuthService) publicKeyForKID(ctx context.Context, p OAuthProvider, kid 
 	if jwksURL == "" {
 		return nil, fmt.Errorf("%w: no JWKS URL for provider", ErrOAuthFailed)
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, jwksURL, nil)
+	jwksCtx, cancel := s.upstreamCtx(ctx)
+	defer cancel()
+	req, err := http.NewRequestWithContext(jwksCtx, http.MethodGet, jwksURL, nil)
 	if err != nil {
 		return nil, fmt.Errorf("%w: jwks request: %w", ErrOAuthFailed, err)
 	}
-	resp, err := s.httpClient(ctx).Do(req)
+	resp, err := s.httpClient(jwksCtx).Do(req)
 	if err != nil {
 		return nil, fmt.Errorf("%w: jwks: %w", ErrOAuthFailed, err)
 	}

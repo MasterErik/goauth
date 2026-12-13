@@ -43,6 +43,7 @@ const (
 	defaultTOTPIssuer       = "goauth"
 	defaultSessionTokenByte = 32
 	defaultChallengeByte    = 32
+	defaultUpstreamTimeout  = 10 * time.Second
 )
 
 // AuthenticatedUser — проверенная идентичность после пароля (или внешнего
@@ -136,8 +137,12 @@ type Config struct {
 	TOTP                 totp.Policy
 	TOTPIssuer           string
 	Providers            map[string]OAuthProvider
-	HTTPClient           *http.Client // nil => http.DefaultClient (userinfo/JWKS)
-	Now                  func() time.Time
+	// UpstreamTimeout — лимит одного upstream-сетевого вызова (token
+	// exchange, userinfo, JWKS). 0 => defaultUpstreamTimeout (10 c);
+	// < 0 => ErrInvalidConfig.
+	UpstreamTimeout time.Duration
+	HTTPClient      *http.Client // nil => внутренний upstreamHTTPClient (Timeout не задан, таймауты контекстные)
+	Now             func() time.Time
 }
 
 // DefaultConfig возвращает конфиг с дефолтами (включая семафор cap=2).
@@ -149,6 +154,7 @@ func DefaultConfig() Config {
 		RefreshGrace:         defaultRefreshGrace,
 		PendingTOTPTTL:       defaultPendingTOTPTTL,
 		StateCookieTTL:       defaultStateCookieTTL,
+		UpstreamTimeout:      defaultUpstreamTimeout,
 		TOTP:                 totp.DefaultPolicy(),
 		TOTPIssuer:           defaultTOTPIssuer,
 	}
@@ -188,6 +194,12 @@ func NewAuthService(cfg Config) (*AuthService, error) {
 	}
 	if cfg.StateCookieTTL == 0 {
 		cfg.StateCookieTTL = def.StateCookieTTL
+	}
+	if cfg.UpstreamTimeout == 0 {
+		cfg.UpstreamTimeout = def.UpstreamTimeout
+	}
+	if cfg.UpstreamTimeout < 0 {
+		return nil, fmt.Errorf("%w: upstream timeout must be >= 0 (0 = default %s)", ErrInvalidConfig, defaultUpstreamTimeout)
 	}
 	if cfg.TOTP.MaxFailedAttempts == 0 && cfg.TOTP.Lockout == 0 {
 		cfg.TOTP = def.TOTP

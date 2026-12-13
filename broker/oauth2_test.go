@@ -18,6 +18,8 @@ import (
 	"testing"
 	"time"
 
+	"golang.org/x/oauth2"
+
 	"github.com/mastererik/goauth/internal/totp"
 )
 
@@ -208,7 +210,7 @@ func newPlainProvider(t *testing.T, now func() time.Time) *fakeProvider {
 	return p
 }
 
-func oauthEnv(t *testing.T, prov *fakeProvider, clock *testClock) *testEnv {
+func oauthEnv(t *testing.T, prov *fakeProvider, clock *testClock, opts ...func(*Config)) *testEnv {
 	t.Helper()
 	e := newTestEnv(t)
 	// Пересобираем сервис с провайдером (newTestEnv провайдеров не знает).
@@ -220,6 +222,9 @@ func oauthEnv(t *testing.T, prov *fakeProvider, clock *testClock) *testEnv {
 	cfg.Hasher = fastHasher(t, 64)
 	cfg.Keyring = testKeyring(t)
 	cfg.Now = clock.Now
+	for _, opt := range opts {
+		opt(&cfg)
+	}
 	cfg.Providers = map[string]OAuthProvider{
 		"google": {
 			ClientID: "oauth-client-1", ClientSecret: "oauth-secret",
@@ -244,6 +249,67 @@ func oauthEnv(t *testing.T, prov *fakeProvider, clock *testClock) *testEnv {
 	e.svc = svc
 	e.clock = clock
 	return e
+}
+
+// upstreamTimeoutTests — T-A2: зависшие upstream-вызовы обрываются по
+// cfg.UpstreamTimeout и наружу отдаётся ErrOAuthFailed; HTTPClient nil
+// (библиотечный путь) тоже ограничен.
+func TestUpstreamTimeout(t *testing.T) {
+	block := make(chan struct{})
+	hang := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		<-block
+	}))
+	t.Cleanup(hang.Close)
+	t.Cleanup(func() { close(block) }) // LIFO: закрывает канал до hang.Close
+	clock := &testClock{t: time.Unix(1_700_000_000, 0).UTC()}
+	p := newFakeProvider(t, testRSAKey(t), clock.Now)
+	p.srv = hang // все upstream URL теперь указывают на зависший сервер
+	cfgMut := func(c *Config) { c.UpstreamTimeout = 50 * time.Millisecond }
+
+	t.Run("token exchange", func(t *testing.T) {
+		e := oauthEnv(t, p, clock, cfgMut)
+		_, _, _, err := beginAndCallback(t, e, p, "google")
+		if !errors.Is(err, ErrOAuthFailed) {
+			t.Fatalf("want ErrOAuthFailed, got %v", err)
+		}
+	})
+	t.Run("userinfo", func(t *testing.T) {
+		e := oauthEnv(t, p, clock, cfgMut)
+		prov := e.svc.cfg.Providers["facebook"]
+		_, err := e.svc.fetchUserInfo(context.Background(), prov, &oauth2.Token{AccessToken: "x"})
+		if !errors.Is(err, ErrOAuthFailed) {
+			t.Fatalf("want ErrOAuthFailed, got %v", err)
+		}
+	})
+	t.Run("jwks", func(t *testing.T) {
+		e := oauthEnv(t, p, clock, cfgMut)
+		_, err := e.svc.publicKeyForKID(context.Background(),
+			e.svc.cfg.Providers["google"], "test-kid-1")
+		if !errors.Is(err, ErrOAuthFailed) {
+			t.Fatalf("want ErrOAuthFailed, got %v", err)
+		}
+	})
+	t.Run("default when unset", func(t *testing.T) {
+		e := oauthEnv(t, p, clock)
+		if e.svc.cfg.UpstreamTimeout != defaultUpstreamTimeout {
+			t.Fatalf("want default %s, got %s", defaultUpstreamTimeout, e.svc.cfg.UpstreamTimeout)
+		}
+	})
+}
+
+func TestUpstreamTimeoutNegativeConfig(t *testing.T) {
+	e := newTestEnv(t)
+	cfg := DefaultConfig()
+	cfg.BaseURL = "https://auth.example.com"
+	cfg.Mailer = e.mail
+	cfg.Users, cfg.Sessions, cfg.Refresh, cfg.EmailTokens, cfg.Totp = e.fake, e.fake, e.fake, e.fake, e.fake
+	cfg.BackupCodes, cfg.Federated = e.fake, e.fake
+	cfg.Hasher = fastHasher(t, 64)
+	cfg.Keyring = testKeyring(t)
+	cfg.UpstreamTimeout = -time.Second
+	if _, err := NewAuthService(cfg); !errors.Is(err, ErrInvalidConfig) {
+		t.Fatalf("want ErrInvalidConfig, got %v", err)
+	}
 }
 
 // beginAndCallback: Begin -> (подставить nonce провайдеру) -> callback.
