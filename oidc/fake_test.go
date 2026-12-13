@@ -57,6 +57,9 @@ type fakeStore struct {
 
 	refreshSeq int
 	keyCreates int
+	// authReqPersists — число SaveRuntimeState для kind auth_request
+	// (проверка «persist ровно один раз» на finish-путь).
+	authReqPersists int
 }
 
 func newFakeStore() *fakeStore {
@@ -585,6 +588,9 @@ func rtKey(kind store.OIDCRuntimeKind, key string) string {
 func (f *fakeStore) SaveRuntimeState(_ context.Context, s store.NewRuntimeState) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if s.Kind == store.RuntimeAuthRequest {
+		f.authReqPersists++
+	}
 	row := store.RuntimeState{Kind: s.Kind, Key: s.Key, Payload: s.Payload, ExpiresAt: s.ExpiresAt}
 	if s.Subject != "" {
 		row.Subject = &s.Subject
@@ -594,6 +600,14 @@ func (f *fakeStore) SaveRuntimeState(_ context.Context, s store.NewRuntimeState)
 	}
 	f.runtime[rtKey(s.Kind, s.Key)] = row
 	return nil
+}
+
+// authRequestPersists — счётчик persist'ов pending-запросов (инвариант
+// «ровно один раз» на finish-путь).
+func (f *fakeStore) authRequestPersists() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.authReqPersists
 }
 
 func (f *fakeStore) RuntimeState(_ context.Context, kind store.OIDCRuntimeKind, key string) (store.RuntimeState, error) {
