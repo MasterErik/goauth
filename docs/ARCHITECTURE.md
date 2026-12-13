@@ -44,6 +44,26 @@ Refresh-токены: семантика family+grace (ротация; повт�
 после grace — отзыв семьи; в-grace — выдача преемника). Подробности и
 restart-семантика — `docs/SECURITY.md` §5.
 
+## Матрица ошибок завершения логина
+
+Единая матрица HTTP-кодов для веток завершения логина в `web/handlers.go`
+(хелперы `completeResultError` / `totpStepError`; применяется во всех ветках
+`login2FA` и в `CompleteLoginWithResult`-пути `oauthCallback`):
+
+| Ошибка | Код | Ответ |
+|---|---|---|
+| `oidc.ErrRequestDone` | 409 | message «Вход уже выполнен…» |
+| `oidc.ErrRequestMismatch` | 409 | message «Вход уже выполнен…» (generic, без деталей) |
+| `oidc.ErrRequestNotFound` | 410 | message «Вход истёк…» |
+| `oidc.ErrPasswordStepRequired` | 410 | message «начните заново» |
+| `oidc.ErrInvalidLoginResult` | 500 | message generic; `slog.Warn` без деталей |
+| неверный код (`broker.ErrTOTPInvalid` и эквиваленты веток) | 401 | challenge-страница, retry (challenge жив) |
+| нет challenge-cookie (прямой путь) | 400 | login-страница «Сессия входа истекла» |
+| прочее | 500 | message generic |
+
+Ошибки broker в `oauthCallback` (`HandleOAuthCallback`) — 403 generic
+(поведение сохранено). Логирование — `slog.Warn` без внутренних деталей.
+
 ## Провайдеры идентичности
 
 - Локальный (пароль + TOTP) — `broker`.

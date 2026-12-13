@@ -178,8 +178,7 @@ func (s *Server) login2FA(w http.ResponseWriter, r *http.Request) {
 		challenge := formString(r, "challenge", 256)
 		out, err := s.cfg.cfg.Storage.TOTPLogin(r.Context(), requestID, code)
 		if err != nil || !out.Done {
-			slog.Warn("oidc totp failed", "err", err != nil)
-			s.totpChallengePage(w, requestID, challenge)
+			s.totpStepError(w, err, requestID, challenge)
 			return
 		}
 		setSessionCookie(w, out.Result.SessionToken, out.Result.SessionExpiry)
@@ -212,12 +211,18 @@ func (s *Server) totpChallengePage(w http.ResponseWriter, requestID, challenge s
 	})
 }
 
-// completeResultError — pending-запрос не дожил до завершения (повтор
-// callback, истёкший запрос): message-страницы 409/410, без редиректа
-// на /profile; прочие ошибки — generic 500.
+// completeResultError — матрица HTTP-кодов завершения логина (см. секцию
+// «Матрица ошибок завершения логина» в docs/ARCHITECTURE.md): pending-запрос
+// не дожил до завершения (повтор callback, истёкший запрос, чужой/невалидный
+// результат) — message-страницы 409/410/500 без редиректа на /profile.
 func (s *Server) completeResultError(w http.ResponseWriter, err error) {
 	switch {
 	case errors.Is(err, oidc.ErrRequestDone):
+		s.renderPage(w, http.StatusConflict, "message.html", pageData{
+			Title: "Вход уже выполнен", Text: "Запрос авторизации уже завершён. Начните вход заново.",
+		})
+	case errors.Is(err, oidc.ErrRequestMismatch):
+		// Generic: не раскрываем, результат чужого запроса или повтор.
 		s.renderPage(w, http.StatusConflict, "message.html", pageData{
 			Title: "Вход уже выполнен", Text: "Запрос авторизации уже завершён. Начните вход заново.",
 		})
@@ -225,12 +230,39 @@ func (s *Server) completeResultError(w http.ResponseWriter, err error) {
 		s.renderPage(w, http.StatusGone, "message.html", pageData{
 			Title: "Вход истёк", Text: "Запрос авторизации не найден или истёк. Начните вход заново.",
 		})
+	case errors.Is(err, oidc.ErrPasswordStepRequired):
+		s.renderPage(w, http.StatusGone, "message.html", pageData{
+			Title: "Вход истёк", Text: "Сессия входа истекла. Начните вход заново.",
+		})
+	case errors.Is(err, oidc.ErrInvalidLoginResult):
+		// Внутренняя инвариантная ошибка: без деталей ни в ответ, ни в лог.
+		slog.Warn("complete login: invalid login result")
+		s.renderPage(w, http.StatusInternalServerError, "message.html", pageData{
+			Title: "Ошибка входа", Text: "Не удалось завершить вход. Начните заново.",
+		})
 	default:
 		slog.Warn("complete login with result failed", "err", err)
 		s.renderPage(w, http.StatusInternalServerError, "message.html", pageData{
 			Title: "Ошибка входа", Text: "Не удалось завершить вход. Начните заново.",
 		})
 	}
+}
+
+// totpStepError — матрица кодов для ошибок TOTP-шага внутри OIDC-флоу:
+// неверный код (broker.ErrTOTPInvalid) — 401 challenge-страница (challenge
+// жив, retry); остальное — матрица completeResultError (409/410/500).
+func (s *Server) totpStepError(w http.ResponseWriter, err error, requestID, challenge string) {
+	if err != nil && errors.Is(err, broker.ErrTOTPInvalid) {
+		s.renderPage(w, http.StatusUnauthorized, "login2fa.html", pageData{
+			Title: "Второй фактор", RequestID: requestID, Challenge: challenge,
+			Flash: "Код неверен или истёк.", FlashClass: "error",
+		})
+		return
+	}
+	if err == nil {
+		slog.Warn("oidc totp: login outcome not done")
+	}
+	s.completeResultError(w, err)
 }
 
 // authCallbackRedirect — браузер обратно в OP-callback zitadel.
