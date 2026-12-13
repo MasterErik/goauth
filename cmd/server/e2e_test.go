@@ -487,10 +487,8 @@ func TestE2EFullFlow(t *testing.T) {
 	if claims["iss"] != e.issuer {
 		t.Fatalf("iss = %v, want %v", claims["iss"], e.issuer)
 	}
-	aud := fmt.Sprintf("%v", claims["aud"])
-	if !strings.Contains(aud, e.issuer) {
-		t.Fatalf("aud = %v, want to contain %v", claims["aud"], e.issuer)
-	}
+	// aud из конфига; в e2e oidc.Config.Audience не задан => issuer.
+	assertAudIsIssuer(t, claims, e.issuer)
 	sub, _ := claims["sub"].(string)
 	if sub == "" {
 		t.Fatalf("sub missing in access token")
@@ -585,6 +583,27 @@ func jwtClaims(t *testing.T, token string) map[string]any {
 	return c
 }
 
+// assertAudIsIssuer: aud — ровно одна аудитория, строго равная issuer.
+// JSON кодирует aud либо строкой, либо массивом строк — обрабатываем оба.
+func assertAudIsIssuer(t *testing.T, claims map[string]any, issuer string) {
+	t.Helper()
+	var auds []string
+	switch a := claims["aud"].(type) {
+	case string:
+		auds = []string{a}
+	case []any:
+		for _, v := range a {
+			s, _ := v.(string)
+			auds = append(auds, s)
+		}
+	default:
+		t.Fatalf("aud = %v (type %T), want string or array", claims["aud"], claims["aud"])
+	}
+	if len(auds) != 1 || auds[0] != issuer {
+		t.Fatalf("aud = %v, want exactly [%s]", claims["aud"], issuer)
+	}
+}
+
 // --- SSO: федеративный вход через внешний провайдер --------------------------
 
 // fakeSSOUpstream — фейковый внешний OIDC-провайдер: /authorize выдаёт код,
@@ -600,6 +619,10 @@ type fakeSSOUpstream struct {
 	subject string
 	email   string            // пусто => email в id_token не отдаётся
 	byCode  map[string]string // code -> nonce (captured на /authorize)
+
+	// tamperSig: инвертировать байты третьего сегмента id_token (подпись),
+	// чтобы callback брокера получил подписанный кем-то другим токен.
+	tamperSig bool
 }
 
 const ssoUpstreamSub = "upstream-sub-42"
@@ -657,7 +680,7 @@ func (p *fakeSSOUpstream) handleToken(w http.ResponseWriter, r *http.Request) {
 	}
 	p.mu.Lock()
 	nonce := p.byCode[r.Form.Get("code")]
-	subject, email := p.subject, p.email
+	subject, email, tamper := p.subject, p.email, p.tamperSig
 	p.mu.Unlock()
 	now := time.Now()
 	header := map[string]any{"alg": "RS256", "typ": "JWT", "kid": p.kid}
@@ -673,6 +696,16 @@ func (p *fakeSSOUpstream) handleToken(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		http.Error(w, "sign failed", http.StatusInternalServerError)
 		return
+	}
+	if tamper {
+		// Портим подпись: переворачиваем байты третьего сегмента (base64
+		// остаётся валидным, но подпись больше не сходится с JWKS).
+		parts := strings.Split(idToken, ".")
+		sig := []byte(parts[2])
+		for i := range sig {
+			sig[i] ^= 0xFF
+		}
+		idToken = parts[0] + "." + parts[1] + "." + string(sig)
 	}
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(map[string]any{
@@ -911,9 +944,7 @@ func TestE2ESSOBrokerFlow(t *testing.T) {
 		}
 		// aud is taken from the config (oidc.Config.Audience); in the e2e environment it is not
 		// set => issuer, as in TestE2EFullFlow (oidc.go: "empty => Issuer").
-		if aud := fmt.Sprintf("%v", claims["aud"]); !strings.Contains(aud, e.issuer) {
-			t.Fatalf("aud = %v, want to contain issuer %v", claims["aud"], e.issuer)
-		}
+		assertAudIsIssuer(t, claims, e.issuer)
 		if expf, _ := claims["exp"].(float64); expf <= float64(time.Now().Unix()) {
 			t.Fatalf("exp = %v in the past", claims["exp"])
 		}
@@ -992,5 +1023,79 @@ func TestE2ESSOBrokerFlow(t *testing.T) {
 	resp, body := e.do(t, http.MethodGet, "/profile", nil)
 	if resp.StatusCode != http.StatusOK || !strings.Contains(body, "sso-user@example.com") {
 		t.Fatalf("profile: status %d body %s", resp.StatusCode, body)
+	}
+}
+
+// TestE2ESSOBrokerTamperedIDToken: негативный сценарий — upstream /token
+// возвращает id_token с испорченной подписью (байты третьего сегмента
+// перевёрнуты), всё остальное валидно. Брокер обязан отклонить федеративный
+// callback: без редиректа на OP-callback (статус 4xx, страница ошибки), без
+// сессии (/profile -> /login) и без созданного пользователя в БД. Тест
+// независим от happy-path: свежий upstream и свежее окружение.
+func TestE2ESSOBrokerTamperedIDToken(t *testing.T) {
+	const tamperedSub = "tampered-upstream-sub"
+	up := newFakeSSOUpstream(t)
+	up.mu.Lock()
+	up.subject = tamperedSub
+	up.tamperSig = true
+	up.mu.Unlock()
+	e := newE2EEnv(t, func(baseURL string) map[string]broker.OAuthProvider {
+		up.mu.Lock()
+		up.redirect = baseURL + "/oauth/sso-upstream/callback"
+		up.mu.Unlock()
+		return map[string]broker.OAuthProvider{
+			"sso-upstream": {
+				ClientID: up.clientID, ClientSecret: "sso-upstream-secret",
+				RedirectURL: up.redirect,
+				AuthURL:     up.srv.URL + "/authorize", TokenURL: up.srv.URL + "/token",
+				Issuer: up.srv.URL, JWKSURL: up.srv.URL + "/jwks",
+				Scopes: []string{"openid", "email"}, OIDC: true,
+				TrustEmailForLinking: true, SubjectAsLocalSub: true,
+			},
+		}
+	})
+
+	e.cookies = map[string]string{}
+	rid := e.authorizeStart(t)
+
+	// begin -> upstream authorize (оба шага честные).
+	begin := "/oauth/sso-upstream/begin?request_id=" + url.QueryEscape(rid)
+	resp, body := e.do(t, http.MethodGet, begin, nil)
+	authURL := resp.Header.Get("Location")
+	if resp.StatusCode != http.StatusSeeOther || !strings.HasPrefix(authURL, up.srv.URL) {
+		t.Fatalf("begin: status %d location %q body %s", resp.StatusCode, authURL, body)
+	}
+	resp, body = e.doAbs(t, http.MethodGet, authURL, nil)
+	cbURL := resp.Header.Get("Location")
+	if resp.StatusCode != http.StatusFound || !strings.HasPrefix(cbURL, e.srvURL+"/oauth/sso-upstream/callback") {
+		t.Fatalf("upstream authorize: status %d location %q body %s", resp.StatusCode, cbURL, body)
+	}
+
+	// Callback брокера с испорченным id_token: не редирект (OP-callback не
+	// достигнут), а страница ошибки 4xx.
+	resp, body = e.do(t, http.MethodGet, strings.TrimPrefix(cbURL, e.srvURL), nil)
+	loc := resp.Header.Get("Location")
+	if resp.StatusCode == http.StatusSeeOther || resp.StatusCode == http.StatusFound {
+		t.Fatalf("tampered id_token must not complete: status %d location %q", resp.StatusCode, loc)
+	}
+	if resp.StatusCode < 400 || resp.StatusCode > 499 {
+		t.Fatalf("federated callback status = %d, want 4xx error page", resp.StatusCode)
+	}
+
+	// Сессия не выдана: /profile уводит на /login.
+	resp, body = e.do(t, http.MethodGet, "/profile", nil)
+	if resp.StatusCode != http.StatusSeeOther || resp.Header.Get("Location") != "/login" {
+		t.Fatalf("profile after tampered federation: status %d location %q body %s",
+			resp.StatusCode, resp.Header.Get("Location"), body)
+	}
+
+	// Пользователь/байндинг не созданы — access-токен выдать не из чего.
+	var n int
+	if err := setupPool.QueryRow(context.Background(),
+		`SELECT COUNT(*) FROM auth.users WHERE sub = $1`, tamperedSub).Scan(&n); err != nil {
+		t.Fatalf("query user: %v", err)
+	}
+	if n != 0 {
+		t.Fatalf("tampered id_token created %d users with sub %q", n, tamperedSub)
 	}
 }
