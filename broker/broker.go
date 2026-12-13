@@ -76,11 +76,15 @@ const (
 // При LoginTOTPRequired сессии/семьи ещё нет: web/OP показывает запрос
 // второго фактора и зовёт CompleteTOTPLogin — только она финализирует.
 type LoginResult struct {
-	User            AuthenticatedUser
-	Status          LoginStatus
-	TOTPChallenge   string // только при LoginTOTPRequired (одноразовый, короткий TTL)
-	SessionToken    string // сырое значение cookie сессии (в БД только хэш), только при LoginSuccess
-	SessionExpiry   time.Time
+	User          AuthenticatedUser
+	Status        LoginStatus
+	TOTPChallenge string // только при LoginTOTPRequired (одноразовый, короткий TTL)
+	SessionToken  string // сырое значение cookie сессии (в БД только хэш), только при LoginSuccess
+	SessionExpiry time.Time
+	// OIDCRequestID — непрозрачный ID запроса входа, переданный в
+	// BeginOAuthFlowForRequest; связывает OAuth-флоу с pending auth
+	// request на этапе 5. Пусто при обычном BeginOAuthFlow.
+	OIDCRequestID   string
 	RefreshToken    string // сырой refresh-токен, только при LoginSuccess
 	RefreshFamilyID string
 	RefreshExpiry   time.Time

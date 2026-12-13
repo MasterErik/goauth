@@ -50,6 +50,10 @@ type OAuthProvider struct {
 	// TrustEmailForLinking разрешает линковку по подтверждённому email
 	// провайдера. Для провайдера с id "facebook" игнорируется (false).
 	TrustEmailForLinking bool
+	// SubjectAsLocalSub задаёт sub нового OAuth-аккаунта равным subject
+	// upstream-провайдера (вместо случайного). Конфликт subject'а с
+	// существующим sub всплывает как обычная ошибка CreateUser (wrapped).
+	SubjectAsLocalSub bool
 }
 
 // FederatedIdentityStore — потребительский интерфейс линковки, объявлен
@@ -94,7 +98,10 @@ type oauthStatePayload struct {
 	Nonce    string `json:"nonce"`
 	Verifier string `json:"verifier"`
 	Provider string `json:"provider"`
-	Exp      int64  `json:"exp"` // unix seconds
+	// RequestID — непрозрачный ID запроса входа (BeginOAuthFlowForRequest),
+	// возвращается в LoginResult.OIDCRequestID после callback.
+	RequestID string `json:"request_id,omitempty"`
+	Exp       int64  `json:"exp"` // unix seconds
 }
 
 // NewOAuthStateCookie собирает __Host-cookie с обязательными атрибутами.
@@ -156,10 +163,19 @@ func (s *AuthService) decryptState(value string) (oauthStatePayload, error) {
 	return payload, nil
 }
 
-// BeginOAuthFlow стартует authorize-флоу: генерирует state/nonce/PKCE
-// verifier, шифрует их в state-cookie значение и возвращает URL редиректа
-// провайдеру. Cookie ставит HTTP-слой через NewOAuthStateCookie.
+// BeginOAuthFlow стартует authorize-флоу без привязки к OIDC-запросу:
+// генерирует state/nonce/PKCE verifier, шифрует их в state-cookie
+// значение и возвращает URL редиректа провайдеру. Cookie ставит
+// HTTP-слой через NewOAuthStateCookie.
 func (s *AuthService) BeginOAuthFlow(_ context.Context, providerID string) (authURL, stateCookieValue string, err error) {
+	return s.BeginOAuthFlowForRequest(context.Background(), providerID, "")
+}
+
+// BeginOAuthFlowForRequest — то же, что BeginOAuthFlow, но payload
+// state-cookie дополнительно несёт requestID: он вернётся в
+// LoginResult.OIDCRequestID после HandleOAuthCallback (сквозная связка
+// OAuth-флоу с pending auth request на этапе 5).
+func (s *AuthService) BeginOAuthFlowForRequest(_ context.Context, providerID, requestID string) (authURL, stateCookieValue string, err error) {
 	p, err := s.provider(providerID)
 	if err != nil {
 		return "", "", err
@@ -175,7 +191,8 @@ func (s *AuthService) BeginOAuthFlow(_ context.Context, providerID string) (auth
 	verifier := oauth2.GenerateVerifier()
 	payload := oauthStatePayload{
 		State: state, Nonce: nonce, Verifier: verifier, Provider: providerID,
-		Exp: s.now().Add(s.cfg.StateCookieTTL).Unix(),
+		RequestID: requestID,
+		Exp:       s.now().Add(s.cfg.StateCookieTTL).Unix(),
 	}
 	cookieValue, err := s.encryptState(payload)
 	if err != nil {
@@ -310,7 +327,10 @@ func (s *AuthService) HandleOAuthCallback(ctx context.Context, providerID, code,
 	if err != nil {
 		return LoginResult{}, err
 	}
-	return s.resolveFederatedLogin(ctx, providerID, p, claims)
+	res, err := s.resolveFederatedLogin(ctx, providerID, p, claims)
+	// В том числе TOTP-ветка: результат finishLogin приходит отсюда.
+	res.OIDCRequestID = payload.RequestID
+	return res, err
 }
 
 func (s *AuthService) upstreamIdentity(ctx context.Context, providerID string, p OAuthProvider, token *oauth2.Token, expectedNonce string) (upstreamClaims, error) {
@@ -594,7 +614,11 @@ func (s *AuthService) resolveFederatedLogin(ctx context.Context, providerID stri
 	if err != nil {
 		return LoginResult{}, fmt.Errorf("broker: oauth placeholder password: %w", err)
 	}
-	user, err := s.cfg.Users.CreateUser(ctx, store.NewUser{EmailNormalized: claims.Email, PasswordHash: phc})
+	newUser := store.NewUser{EmailNormalized: claims.Email, PasswordHash: phc}
+	if p.SubjectAsLocalSub {
+		newUser.Sub = claims.Subject
+	}
+	user, err := s.cfg.Users.CreateUser(ctx, newUser)
 	if err != nil {
 		if errors.Is(err, store.ErrEmailExists) {
 			// Гонка создания: перепроверяем линковку однократно.

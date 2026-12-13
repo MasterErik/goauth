@@ -85,9 +85,15 @@ func (f *fakeStore) CreateUser(_ context.Context, u store.NewUser) (store.User, 
 	f.nextID++
 	email := u.EmailNormalized
 	ph := u.PasswordHash
+	// Sub из NewUser сохраняется как есть (SubjectAsLocalSub); пустой —
+	// генерируем случайный, как store.
+	sub := u.Sub
+	if sub == "" {
+		sub = fmt.Sprintf("sub-%d-%s", f.nextID, randHexStr(4))
+	}
 	user := store.User{
 		ID:              f.nextID,
-		Sub:             fmt.Sprintf("sub-%d-%s", f.nextID, randHexStr(4)),
+		Sub:             sub,
 		EmailNormalized: &email,
 		PasswordHash:    &ph,
 		CreatedAt:       time.Now(),

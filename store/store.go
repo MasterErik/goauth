@@ -56,8 +56,11 @@ type User struct {
 	DeletedAt          *time.Time `column:"deleted_at"`
 }
 
-// NewUser — данные для CreateUser. Sub генерирует хранилище.
+// NewUser — данные для CreateUser. Sub пустой означает, что хранилище
+// генерирует случайный непрозрачный sub как раньше; непустой используется
+// как есть (SubjectAsLocalSub: OAuth-провайдер отдаёт свой subject как sub).
 type NewUser struct {
+	Sub             string // пусто => store генерирует случайный
 	EmailNormalized string
 	PasswordHash    string // PHC-хэш (argon2id) из internal/crypto
 }

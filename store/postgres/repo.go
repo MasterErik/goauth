@@ -58,11 +58,15 @@ func query[T any](ctx context.Context, m juice.Manager, id string, param any) (T
 
 // --- UserStore ---------------------------------------------------------------
 
-// CreateUser вставляет пользователя; sub генерируется здесь.
+// CreateUser вставляет пользователя; sub генерируется здесь, если
+// u.Sub не задан (SubjectAsLocalSub передаёт sub upstream-провайдера).
 func (db *DB) CreateUser(ctx context.Context, u store.NewUser) (store.User, error) {
-	sub, err := randomToken()
-	if err != nil {
-		return store.User{}, err
+	sub := u.Sub
+	if sub == "" {
+		var err error
+		if sub, err = randomToken(); err != nil {
+			return store.User{}, err
+		}
 	}
 	param := struct {
 		Sub             string

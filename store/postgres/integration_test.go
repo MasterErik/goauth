@@ -89,6 +89,39 @@ func mustCreateUser(t *testing.T, email string) store.User {
 
 // --- Пользователи: CRUD + partial unique + soft delete -----------------------
 
+// TestCreateUserPresetSub: заданный NewUser.Sub сохраняется как есть;
+// пустой — store генерирует уникальный непрозрачный sub.
+func TestCreateUserPresetSub(t *testing.T) {
+	ctx := context.Background()
+
+	const preset = "preset-sub-0001"
+	email1 := uniqueEmail("preset")
+	u1, err := testDB.CreateUser(ctx, store.NewUser{Sub: preset, EmailNormalized: email1, PasswordHash: "x"})
+	if err != nil {
+		t.Fatalf("create user preset sub: %v", err)
+	}
+	if u1.Sub != preset {
+		t.Fatalf("stored sub = %q, want preset %q", u1.Sub, preset)
+	}
+	got, err := testDB.UserBySub(ctx, preset)
+	if err != nil {
+		t.Fatalf("user by sub: %v", err)
+	}
+	if got.ID != u1.ID {
+		t.Errorf("user by sub: id %d, want %d", got.ID, u1.ID)
+	}
+
+	// Пустой Sub → случайный, уникальный между двумя пользователями.
+	ua := mustCreateUser(t, uniqueEmail("randa"))
+	ub := mustCreateUser(t, uniqueEmail("randb"))
+	if ua.Sub == "" || ub.Sub == "" {
+		t.Fatalf("generated subs empty: %q %q", ua.Sub, ub.Sub)
+	}
+	if ua.Sub == ub.Sub || ua.Sub == preset || ub.Sub == preset {
+		t.Fatalf("subs not unique: %q %q %q", preset, ua.Sub, ub.Sub)
+	}
+}
+
 func TestUserCRUDAndSoftDelete(t *testing.T) {
 	ctx := context.Background()
 	email := uniqueEmail("crud")

@@ -549,6 +549,137 @@ func TestOAuthTOTPInterruption(t *testing.T) {
 	}
 }
 
+// TestOAuthRequestIDAndSubjectAsLocalSub: пайплайн requestID через
+// state-cookie в LoginResult.OIDCRequestID (успех и TOTP-ветка),
+// пустой OIDCRequestID у BeginOAuthFlow и SubjectAsLocalSub в
+// новом аккаунте (фейковый store честно сохраняет NewUser.Sub).
+func TestOAuthRequestIDPlumbing(t *testing.T) {
+	key := testRSAKey(t)
+	clock := &testClock{t: time.Unix(1_700_000_000, 0).UTC()}
+	prov := newFakeProvider(t, key, clock.Now)
+	prov.email = "rid-new@example.com"
+	e := oauthEnv(t, prov, clock)
+	ctx := context.Background()
+
+	// BeginOAuthFlow: пустой OIDCRequestID.
+	resPlain, _, _, err := beginAndCallback(t, e, prov, "google")
+	if err != nil {
+		t.Fatalf("plain begin/callback: %v", err)
+	}
+	if resPlain.OIDCRequestID != "" {
+		t.Errorf("BeginOAuthFlow OIDCRequestID = %q, want empty", resPlain.OIDCRequestID)
+	}
+
+	// BeginOAuthFlowForRequest: requestID доехал до результата (новый аккаунт).
+	const rid = "req-abc-123"
+	authURL, cookieVal, err := e.svc.BeginOAuthFlowForRequest(ctx, "google", rid)
+	if err != nil {
+		t.Fatalf("begin for request: %v", err)
+	}
+	if !strings.Contains(authURL, "code_challenge") {
+		t.Fatalf("auth url missing pkce: %s", authURL)
+	}
+	payload, err := e.svc.decryptState(cookieVal)
+	if err != nil {
+		t.Fatalf("decrypt state: %v", err)
+	}
+	if payload.RequestID != rid {
+		t.Fatalf("payload request id = %q, want %q", payload.RequestID, rid)
+	}
+	prov.setExpectedNonce(payload.Nonce)
+	res, err := e.svc.HandleOAuthCallback(ctx, "google", "good-code", payload.State, cookieVal)
+	if err != nil {
+		t.Fatalf("callback: %v", err)
+	}
+	if res.Status != LoginSuccess || res.OIDCRequestID != rid {
+		t.Fatalf("result: status=%v oidc_request_id=%q, want success/%q", res.Status, res.OIDCRequestID, rid)
+	}
+
+	// TOTP-ветка: linked-аккаунт с включённым TOTP — результат из finishLogin.
+	prov.email = "rid-totp@example.com"
+	e2 := oauthEnv(t, prov, clock)
+	local := e2.registerConfirmed(t, "rid-totp@example.com", "password-123")
+	secret, _ := enrollTOTP(t, e2, local.Sub)
+	clock.Advance(31 * time.Second)
+
+	authURL2, cookieVal2, err := e2.svc.BeginOAuthFlowForRequest(ctx, "google", rid)
+	if err != nil {
+		t.Fatalf("begin totp: %v", err)
+	}
+	if authURL2 == "" {
+		t.Fatal("auth url empty")
+	}
+	payload2, err := e2.svc.decryptState(cookieVal2)
+	if err != nil {
+		t.Fatalf("decrypt: %v", err)
+	}
+	prov.setExpectedNonce(payload2.Nonce)
+	res2, err := e2.svc.HandleOAuthCallback(ctx, "google", "good-code", payload2.State, cookieVal2)
+	if err != nil {
+		t.Fatalf("callback totp: %v", err)
+	}
+	if res2.Status != LoginTOTPRequired || res2.OIDCRequestID != rid {
+		t.Fatalf("totp result: status=%v oidc_request_id=%q, want totp-required/%q", res2.Status, res2.OIDCRequestID, rid)
+	}
+	code, err := totp.CodeAt(secret, totp.Timestep(clock.Now()))
+	if err != nil {
+		t.Fatalf("code at: %v", err)
+	}
+	done, err := e2.svc.CompleteTOTPLogin(ctx, res2.TOTPChallenge, code)
+	if err != nil {
+		t.Fatalf("complete: %v", err)
+	}
+	if done.Status != LoginSuccess || done.User.UserID != local.ID {
+		t.Fatalf("done: %+v", done)
+	}
+}
+
+func TestOAuthSubjectAsLocalSub(t *testing.T) {
+	key := testRSAKey(t)
+	clock := &testClock{t: time.Unix(1_700_000_000, 0).UTC()}
+	prov := newFakeProvider(t, key, clock.Now)
+	prov.email = "subflag@example.com"
+	e := oauthEnv(t, prov, clock)
+	// Включаем флаг у провайдера google (конфиг живёт в сервисе по значению).
+	pcfg := e.svc.cfg.Providers["google"]
+	pcfg.SubjectAsLocalSub = true
+	e.svc.cfg.Providers["google"] = pcfg
+
+	res, _, _, err := beginAndCallback(t, e, prov, "google")
+	if err != nil {
+		t.Fatalf("callback: %v", err)
+	}
+	if res.Status != LoginSuccess {
+		t.Fatalf("result: %+v", res)
+	}
+	stored, ok := e.fake.userByEmailDirect("subflag@example.com")
+	if !ok {
+		t.Fatal("user must be created")
+	}
+	if stored.Sub != prov.subject {
+		t.Errorf("stored sub = %q, want upstream subject %q", stored.Sub, prov.subject)
+	}
+
+	// Без флага — случайный sub, не равный upstream subject.
+	e2 := oauthEnv(t, prov, clock)
+	res2, _, _, err := beginAndCallback(t, e2, prov, "google")
+	if err != nil {
+		t.Fatalf("callback no-flag: %v", err)
+	}
+	if res2.Status != LoginSuccess {
+		t.Fatalf("result no-flag: %+v", res2)
+	}
+	stored2, ok := e2.fake.userByEmailDirect("subflag@example.com")
+	if !ok {
+		t.Fatal("user must be created (no flag)")
+	}
+	if stored2.Sub == prov.subject || stored2.Sub == "" {
+		t.Errorf("stored sub = %q, want random non-empty != upstream subject", stored2.Sub)
+	}
+}
+
+// TestOAuthMissingEmailAndNoFederatedStore регрессия: без email и без
+// привязки — ErrOAuthEmailRequired; без Federated store — ErrFederatedStoreUnavailable.
 func TestOAuthMissingEmailAndNoFederatedStore(t *testing.T) {
 	key := testRSAKey(t)
 	clock := &testClock{t: time.Unix(1_700_000_000, 0).UTC()}
