@@ -124,6 +124,7 @@ func setupSchema(dsn string) error {
 // реального postgres-store на эфемерном порту.
 type e2eEnv struct {
 	srvURL   string
+	srv      *http.Server // для рестарт-сценария: shutdown первого стека
 	client   *http.Client
 	mailer   *captureMailer
 	cookies  map[string]string
@@ -134,6 +135,23 @@ type e2eEnv struct {
 }
 
 func newE2EEnv(t *testing.T, providerFactory ...func(baseURL string) map[string]broker.OAuthProvider) *e2eEnv {
+	t.Helper()
+	var factory func(baseURL string) map[string]broker.OAuthProvider
+	if len(providerFactory) > 0 {
+		factory = providerFactory[0]
+	}
+	ln, err := tls.Listen("tcp", "127.0.0.1:0", e2eTLSConfig(t))
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	return buildE2EEnv(t, ln, "https://"+ln.Addr().String(), factory)
+}
+
+// buildE2EEnv — стек broker+oidc+web на готовом TLS-listener. Рестарт-
+// сценарий (T-B8) вызывает её повторно на ТОМ ЖЕ listener и той же БД:
+// issuer/эндпоинты совпадают, состояние — только в БД (эквивалент
+// рестарта процесса для персистентного pending auth-request).
+func buildE2EEnv(t *testing.T, ln net.Listener, baseURL string, providerFactory func(baseURL string) map[string]broker.OAuthProvider) *e2eEnv {
 	t.Helper()
 
 	kr, err := icrypto.NewKeyring(map[string][]byte{"k1": []byte("01234567890123456789012345678901")}, "k1")
@@ -150,14 +168,6 @@ func newE2EEnv(t *testing.T, providerFactory ...func(baseURL string) map[string]
 	mailer := newCaptureMailer()
 	bcfg := broker.DefaultConfig()
 
-	// Эфемерный порт: BaseURL/Issuer известны до сборки стека. zitadel
-	// требует issuer с https — генерируем самоподписанный сертификат.
-	ln, err := tls.Listen("tcp", "127.0.0.1:0", e2eTLSConfig(t))
-	if err != nil {
-		t.Fatalf("listen: %v", err)
-	}
-	baseURL := "https://" + ln.Addr().String()
-
 	bcfg.BaseURL = baseURL
 	bcfg.Mailer = mailer
 	bcfg.Users = db
@@ -171,8 +181,8 @@ func newE2EEnv(t *testing.T, providerFactory ...func(baseURL string) map[string]
 	bcfg.Keyring = kr
 	// Провайдеры федеративного входа (передаются из SSO-теста; redirect_uri
 	// строится от фактического baseURL тестового стенда).
-	if len(providerFactory) > 0 && providerFactory[0] != nil {
-		bcfg.Providers = providerFactory[0](baseURL)
+	if providerFactory != nil {
+		bcfg.Providers = providerFactory(baseURL)
 	}
 	svc, err := broker.NewAuthService(bcfg)
 	if err != nil {
@@ -214,6 +224,7 @@ func newE2EEnv(t *testing.T, providerFactory ...func(baseURL string) map[string]
 
 	env := &e2eEnv{
 		srvURL: baseURL,
+		srv:    srv,
 		client: &http.Client{
 			Transport: &http.Transport{
 				TLSClientConfig: &tls.Config{InsecureSkipVerify: true}, // самоподписанный серт тестового стенда
@@ -606,19 +617,41 @@ func assertAudIsIssuer(t *testing.T, claims map[string]any, issuer string) {
 
 // --- SSO: федеративный вход через внешний провайдер --------------------------
 
-// fakeSSOUpstream — фейковый внешний OIDC-провайдер: /authorize выдаёт код,
-// /token подписывает id_token RS256 (RS256-ключ теста), /jwks отдаёт публику.
+// fakeSSOUpstream — фейковый внешний провайдер. Режимы (T-B8):
+//   - базовый OIDC: /authorize выдаёт код, /token подписывает id_token
+//     RS256 активным ключом, /jwks отдаёт публику активного ключа;
+//   - /userinfo: Bearer-токен -> sub/email/email_verified (email может
+//     жить ТОЛЬКО здесь — emailInIDToken=false);
+//   - plain-OAuth2 (omitIDToken): /token без id_token, идентичность
+//     берётся брокером из /userinfo;
+//   - ротация JWKS: два ключа kid_A/kid_B; после rotateAfter-й выдачи
+//     токена подпись уходит на kid_B (проверяет kid-miss refetch кэша);
+//   - accessDenied: /authorize редиректит на callback с error=access_denied;
+//   - tamperSig: испорченная подпись id_token (негативный сценарий).
 type fakeSSOUpstream struct {
 	srv      *httptest.Server
-	key      *rsa.PrivateKey
-	kid      string
+	keyA     *rsa.PrivateKey
+	keyB     *rsa.PrivateKey
+	kidA     string
+	kidB     string
 	clientID string
 	redirect string // redirect_uri зарегистрированный у брокера
 
 	mu      sync.Mutex
 	subject string
-	email   string            // пусто => email в id_token не отдаётся
+	email   string            // пусто => email нигде не отдаётся
 	byCode  map[string]string // code -> nonce (captured на /authorize)
+
+	// emailInIDToken: false => email только из /userinfo (не в id_token).
+	emailInIDToken bool
+	// omitIDToken: plain-OAuth2 — /token без id_token.
+	omitIDToken bool
+	// rotateAfter > 0: выдачи с № rotateAfter+1 подписываются kid_B.
+	rotateAfter  int
+	tokensIssued int
+	jwksFetches  int
+	// accessDenied: /authorize отвечает error=access_denied.
+	accessDenied bool
 
 	// tamperSig: инвертировать байты третьего сегмента id_token (подпись),
 	// чтобы callback брокера получил подписанный кем-то другим токен.
@@ -629,19 +662,27 @@ const ssoUpstreamSub = "upstream-sub-42"
 
 func newFakeSSOUpstream(t *testing.T) *fakeSSOUpstream {
 	t.Helper()
-	key, err := rsa.GenerateKey(rand.Reader, 2048)
+	keyA, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatalf("rsa key: %v", err)
+	}
+	keyB, err := rsa.GenerateKey(rand.Reader, 2048)
 	if err != nil {
 		t.Fatalf("rsa key: %v", err)
 	}
 	p := &fakeSSOUpstream{
-		key: key, kid: "sso-test-kid", clientID: "sso-upstream-client",
-		subject: ssoUpstreamSub, email: "sso-user@example.com",
-		byCode: map[string]string{},
+		keyA: keyA, keyB: keyB,
+		kidA: "sso-test-kid", kidB: "sso-test-kid-b",
+		clientID: "sso-upstream-client",
+		subject:  ssoUpstreamSub, email: "sso-user@example.com",
+		emailInIDToken: true,
+		byCode:         map[string]string{},
 	}
 	mux := http.NewServeMux()
 	mux.HandleFunc("/authorize", p.handleAuthorize)
 	mux.HandleFunc("/token", p.handleToken)
 	mux.HandleFunc("/jwks", p.handleJWKS)
+	mux.HandleFunc("/userinfo", p.handleUserinfo)
 	p.srv = httptest.NewServer(mux)
 	t.Cleanup(p.srv.Close)
 	return p
@@ -649,7 +690,7 @@ func newFakeSSOUpstream(t *testing.T) *fakeSSOUpstream {
 
 // handleAuthorize: код выдаётся сразу (согласие не моделируем), nonce
 // запоминается по code (token-обмен не передаёт state), браузер уходит
-// на redirect_uri брокера.
+// на redirect_uri брокера. accessDenied => отказ вместо кода.
 func (p *fakeSSOUpstream) handleAuthorize(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
 	state := q.Get("state")
@@ -657,16 +698,30 @@ func (p *fakeSSOUpstream) handleAuthorize(w http.ResponseWriter, r *http.Request
 		http.Error(w, "no state", http.StatusBadRequest)
 		return
 	}
-	code := "good-upstream-code"
-	p.mu.Lock()
-	p.byCode[code] = q.Get("nonce")
-	p.mu.Unlock()
 	u, _ := url.Parse(p.redirect)
 	uq := u.Query()
-	uq.Set("code", code)
 	uq.Set("state", state)
+	p.mu.Lock()
+	denied := p.accessDenied
+	if !denied {
+		code := "good-upstream-code"
+		p.byCode[code] = q.Get("nonce")
+		uq.Set("code", code)
+	} else {
+		uq.Set("error", "access_denied")
+		uq.Set("error_description", "user denied")
+	}
+	p.mu.Unlock()
 	u.RawQuery = uq.Encode()
 	http.Redirect(w, r, u.String(), http.StatusFound)
+}
+
+// activeKey — ключ подписи текущей выдачи (ротация после rotateAfter).
+func (p *fakeSSOUpstream) activeKey() (*rsa.PrivateKey, string) {
+	if p.rotateAfter > 0 && p.tokensIssued >= p.rotateAfter {
+		return p.keyB, p.kidB
+	}
+	return p.keyA, p.kidA
 }
 
 func (p *fakeSSOUpstream) handleToken(w http.ResponseWriter, r *http.Request) {
@@ -680,46 +735,80 @@ func (p *fakeSSOUpstream) handleToken(w http.ResponseWriter, r *http.Request) {
 	}
 	p.mu.Lock()
 	nonce := p.byCode[r.Form.Get("code")]
-	subject, email, tamper := p.subject, p.email, p.tamperSig
+	subject, email := p.subject, p.email
+	emailInIDToken, omitIDToken := p.emailInIDToken, p.omitIDToken
+	tamper := p.tamperSig
+	key, kid := p.activeKey()
+	p.tokensIssued++
 	p.mu.Unlock()
 	now := time.Now()
-	header := map[string]any{"alg": "RS256", "typ": "JWT", "kid": p.kid}
-	claims := map[string]any{
-		"iss": p.srv.URL, "aud": p.clientID, "sub": subject,
-		"nonce": nonce, "exp": now.Add(5 * time.Minute).Unix(), "iat": now.Unix(),
+	resp := map[string]any{
+		"access_token": "upstream-access", "token_type": "Bearer",
+		"expires_in": 3600,
 	}
-	if email != "" {
-		claims["email"] = email
-		claims["email_verified"] = true
-	}
-	idToken, err := signRS256(p.key, header, claims)
-	if err != nil {
-		http.Error(w, "sign failed", http.StatusInternalServerError)
-		return
-	}
-	if tamper {
-		// Портим подпись: переворачиваем байты третьего сегмента (base64
-		// остаётся валидным, но подпись больше не сходится с JWKS).
-		parts := strings.Split(idToken, ".")
-		sig := []byte(parts[2])
-		for i := range sig {
-			sig[i] ^= 0xFF
+	if !omitIDToken {
+		header := map[string]any{"alg": "RS256", "typ": "JWT", "kid": kid}
+		claims := map[string]any{
+			"iss": p.srv.URL, "aud": p.clientID, "sub": subject,
+			"nonce": nonce, "exp": now.Add(5 * time.Minute).Unix(), "iat": now.Unix(),
 		}
-		idToken = parts[0] + "." + parts[1] + "." + string(sig)
+		if email != "" && emailInIDToken {
+			claims["email"] = email
+			claims["email_verified"] = true
+		}
+		idToken, err := signRS256(key, header, claims)
+		if err != nil {
+			http.Error(w, "sign failed", http.StatusInternalServerError)
+			return
+		}
+		if tamper {
+			// Портим подпись: переворачиваем байты третьего сегмента (base64
+			// остаётся валидным, но подпись больше не сходится с JWKS).
+			parts := strings.Split(idToken, ".")
+			sig := []byte(parts[2])
+			for i := range sig {
+				sig[i] ^= 0xFF
+			}
+			idToken = parts[0] + "." + parts[1] + "." + string(sig)
+		}
+		resp["id_token"] = idToken
 	}
 	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(resp)
+}
+
+// handleUserinfo: идентичность по Bearer-токену (режим /userinfo и
+// plain-OAuth2); sub сверяется брокером с id_token, email дозаполняется.
+func (p *fakeSSOUpstream) handleUserinfo(w http.ResponseWriter, r *http.Request) {
+	auth := r.Header.Get("Authorization")
+	if !strings.HasPrefix(auth, "Bearer ") || strings.TrimPrefix(auth, "Bearer ") == "" {
+		http.Error(w, "no bearer", http.StatusUnauthorized)
+		return
+	}
+	p.mu.Lock()
+	subject, email := p.subject, p.email
+	p.mu.Unlock()
+	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(map[string]any{
-		"access_token": "upstream-access", "token_type": "Bearer",
-		"expires_in": 3600, "id_token": idToken,
+		"sub": subject, "email": email, "email_verified": email != "",
 	})
 }
 
 func (p *fakeSSOUpstream) handleJWKS(w http.ResponseWriter, _ *http.Request) {
-	pub := p.key.Public().(*rsa.PublicKey)
+	p.mu.Lock()
+	_, kid := p.activeKey()
+	p.jwksFetches++
+	p.mu.Unlock()
+	var pub *rsa.PublicKey
+	if kid == p.kidB {
+		pub = p.keyB.Public().(*rsa.PublicKey)
+	} else {
+		pub = p.keyA.Public().(*rsa.PublicKey)
+	}
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(map[string]any{
 		"keys": []map[string]any{{
-			"kty": "RSA", "kid": p.kid, "use": "sig", "alg": "RS256",
+			"kty": "RSA", "kid": kid, "use": "sig", "alg": "RS256",
 			"n": b64u(pub.N.Bytes()), "e": b64u(big.NewInt(int64(pub.E)).Bytes()),
 		}},
 	})
