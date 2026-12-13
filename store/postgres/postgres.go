@@ -178,7 +178,8 @@ func withTimeout(ctx context.Context) (context.Context, context.CancelFunc) {
 }
 
 // mapErr переводит ошибки драйвера в доменные sentinel-ошибки store;
-// наружу тексты PostgreSQL не утекают.
+// наружу тексты PostgreSQL не утекают: всё, что не распознано, —
+// ErrInternal без деталей (код/констрейнт/сообщение PgError недоступны).
 func mapErr(err error) error {
 	if err == nil {
 		return nil
@@ -190,5 +191,5 @@ func mapErr(err error) error {
 			return store.ErrEmailExists
 		}
 	}
-	return err
+	return fmt.Errorf("store: internal error: %w", store.ErrInternal)
 }

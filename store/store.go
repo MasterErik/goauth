@@ -29,6 +29,9 @@ var (
 	// ErrConflict — конфликт уникальности, не сводимый к дублю email
 	// (например, федеративная линковка пары к другому пользователю).
 	ErrConflict = errors.New("store: conflicting state")
+	// ErrInternal — нераспознанная ошибка драйвера/БД; наружу отдаётся
+	// без деталей (код/констрейнт/текст PostgreSQL не утекают).
+	ErrInternal = errors.New("store: internal error")
 )
 
 // HashToken — детерминированное хэширование непрозрачных токенов/кодов
