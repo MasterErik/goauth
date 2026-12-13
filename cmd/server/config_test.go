@@ -1,9 +1,10 @@
 // Тесты loadConfig: обязательные переменные, дефолты, форматы master-key,
-// невалидные значения (fail-fast).
+// невалидные значения (fail-fast), upstream OAuth-провайдеры из env.
 package main
 
 import (
 	"encoding/base64"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -136,5 +137,129 @@ func TestDecodeMasterKeyBase64(t *testing.T) {
 	}
 	if _, err := decodeMasterKey("zz"); err == nil {
 		t.Fatalf("expected error")
+	}
+}
+
+func TestProviderIDPrefix(t *testing.T) {
+	cases := []struct{ in, want string }{
+		{"google", "GOOGLE"},
+		{"Google", "GOOGLE"},
+		{"yandex-ru", "YANDEX_RU"},
+		{"my.id2", "MY_ID2"},
+		{"a  b", "A__B"}, // каждый не-алфанумерный символ -> '_'
+		{"", ""},
+	}
+	for _, tc := range cases {
+		if got := providerIDPrefix(tc.in); got != tc.want {
+			t.Fatalf("providerIDPrefix(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+}
+
+func TestLoadConfigOAuthProviders(t *testing.T) {
+	env := validEnv()
+	env["OAUTH_PROVIDER_IDS"] = "google, yandex-ru"
+	env["OAUTH_GOOGLE_CLIENT_ID"] = "g-client"
+	env["OAUTH_GOOGLE_ISSUER"] = "https://accounts.google.com"
+	env["OAUTH_GOOGLE_AUTH_URL"] = "https://accounts.google.com/o/oauth2/v2/auth"
+	env["OAUTH_GOOGLE_TOKEN_URL"] = "https://oauth2.googleapis.com/token"
+	env["OAUTH_GOOGLE_TRUST_EMAIL_FOR_LINKING"] = "true"
+	env["OAUTH_GOOGLE_SUBJECT_AS_SUB"] = "true"
+	env["OAUTH_YANDEX_RU_CLIENT_ID"] = "y-client"
+	env["OAUTH_YANDEX_RU_CLIENT_SECRET"] = "y-secret"
+	env["OAUTH_YANDEX_RU_AUTH_URL"] = "https://oauth.yandex.ru/authorize"
+	env["OAUTH_YANDEX_RU_TOKEN_URL"] = "https://oauth.yandex.ru/token"
+	env["OAUTH_YANDEX_RU_JWKS_URL"] = "https://oauth.yandex.ru/jwks"
+	env["OAUTH_YANDEX_RU_USERINFO_URL"] = "https://login.yandex.ru/info"
+	env["OAUTH_YANDEX_RU_SCOPES"] = "login:email,login:info"
+	env["OAUTH_YANDEX_RU_REDIRECT_URL"] = "https://auth.example.com/oauth/yandex-ru/cb"
+	cfg, err := loadConfig(envMap(env))
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if len(cfg.OAuthProviders) != 2 {
+		t.Fatalf("providers = %d, want 2", len(cfg.OAuthProviders))
+	}
+	g := cfg.OAuthProviders[0]
+	if g.ID != "google" || g.ClientID != "g-client" || g.ClientSecret != "" {
+		t.Fatalf("google basic = %+v", g)
+	}
+	if g.Issuer != "https://accounts.google.com" || !g.OIDC {
+		t.Fatalf("google oidc = %+v", g)
+	}
+	if g.JWKSURL != "" || g.UserInfoURL != "" {
+		t.Fatalf("google urls = %q/%q", g.JWKSURL, g.UserInfoURL)
+	}
+	if !reflect.DeepEqual(g.Scopes, []string{"openid", "profile", "email"}) {
+		t.Fatalf("google scopes = %v", g.Scopes)
+	}
+	if g.RedirectURL != "https://auth.example.com/oauth/google/callback" {
+		t.Fatalf("google redirect = %q", g.RedirectURL)
+	}
+	if !g.TrustEmailForLinking || !g.SubjectAsSub {
+		t.Fatalf("google flags = %+v", g)
+	}
+	y := cfg.OAuthProviders[1]
+	if y.ID != "yandex-ru" || y.ClientID != "y-client" || y.ClientSecret != "y-secret" {
+		t.Fatalf("yandex basic = %+v", y)
+	}
+	if y.OIDC {
+		t.Fatalf("yandex oidc without issuer = true")
+	}
+	if !reflect.DeepEqual(y.Scopes, []string{"login:email", "login:info"}) {
+		t.Fatalf("yandex scopes = %v", y.Scopes)
+	}
+	if y.RedirectURL != "https://auth.example.com/oauth/yandex-ru/cb" {
+		t.Fatalf("yandex redirect = %q", y.RedirectURL)
+	}
+	if y.JWKSURL != "https://oauth.yandex.ru/jwks" || y.UserInfoURL != "https://login.yandex.ru/info" {
+		t.Fatalf("yandex urls = %q/%q", y.JWKSURL, y.UserInfoURL)
+	}
+}
+
+func TestLoadConfigOAuthFailFast(t *testing.T) {
+	cases := []struct {
+		name string
+		set  func(map[string]string)
+		want string
+	}{
+		{"missing client id", func(e map[string]string) { delete(e, "OAUTH_GOOGLE_CLIENT_ID") }, "OAUTH_GOOGLE_CLIENT_ID"},
+		{"missing auth url", func(e map[string]string) { delete(e, "OAUTH_GOOGLE_AUTH_URL") }, "OAUTH_GOOGLE_AUTH_URL"},
+		{"missing token url", func(e map[string]string) { delete(e, "OAUTH_GOOGLE_TOKEN_URL") }, "OAUTH_GOOGLE_TOKEN_URL"},
+		{"broken bool", func(e map[string]string) { e["OAUTH_GOOGLE_TRUST_EMAIL_FOR_LINKING"] = "maybe" }, "OAUTH_GOOGLE_TRUST_EMAIL_FOR_LINKING"},
+		{"broken second provider", func(e map[string]string) { delete(e, "OAUTH_YANDEX_RU_TOKEN_URL") }, "OAUTH_YANDEX_RU_TOKEN_URL"},
+	}
+	base := func(e map[string]string) {
+		e["OAUTH_PROVIDER_IDS"] = "google,yandex-ru"
+		e["OAUTH_GOOGLE_CLIENT_ID"] = "g"
+		e["OAUTH_GOOGLE_AUTH_URL"] = "https://g/auth"
+		e["OAUTH_GOOGLE_TOKEN_URL"] = "https://g/token"
+		e["OAUTH_YANDEX_RU_CLIENT_ID"] = "y"
+		e["OAUTH_YANDEX_RU_AUTH_URL"] = "https://y/auth"
+		e["OAUTH_YANDEX_RU_TOKEN_URL"] = "https://y/token"
+	}
+	for _, tc := range cases {
+		env := validEnv()
+		base(env)
+		tc.set(env)
+		_, err := loadConfig(envMap(env))
+		if err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Fatalf("%s: err = %v", tc.name, err)
+		}
+	}
+}
+
+func TestLoadConfigOAuthAggregateErrors(t *testing.T) {
+	env := validEnv()
+	env["OAUTH_PROVIDER_IDS"] = "google"
+	env["OAUTH_GOOGLE_TRUST_EMAIL_FOR_LINKING"] = "notabool"
+	_, err := loadConfig(envMap(env))
+	if err == nil {
+		t.Fatalf("expected aggregated error")
+	}
+	for _, want := range []string{"OAUTH_GOOGLE_CLIENT_ID", "OAUTH_GOOGLE_AUTH_URL", "OAUTH_GOOGLE_TOKEN_URL", "OAUTH_GOOGLE_TRUST_EMAIL_FOR_LINKING"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Fatalf("error missing %s: %v", want, err)
+		}
 	}
 }
