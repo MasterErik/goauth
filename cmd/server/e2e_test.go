@@ -248,6 +248,8 @@ func newE2EEnv(t *testing.T, providerFactory ...func(baseURL string) map[string]
 		}
 		env.endp[key] = u.Path
 	}
+	// JWKS: маршрут fake upstream ("/jwks"), zitadel не отдаёт jwks_uri в discovery.
+	env.endp["jwks"] = "/jwks"
 	return env
 }
 
