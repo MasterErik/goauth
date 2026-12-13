@@ -93,6 +93,28 @@ func run() error {
 	bcfg.RefreshTTL = cfg.RefreshTTL
 	bcfg.RefreshGrace = cfg.RefreshGrace
 	bcfg.TOTPIssuer = cfg.TOTPIssuer
+	// Upstream OAuth-провайдеры из env: явные URL, без discovery.
+	// Пустой список сохраняет текущее поведение без провайдеров.
+	var oauthIDs []string
+	if len(cfg.OAuthProviders) > 0 {
+		bcfg.Providers = make(map[string]broker.OAuthProvider, len(cfg.OAuthProviders))
+		for _, p := range cfg.OAuthProviders {
+			bcfg.Providers[p.ID] = broker.OAuthProvider{
+				ClientID:             p.ClientID,
+				ClientSecret:         p.ClientSecret,
+				RedirectURL:          p.RedirectURL,
+				AuthURL:              p.AuthURL,
+				TokenURL:             p.TokenURL,
+				Issuer:               p.Issuer,
+				UserInfoURL:          p.UserInfoURL,
+				JWKSURL:              p.JWKSURL,
+				Scopes:               p.Scopes,
+				OIDC:                 p.OIDC,
+				TrustEmailForLinking: p.TrustEmailForLinking,
+			}
+			oauthIDs = append(oauthIDs, p.ID)
+		}
+	}
 	svc, err := broker.NewAuthService(bcfg)
 	if err != nil {
 		return fmt.Errorf("broker: %w", err)
@@ -125,6 +147,7 @@ func run() error {
 		BaseURL:        cfg.BaseURL,
 		SessionIdleTTL: cfg.SessionIdleTTL,
 		TrustedProxies: cfg.TrustedProxies,
+		OAuthProviders: oauthIDs,
 	})
 	if err != nil {
 		return fmt.Errorf("web server: %w", err)

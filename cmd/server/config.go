@@ -42,6 +42,26 @@ type Config struct {
 	WriteTimeout      time.Duration
 	IdleTimeout       time.Duration
 	ShutdownTimeout   time.Duration
+
+	OAuthProviders []OAuthProviderConfig // порядок из OAUTH_PROVIDER_IDS
+}
+
+// OAuthProviderConfig — провайдер внешнего входа из env-переменных с
+// префиксом OAUTH_<ID>_ (например OAUTH_GOOGLE_CLIENT_ID для id google).
+type OAuthProviderConfig struct {
+	ID                   string
+	ClientID             string
+	ClientSecret         string // опционально: публичный клиент, PKCE S256
+	Issuer               string // непустой => OIDC
+	AuthURL              string
+	TokenURL             string
+	JWKSURL              string // пусто => broker выводит из Issuer
+	UserInfoURL          string
+	RedirectURL          string // пусто => BaseURL + /oauth/<id>/callback
+	Scopes               []string
+	OIDC                 bool
+	TrustEmailForLinking bool
+	SubjectAsSub         bool
 }
 
 // Дефолты (prelude): access 15м, refresh 30д, grace 10с, сессия
@@ -146,7 +166,110 @@ func loadConfig(getenv func(string) string) (Config, error) {
 	cfg.IdleTimeout = durationEnv(ec, getenv, "HTTP_IDLE_TIMEOUT", 2*time.Minute)
 	cfg.ShutdownTimeout = durationEnv(ec, getenv, "HTTP_SHUTDOWN_TIMEOUT", 10*time.Second)
 
+	cfg.OAuthProviders = oauthProvidersEnv(ec, getenv, cfg.BaseURL)
+
 	return cfg, ec.orNil()
+}
+
+// providerIDPrefix — детерминированное преобразование id провайдера в
+// префикс env-переменных: заглавные буквы, не-алфанумерные символы — '_'.
+func providerIDPrefix(id string) string {
+	return strings.Map(func(r rune) rune {
+		switch {
+		case r >= '0' && r <= '9', r >= 'A' && r <= 'Z':
+			return r
+		case r >= 'a' && r <= 'z':
+			return r - 32
+		default:
+			return '_'
+		}
+	}, id)
+}
+
+// oauthProvidersEnv читает OAUTH_PROVIDER_IDS и prefixed-переменные
+// OAUTH_<PREFIX>_<SUFFIX>; все ошибки собираются в errConfig.
+func oauthProvidersEnv(ec *errConfig, getenv func(string) string, baseURL string) []OAuthProviderConfig {
+	raw := strings.TrimSpace(getenv("OAUTH_PROVIDER_IDS"))
+	if raw == "" {
+		return nil
+	}
+	var seen map[string]bool
+	var providers []OAuthProviderConfig
+	for _, id := range strings.Split(raw, ",") {
+		id = strings.TrimSpace(id)
+		if id == "" {
+			ec.addf("OAUTH_PROVIDER_IDS: empty provider id in list")
+			continue
+		}
+		if seen[id] {
+			ec.addf("OAUTH_PROVIDER_IDS: duplicate provider id %q", id)
+			continue
+		}
+		if seen == nil {
+			seen = map[string]bool{}
+		}
+		seen[id] = true
+		providers = append(providers, oauthProviderEnv(ec, getenv, baseURL, id))
+	}
+	return providers
+}
+
+// oauthProviderEnv читает переменные одного провайдера. CLIENT_ID,
+// AUTH_URL и TOKEN_URL обязательны; недостающие собираются в одну
+// агрегированную ошибку.
+func oauthProviderEnv(ec *errConfig, getenv func(string) string, baseURL, id string) OAuthProviderConfig {
+	prefix := "OAUTH_" + providerIDPrefix(id) + "_"
+	env := func(suffix string) string { return strings.TrimSpace(getenv(prefix + suffix)) }
+
+	p := OAuthProviderConfig{ID: id}
+	p.ClientID = env("CLIENT_ID")
+	p.ClientSecret = env("CLIENT_SECRET")
+	p.Issuer = env("ISSUER")
+	p.AuthURL = env("AUTH_URL")
+	p.TokenURL = env("TOKEN_URL")
+	p.JWKSURL = env("JWKS_URL")
+	p.UserInfoURL = env("USERINFO_URL")
+	p.RedirectURL = env("REDIRECT_URL")
+	if p.RedirectURL == "" {
+		p.RedirectURL = strings.TrimRight(baseURL, "/") + "/oauth/" + id + "/callback"
+	}
+	if raw := env("SCOPES"); raw != "" {
+		for _, s := range strings.Split(raw, ",") {
+			if s = strings.TrimSpace(s); s != "" {
+				p.Scopes = append(p.Scopes, s)
+			}
+		}
+	} else {
+		p.Scopes = []string{"openid", "profile", "email"}
+	}
+	p.OIDC = boolEnv(ec, getenv, prefix+"OIDC", p.Issuer != "")
+	p.TrustEmailForLinking = boolEnv(ec, getenv, prefix+"TRUST_EMAIL_FOR_LINKING", false)
+	p.SubjectAsSub = boolEnv(ec, getenv, prefix+"SUBJECT_AS_SUB", false)
+
+	if p.ClientID == "" {
+		ec.addf("%sCLIENT_ID is required", prefix)
+	}
+	if p.AuthURL == "" {
+		ec.addf("%sAUTH_URL is required", prefix)
+	}
+	if p.TokenURL == "" {
+		ec.addf("%sTOKEN_URL is required", prefix)
+	}
+	return p
+}
+
+// boolEnv читает опциональную bool-переменную.
+func boolEnv(ec *errConfig, getenv func(string) string, name string, def bool) bool {
+	raw := strings.TrimSpace(getenv(name))
+	if raw == "" {
+		return def
+	}
+	b, err := strconv.ParseBool(raw)
+	if err != nil {
+		ec.addf("%s: must be a boolean (got %q)", name, raw)
+		return def
+	}
+	return b
 }
 
 // decodeMasterKey принимает hex (64 символа = 32 байта) или base64.
