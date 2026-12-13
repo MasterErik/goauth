@@ -37,19 +37,12 @@ func (c *cleanupCounter) count() int {
 
 func newCleanupTestStorage(t *testing.T, cleaner *cleanupCounter, now func() time.Time) *Storage {
 	t.Helper()
-	return &Storage{
-		cfg: normalizedConfig{
-			cfg:        Config{Runtime: cleaner},
-			now:        now,
-			authReqTTL: 10 * time.Minute,
-			audience:   "test-aud",
-		},
-		pending:     map[string]*authRequestState{},
-		codes:       map[string]string{},
-		usedCodes:   map[string]usedCode{},
-		refreshMeta: map[string]*refreshMeta{},
-		accessMeta:  map[string]*accessMeta{},
-	}
+	return newStorage(normalizedConfig{
+		cfg:        Config{Runtime: cleaner},
+		now:        now,
+		authReqTTL: 10 * time.Minute,
+		audience:   "test-aud",
+	})
 }
 
 func validAuthRequest() *oidc.AuthRequest {

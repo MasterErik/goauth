@@ -23,6 +23,31 @@
 //     из CreateAccessAndRefreshTokens, как задумано формой этапа 4.
 //   - access-токены существуют только как JWT (RS256); jti→scopes/
 //     client мета (память + БД) нужна userinfo/introspection/revoke.
+//
+// Разделение состояния (T-A6, решение владельца D3=β): Storage агрегирует
+// под-хранилища, каждое со СВОИМ sync.Mutex:
+//
+//   - authReqStore (authrequest.go)  — pending + codes под одним mutex:
+//     удаление pending вместе с её кодом атомарно, чистка codes
+//     консистентна с pending;
+//   - usedCodeStore (runtime.go)      — tombstones погашенных кодов;
+//   - refreshMetaStore (tokens.go)    — мета refresh-токенов;
+//   - accessMetaStore (tokens.go)     — мета access-токенов (jti).
+//
+// Таблица lock-ordering: общего s.mu НЕТ. Единственное правило — mutex
+// одновременно держится максимум ОДНОГО под-хранилища; любая операция,
+// работающая с несколькими картами (CreateAuthRequest,
+// CreateAccessAndRefreshTokens, AuthRequestByCode, DeleteAuthRequest,
+// TerminateSession, revokeFamily), захватывает mutex'ы под-хранилищ
+// строго ПОСЛЕДОВАТЕЛЬНО, отпуская предыдущий до захвата следующего.
+// Порядок захвата (когда она всё же нужна последовательность освобождения):
+// authReqs → usedCodes → refreshMeta → accessMeta; вложенных захватов нет,
+// поэтому инверсия порядка невозможна. Инвариант «одна операция — одна
+// критическая секция» сохранён там, где он был: погашение auth-кода
+// атомарно в БД (ConsumeAuthCode), done+persist — persist вне st.mu
+// (инвариант T-B1), lookupPending — память → БД → повторный insert
+// под локом authReqStore. Инвариант пары pending+codes (DeleteAuthRequest,
+// purge codes) остаётся под общим mutex authReqStore.
 package oidc
 
 import (
@@ -62,16 +87,25 @@ const usedCodeTombstoneTTL = 10 * time.Minute
 type Storage struct {
 	cfg normalizedConfig
 
-	mu          sync.Mutex
-	pending     map[string]*authRequestState
-	codes       map[string]string // hex(codeHash) -> requestID
-	usedCodes   map[string]usedCode
-	refreshMeta map[string]*refreshMeta // hex(tokenHash) -> meta
-	accessMeta  map[string]*accessMeta  // jti -> meta
+	authReqs  *authReqStore
+	usedCodes *usedCodeStore
+	refresh   *refreshMetaStore
+	access    *accessMetaStore
 
 	// cleanupLastUnix — atomic time-gate последнего CleanupRuntimeStates
-	// (unix-секунды); без mutex поверх s.mu и без тикеров.
+	// (unix-секунды); без mutex и без тикеров.
 	cleanupLastUnix atomic.Int64
+}
+
+// newStorage собирает Storage с инициализированными под-хранилищами.
+func newStorage(nc normalizedConfig) *Storage {
+	return &Storage{
+		cfg:       nc,
+		authReqs:  newAuthReqStore(),
+		usedCodes: newUsedCodeStore(),
+		refresh:   newRefreshMetaStore(),
+		access:    newAccessMetaStore(),
+	}
 }
 
 // runtimeCleanupInterval — минимальный интервал между вызовами
@@ -409,67 +443,23 @@ func (s *Storage) hydrateAuthRequest(ctx context.Context, id string) (*authReque
 	}, nil
 }
 
-// purgeExpiredLocked лениво чистит истёкшие записи памяти (без тикеров:
-// вызывается из горячих путей с низкой частотой). s.mu должен быть взят.
-func (s *Storage) purgeExpiredLocked(now time.Time) {
-	for id, st := range s.pending {
-		if now.After(st.createdAt.Add(s.cfg.authReqTTL)) {
-			delete(s.pending, id)
-		}
-	}
-	for h, id := range s.codes {
-		if _, ok := s.pending[id]; !ok {
-			delete(s.codes, h)
-		}
-	}
-	for h, u := range s.usedCodes {
-		if now.After(u.expiresAt) {
-			delete(s.usedCodes, h)
-		}
-	}
-	for h, m := range s.refreshMeta {
-		if now.After(m.expiresAt) {
-			delete(s.refreshMeta, h)
-		}
-	}
-	for id, m := range s.accessMeta {
-		if now.After(m.expiresAt) {
-			delete(s.accessMeta, id)
-		}
-	}
-}
-
-func (s *Storage) purgeRefreshMetaFamilyLocked(familyID string) {
-	for h, m := range s.refreshMeta {
-		if m.familyID == familyID {
-			delete(s.refreshMeta, h)
-		}
-	}
-}
-
-// lookupPendingLocked ищет pending только в памяти. s.mu взят.
-func (s *Storage) lookupPendingLocked(id string) (*authRequestState, error) {
-	st, ok := s.pending[id]
-	if !ok {
-		return nil, ErrRequestNotFound
-	}
-	if s.cfg.now().After(st.createdAt.Add(s.cfg.authReqTTL)) {
-		delete(s.pending, id)
-		return nil, ErrRequestNotFound
-	}
-	return st, nil
+// purgeExpired лениво чистит истёкшие записи памяти во всех под-хранилищах
+// (без тикеров: вызывается из горячих путей с низкой частотой). Мutex'ы
+// под-хранилищ берутся строго последовательно, без вложенности.
+func (s *Storage) purgeExpired(now time.Time) {
+	s.authReqs.purgeExpired(now, s.cfg.authReqTTL)
+	s.usedCodes.purgeExpired(now)
+	s.refresh.purgeExpired(now)
+	s.access.purgeExpired(now)
 }
 
 // lookupPending — память, затем (при заданном Runtime) БД с кэшированием
-// в память. Вызывается вне s.mu.
+// в память. Mutex authReqStore не удерживается во время обращения к БД.
 func (s *Storage) lookupPending(ctx context.Context, id string) (*authRequestState, error) {
-	s.mu.Lock()
-	st, err := s.lookupPendingLocked(id)
+	st, err := s.authReqs.lookup(id, s.cfg.now(), s.cfg.authReqTTL)
 	if err == nil {
-		s.mu.Unlock()
 		return st, nil
 	}
-	s.mu.Unlock()
 	if s.runtime() == nil {
 		return nil, err
 	}
@@ -477,22 +467,13 @@ func (s *Storage) lookupPending(ctx context.Context, id string) (*authRequestSta
 	if err != nil {
 		return nil, err
 	}
-	s.mu.Lock()
-	if cur, ok := s.pending[id]; ok {
-		s.mu.Unlock()
-		return cur, nil
-	}
-	s.pending[id] = st
-	s.mu.Unlock()
-	return st, nil
+	return s.authReqs.putIfAbsent(st), nil
 }
 
 // --- refresh/access-мета: write-through/read-through память+БД ----------------
 
 func (s *Storage) putRefreshMeta(ctx context.Context, h string, m *refreshMeta) error {
-	s.mu.Lock()
-	s.refreshMeta[h] = m
-	s.mu.Unlock()
+	s.refresh.put(h, m)
 	rt := s.runtime()
 	if rt == nil {
 		return nil
@@ -515,10 +496,7 @@ func (s *Storage) putRefreshMeta(ctx context.Context, h string, m *refreshMeta) 
 }
 
 func (s *Storage) getRefreshMeta(ctx context.Context, h string) *refreshMeta {
-	s.mu.Lock()
-	m, ok := s.refreshMeta[h]
-	s.mu.Unlock()
-	if ok {
+	if m, ok := s.refresh.get(h); ok {
 		return m
 	}
 	rt := s.runtime()
@@ -533,34 +511,23 @@ func (s *Storage) getRefreshMeta(ctx context.Context, h string) *refreshMeta {
 	if err := json.Unmarshal(rs.Payload, &p); err != nil {
 		return nil
 	}
-	m = &refreshMeta{
+	m := &refreshMeta{
 		subject: p.Subject, clientID: p.ClientID, familyID: p.FamilyID,
 		scopes: p.Scopes, audience: p.Audience, amr: p.AMR,
 		authTime: p.AuthTime, expiresAt: p.ExpiresAt,
 	}
-	s.mu.Lock()
-	if cur, ok := s.refreshMeta[h]; ok {
-		s.mu.Unlock()
-		return cur
-	}
-	s.refreshMeta[h] = m
-	s.mu.Unlock()
-	return m
+	return s.refresh.putIfAbsent(h, m)
 }
 
 func (s *Storage) deleteRefreshMeta(ctx context.Context, h string) {
-	s.mu.Lock()
-	delete(s.refreshMeta, h)
-	s.mu.Unlock()
+	s.refresh.delete(h)
 	if rt := s.runtime(); rt != nil {
 		_ = rt.DeleteRuntimeState(ctx, store.RuntimeRefreshMeta, h)
 	}
 }
 
 func (s *Storage) putAccessMeta(ctx context.Context, jti string, m *accessMeta) error {
-	s.mu.Lock()
-	s.accessMeta[jti] = m
-	s.mu.Unlock()
+	s.access.put(jti, m)
 	rt := s.runtime()
 	if rt == nil {
 		return nil
@@ -582,10 +549,7 @@ func (s *Storage) putAccessMeta(ctx context.Context, jti string, m *accessMeta) 
 }
 
 func (s *Storage) getAccessMeta(ctx context.Context, jti string) *accessMeta {
-	s.mu.Lock()
-	m, ok := s.accessMeta[jti]
-	s.mu.Unlock()
-	if ok {
+	if m, ok := s.access.get(jti); ok {
 		return m
 	}
 	rt := s.runtime()
@@ -600,24 +564,15 @@ func (s *Storage) getAccessMeta(ctx context.Context, jti string) *accessMeta {
 	if err := json.Unmarshal(rs.Payload, &p); err != nil {
 		return nil
 	}
-	m = &accessMeta{
+	m := &accessMeta{
 		subject: p.Subject, clientID: p.ClientID, scopes: p.Scopes,
 		audience: p.Audience, expiresAt: p.ExpiresAt,
 	}
-	s.mu.Lock()
-	if cur, ok := s.accessMeta[jti]; ok {
-		s.mu.Unlock()
-		return cur
-	}
-	s.accessMeta[jti] = m
-	s.mu.Unlock()
-	return m
+	return s.access.putIfAbsent(jti, m)
 }
 
 func (s *Storage) deleteAccessMeta(ctx context.Context, jti string) {
-	s.mu.Lock()
-	delete(s.accessMeta, jti)
-	s.mu.Unlock()
+	s.access.delete(jti)
 	if rt := s.runtime(); rt != nil {
 		_ = rt.DeleteRuntimeState(ctx, store.RuntimeAccessMeta, jti)
 	}
@@ -625,10 +580,7 @@ func (s *Storage) deleteAccessMeta(ctx context.Context, jti string) {
 
 // lookupUsedCode — tombstone погашенного кода (память, затем БД).
 func (s *Storage) lookupUsedCode(ctx context.Context, h string) *usedCode {
-	s.mu.Lock()
-	u, ok := s.usedCodes[h]
-	s.mu.Unlock()
-	if ok {
+	if u, ok := s.usedCodes.get(h); ok {
 		return &u
 	}
 	rt := s.runtime()
@@ -643,18 +595,14 @@ func (s *Storage) lookupUsedCode(ctx context.Context, h string) *usedCode {
 	if err := json.Unmarshal(rs.Payload, &p); err != nil {
 		return nil
 	}
-	u = usedCode{familyID: p.FamilyID, subject: p.Subject, expiresAt: rs.ExpiresAt}
-	s.mu.Lock()
-	s.usedCodes[h] = u
-	s.mu.Unlock()
+	u := usedCode{familyID: p.FamilyID, subject: p.Subject, expiresAt: rs.ExpiresAt}
+	s.usedCodes.put(h, u)
 	return &u
 }
 
 func (s *Storage) saveUsedCode(ctx context.Context, h string, familyID, subject string, codeExpiresAt time.Time) error {
 	u := usedCode{familyID: familyID, subject: subject, expiresAt: codeExpiresAt.Add(usedCodeTombstoneTTL)}
-	s.mu.Lock()
-	s.usedCodes[h] = u
-	s.mu.Unlock()
+	s.usedCodes.put(h, u)
 	rt := s.runtime()
 	if rt == nil {
 		return nil
@@ -680,9 +628,7 @@ func (s *Storage) revokeFamily(ctx context.Context, familyID string) error {
 	if err := s.cfg.cfg.Refresh.RevokeRefreshFamily(ctx, familyID); err != nil {
 		return fmt.Errorf("oidc: revoke refresh family: %w", err)
 	}
-	s.mu.Lock()
-	s.purgeRefreshMetaFamilyLocked(familyID)
-	s.mu.Unlock()
+	s.refresh.purgeFamily(familyID)
 	if rt := s.runtime(); rt != nil {
 		_ = rt.DeleteRuntimeStateByFamily(ctx, familyID)
 	}
@@ -778,15 +724,11 @@ func (s *Storage) CreateAuthRequest(ctx context.Context, authReq *oidc.AuthReque
 		createdAt: now,
 		audience:  []string{s.cfg.audience},
 	}
-	s.mu.Lock()
-	s.purgeExpiredLocked(now)
-	s.pending[id] = st
-	s.mu.Unlock()
+	s.purgeExpired(now)
+	s.authReqs.add(st)
 	s.maybeCleanupRuntime(ctx)
 	if err := s.persistAuthRequest(ctx, st); err != nil {
-		s.mu.Lock()
-		delete(s.pending, id)
-		s.mu.Unlock()
+		s.authReqs.removeForRollback(id)
 		return nil, err
 	}
 	return st, nil
@@ -845,9 +787,7 @@ func (s *Storage) SaveAuthCode(ctx context.Context, id string, code string) erro
 	st.mu.Lock()
 	st.codeHash = codeHash
 	st.mu.Unlock()
-	s.mu.Lock()
-	s.codes[hex.EncodeToString(codeHash)] = id
-	s.mu.Unlock()
+	s.authReqs.putCode(hex.EncodeToString(codeHash), id)
 	return nil
 }
 
@@ -866,9 +806,7 @@ func (s *Storage) AuthRequestByCode(ctx context.Context, code string) (op.AuthRe
 		}
 		return nil, fmt.Errorf("oidc: auth code reuse detected")
 	}
-	s.mu.Lock()
-	requestID, inPending := s.codes[h]
-	s.mu.Unlock()
+	requestID, inPending := s.authReqs.codeRequestID(h)
 
 	row, err := s.cfg.cfg.Ephemeral.ConsumeAuthCode(ctx, codeHash)
 	if err != nil {
@@ -908,20 +846,12 @@ func (s *Storage) AuthRequestByCode(ctx context.Context, code string) (op.AuthRe
 }
 
 func (s *Storage) DeleteAuthRequest(ctx context.Context, id string) error {
-	s.mu.Lock()
-	st, ok := s.pending[id]
-	if !ok {
-		s.mu.Unlock()
+	if !s.authReqs.delete(id) {
 		if rt := s.runtime(); rt != nil {
 			_ = rt.DeleteRuntimeState(ctx, store.RuntimeAuthRequest, id)
 		}
 		return nil
 	}
-	delete(s.pending, id)
-	if st.codeHash != nil {
-		delete(s.codes, hex.EncodeToString(st.codeHash))
-	}
-	s.mu.Unlock()
 	if rt := s.runtime(); rt != nil {
 		_ = rt.DeleteRuntimeState(ctx, store.RuntimeAuthRequest, id)
 	}
@@ -965,9 +895,7 @@ func (s *Storage) CreateAccessToken(ctx context.Context, request op.TokenRequest
 // и отзывает семью из строки кода.
 func (s *Storage) CreateAccessAndRefreshTokens(ctx context.Context, request op.TokenRequest, currentRefreshToken string) (string, string, time.Time, error) {
 	now := s.cfg.now()
-	s.mu.Lock()
-	s.purgeExpiredLocked(now)
-	s.mu.Unlock()
+	s.purgeExpired(now)
 	s.maybeCleanupRuntime(ctx)
 
 	if currentRefreshToken != "" {
@@ -1127,18 +1055,8 @@ func (s *Storage) TerminateSession(ctx context.Context, userID string, clientID 
 	if err := s.cfg.cfg.Refresh.RevokeUserRefreshTokens(ctx, user.ID); err != nil {
 		return fmt.Errorf("oidc: terminate session revoke refresh: %w", err)
 	}
-	s.mu.Lock()
-	for h, m := range s.refreshMeta {
-		if m.subject == userID {
-			delete(s.refreshMeta, h)
-		}
-	}
-	for id, m := range s.accessMeta {
-		if m.subject == userID {
-			delete(s.accessMeta, id)
-		}
-	}
-	s.mu.Unlock()
+	s.refresh.purgeSubject(userID)
+	s.access.purgeSubject(userID)
 	if rt := s.runtime(); rt != nil {
 		_ = rt.DeleteRuntimeStateBySubject(ctx, store.RuntimeRefreshMeta, userID)
 		_ = rt.DeleteRuntimeStateBySubject(ctx, store.RuntimeAccessMeta, userID)

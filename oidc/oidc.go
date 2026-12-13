@@ -259,14 +259,7 @@ func NewStorage(cfg Config) (*Storage, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &Storage{
-		cfg:         nc,
-		pending:     map[string]*authRequestState{},
-		codes:       map[string]string{},
-		usedCodes:   map[string]usedCode{},
-		refreshMeta: map[string]*refreshMeta{},
-		accessMeta:  map[string]*accessMeta{},
-	}, nil
+	return newStorage(nc), nil
 }
 
 // NewProvider собирает zitadel OP: обеспечивает активный ключ подписи
