@@ -111,6 +111,7 @@ func run() error {
 				Scopes:               p.Scopes,
 				OIDC:                 p.OIDC,
 				TrustEmailForLinking: p.TrustEmailForLinking,
+				SubjectAsLocalSub:    p.SubjectAsSub,
 			}
 			oauthIDs = append(oauthIDs, p.ID)
 		}
