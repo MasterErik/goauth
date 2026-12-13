@@ -92,3 +92,61 @@ func TestTokenRateLimitDistinctClients(t *testing.T) {
 		}
 	}
 }
+
+// postTokenCT отправляет POST /oauth/token с заданными Content-Type, телом
+// и client_id в query (queryID пуст — параметра нет); возвращает статус.
+func postTokenCT(t *testing.T, env *webEnv, contentType, body, queryID string) int {
+	t.Helper()
+	url := env.srv.URL + "/oauth/token"
+	if queryID != "" {
+		url += "?client_id=" + queryID
+	}
+	req, err := http.NewRequest(http.MethodPost, url, strings.NewReader(body))
+	if err != nil {
+		t.Fatalf("new request: %v", err)
+	}
+	if contentType != "" {
+		req.Header.Set("Content-Type", contentType)
+	}
+	resp, err := env.client.Do(req)
+	if err != nil {
+		t.Fatalf("token post: %v", err)
+	}
+	_ = resp.Body.Close()
+	return resp.StatusCode
+}
+
+// TestTokenEndpointOversizedNonForm413: POST /token с не-form Content-Type
+// и oversized телом тоже получает 413 (защита безусловна, не только
+// application/x-www-form-urlencoded).
+func TestTokenEndpointOversizedNonForm413(t *testing.T) {
+	envs := []struct{ name, ct string }{
+		{"text/plain", "text/plain"},
+		{"no content-type", ""},
+	}
+	for _, tc := range envs {
+		t.Run(tc.name, func(t *testing.T) {
+			env := newWebEnv(t)
+			body := strings.Repeat("x", 64<<10)
+			if st := postTokenCT(t, env, tc.ct, body, ""); st != http.StatusRequestEntityTooLarge {
+				t.Fatalf("non-form oversized: status %d, want %d", st, http.StatusRequestEntityTooLarge)
+			}
+		})
+	}
+}
+
+// TestTokenRateLimitQueryClientID: client_id в query при не-form CT
+// (или отсутствующем Content-Type) тоже лимитируется — раньше гейт
+// зависел от form Content-Type, и query-случай обходил лимит.
+func TestTokenRateLimitQueryClientID(t *testing.T) {
+	env := newWebEnv(t)
+	hit := 0
+	for i := 0; i < 130; i++ {
+		if st := postTokenCT(t, env, "text/plain", "grant_type=authorization_code", "query-client"); st == http.StatusTooManyRequests {
+			hit++
+		}
+	}
+	if hit == 0 {
+		t.Fatalf("query client_id flood: limiter never fired (429 count 0)")
+	}
+}
