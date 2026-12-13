@@ -45,6 +45,15 @@ db/                # schema.sql + atlas.hcl (без docker-compose: локаль
 - Публичная поверхность минимальна: крипто/TOTP/ratelimit-примитивы живут в `internal/` без semver-обязательств; публично только сценарии (`broker`, `oidc`, `web`, `store`).
 - Зависимости только вниз: `web` → `broker`/`oidc` → интерфейсы `store` → `store/postgres`; `internal/*` не импортируется наружу; без циклических импортов.
 - Один пакет — одна ответственность. Интерфейсы объявляются у потребителя или в driver-free `store/`; pgx/juice импорты в `store/` запрещены.
+- Правило `internal/*`: за пределы модуля internal не утекает — это гарантирует
+  сам Go (импорт `internal/` из другого модуля невозможен). Внутри модуля
+  `broker`/`oidc`/`web` импортируют `internal/*` как shared-implementation.
+  НОВЫЕ internal-типы в публичных сигнатурах (экспортируемые функции/методы
+  `broker`/`oidc`/`web`/`store`) запрещены. Текущие исключения (импорты в
+  non-test коде): `broker` → `internal/crypto`, `internal/totp`;
+  `oidc` → `internal/crypto`; `web` → `internal/ratelimit`. Критерий
+  «интерфейсы потребителя вместо импортов internal» — обязательный перед
+  публикацией v1 (сейчас не применяется, отложен владельцем).
 
 ## Язык и стиль
 
