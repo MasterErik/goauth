@@ -148,6 +148,7 @@ func run() error {
 		Sessions: db, Users: db, SessionToucher: db,
 		BaseURL:        cfg.BaseURL,
 		SessionIdleTTL: cfg.SessionIdleTTL,
+		StateCookieTTL: bcfg.StateCookieTTL,
 		TrustedProxies: cfg.TrustedProxies,
 		OAuthProviders: oauthIDs,
 	})

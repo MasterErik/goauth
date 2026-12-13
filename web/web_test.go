@@ -105,6 +105,12 @@ func newWebEnv(t *testing.T) *webEnv {
 // создания AuthService (например, OAuth-провайдеров).
 func newWebEnvOpt(t *testing.T, extra func(*broker.Config)) *webEnv {
 	t.Helper()
+	return newWebEnvWebOpt(t, extra, nil)
+}
+
+// newWebEnvWebOpt строит окружение; extra донастраивает broker-конфиг,
+// webExtra — web.Config (например, StateCookieTTL).
+func newWebEnvWebOpt(t *testing.T, extra func(*broker.Config), webExtra func(*Config)) *webEnv {
 	fake := newFakeStore()
 	fake.clients[testClientID] = store.Client{
 		ClientID: testClientID, RedirectURIs: []string{"https://app.example/cb"},
@@ -160,11 +166,16 @@ func newWebEnvOpt(t *testing.T, extra func(*broker.Config)) *webEnv {
 	for id := range bcfg.Providers {
 		oauthIDs = append(oauthIDs, id)
 	}
-	server, err := New(Config{
+	baseCfg := Config{
 		Broker: svc, Provider: provider, Storage: storage,
 		Sessions: tt, Users: fake, SessionToucher: tt,
-		BaseURL: "https://auth.example.com", OAuthProviders: oauthIDs,
-	})
+		BaseURL: "https://auth.example.com",
+	}
+	baseCfg.OAuthProviders = oauthIDs
+	if webExtra != nil {
+		webExtra(&baseCfg)
+	}
+	server, err := New(baseCfg)
 	if err != nil {
 		t.Fatalf("web server: %v", err)
 	}

@@ -40,7 +40,10 @@ const (
 	defaultLoginRateBurst     = 5
 	defaultTokenRatePerMinute = 600 // /token: высокая квота по client_id, не по IP
 	defaultTokenRateBurst     = 100
-	maxBodyBytes              = 16 << 10 // MaxBytesReader на всех POST
+	// defaultStateCookieTTL — дефолт TTL OAuth state-cookie; совпадает с
+	// дефолтом broker.Config.StateCookieTTL (единый источник — broker).
+	defaultStateCookieTTL = 10 * time.Minute
+	maxBodyBytes          = 16 << 10 // MaxBytesReader на всех POST
 )
 
 // Config — конфигурация Server.
@@ -63,6 +66,9 @@ type Config struct {
 	SessionIdleTTL time.Duration
 	// TouchThreshold — минимальный интервал обновления last_seen (0 => 1м).
 	TouchThreshold time.Duration
+	// StateCookieTTL — TTL OAuth state-cookie (0 => 10м, дефолт broker).
+	// cmd/server прокидывает broker.Config.StateCookieTTL.
+	StateCookieTTL time.Duration
 
 	// TrustedProxies — адреса/CIDR доверенных прокси (X-Forwarded-For).
 	TrustedProxies map[string]bool

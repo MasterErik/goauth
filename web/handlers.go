@@ -503,8 +503,12 @@ func (s *Server) oauthBegin(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) stateCookieTTL() time.Duration {
-	// Совпадает с broker.Config.StateCookieTTL (дефолт 10 минут).
-	return 10 * time.Minute
+	// Единый источник TTL — broker.Config.StateCookieTTL, прокинутый через
+	// web.Config; константа — только fallback для нулевого значения.
+	if ttl := s.cfg.cfg.StateCookieTTL; ttl > 0 {
+		return ttl
+	}
+	return defaultStateCookieTTL
 }
 
 // oauthCallback завершает федеративный вход (строгая линковка — брокер).
