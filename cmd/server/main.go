@@ -93,6 +93,7 @@ func run() error {
 	bcfg.RefreshTTL = cfg.RefreshTTL
 	bcfg.RefreshGrace = cfg.RefreshGrace
 	bcfg.TOTPIssuer = cfg.TOTPIssuer
+	bcfg.UpstreamTimeout = cfg.UpstreamTimeout
 	// Upstream OAuth-провайдеры из env: явные URL, без discovery.
 	// Пустой список сохраняет текущее поведение без провайдеров.
 	var oauthIDs []string

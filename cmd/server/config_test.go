@@ -40,6 +40,9 @@ func TestLoadConfigDefaults(t *testing.T) {
 	if cfg.SessionAbsoluteTTL != 24*time.Hour || cfg.SessionIdleTTL != 12*time.Hour {
 		t.Fatalf("session ttl = %s/%s", cfg.SessionAbsoluteTTL, cfg.SessionIdleTTL)
 	}
+	if cfg.UpstreamTimeout != 10*time.Second {
+		t.Fatalf("upstream timeout = %s", cfg.UpstreamTimeout)
+	}
 	if cfg.MasterKeyID != "master" || len(cfg.MasterKey) != 32 {
 		t.Fatalf("master key: id=%q len=%d", cfg.MasterKeyID, len(cfg.MasterKey))
 	}

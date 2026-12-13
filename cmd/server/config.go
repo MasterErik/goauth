@@ -31,6 +31,7 @@ type Config struct {
 	RefreshGrace       time.Duration
 	SessionAbsoluteTTL time.Duration
 	SessionIdleTTL     time.Duration
+	UpstreamTimeout    time.Duration
 
 	TrustedProxies    map[string]bool
 	TelegramBotToken  string // опционально; логин через Telegram пока не смонтирован
@@ -73,6 +74,7 @@ const (
 	defaultRefreshGrace       = 10 * time.Second
 	defaultSessionAbsoluteTTL = 24 * time.Hour
 	defaultSessionIdleTTL     = 12 * time.Hour
+	defaultUpstreamTimeout    = 10 * time.Second
 	defaultSemaphoreCap       = 2
 )
 
@@ -138,8 +140,9 @@ func loadConfig(getenv func(string) string) (Config, error) {
 	cfg.RefreshGrace = durationEnv(ec, getenv, "REFRESH_GRACE", defaultRefreshGrace)
 	cfg.SessionAbsoluteTTL = durationEnv(ec, getenv, "SESSION_ABSOLUTE_TTL", defaultSessionAbsoluteTTL)
 	cfg.SessionIdleTTL = durationEnv(ec, getenv, "SESSION_IDLE_TTL", defaultSessionIdleTTL)
+	cfg.UpstreamTimeout = durationEnv(ec, getenv, "UPSTREAM_TIMEOUT", defaultUpstreamTimeout)
 	if cfg.AccessTTL <= 0 || cfg.RefreshTTL <= 0 || cfg.RefreshGrace < 0 ||
-		cfg.SessionAbsoluteTTL <= 0 || cfg.SessionIdleTTL <= 0 {
+		cfg.SessionAbsoluteTTL <= 0 || cfg.SessionIdleTTL <= 0 || cfg.UpstreamTimeout <= 0 {
 		ec.addf("TTLs must be positive (grace >= 0)")
 	}
 	if cfg.SessionIdleTTL > cfg.SessionAbsoluteTTL {
