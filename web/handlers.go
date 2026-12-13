@@ -165,7 +165,7 @@ func (s *Server) login2FA(w http.ResponseWriter, r *http.Request) {
 			})
 			return
 		}
-		clearCookie(w, totpChallengeCookieName)
+		clearCookie(w, totpChallengeCookieName, "/login")
 		if err := s.cfg.cfg.Storage.CompleteLoginWithResult(r.Context(), requestID, res); err != nil {
 			s.completeResultError(w, err)
 			return
@@ -200,7 +200,7 @@ func (s *Server) login2FA(w http.ResponseWriter, r *http.Request) {
 		})
 		return
 	}
-	clearCookie(w, totpChallengeCookieName)
+	clearCookie(w, totpChallengeCookieName, "/login")
 	setSessionCookie(w, res.SessionToken, res.SessionExpiry)
 	redirectSeeOther(w, r, "/profile")
 }
@@ -239,8 +239,10 @@ func (s *Server) authCallbackRedirect(w http.ResponseWriter, r *http.Request, re
 	http.Redirect(w, r, cb+"?id="+url.QueryEscape(requestID), http.StatusSeeOther)
 }
 
-func clearCookie(w http.ResponseWriter, name string) {
-	http.SetCookie(w, &http.Cookie{Name: name, Value: "", Path: "/", MaxAge: -1})
+// clearCookie удаляет cookie: path обязан совпадать с Path при set,
+// иначе (RFC 6265) Set-Cookie с другим Path не удаляет старый cookie.
+func clearCookie(w http.ResponseWriter, name, path string) {
+	http.SetCookie(w, &http.Cookie{Name: name, Value: "", Path: path, MaxAge: -1})
 }
 
 // --- register / confirm ----------------------------------------------------------
