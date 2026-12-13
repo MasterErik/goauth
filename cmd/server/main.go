@@ -192,7 +192,6 @@ func run() error {
 	if err := httpSrv.Shutdown(drainCtx); err != nil {
 		slog.Error("http drain failed", "err", err)
 	}
-	db.Close()
 	slog.Info("server stopped")
 	return nil
 }

@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"net"
 	"net/url"
 	"strconv"
 	"strings"
@@ -114,6 +115,14 @@ func loadConfig(getenv func(string) string) (Config, error) {
 		ec.addf("BASE_URL must be an absolute http(s) URL (got %q)", cfg.BaseURL)
 	}
 
+	// Issuer и BaseURL — один host (иначе discovery-метаданные и redirect'ы
+	// расходятся с фактическим публичным адресом).
+	if iu, iuErr := url.Parse(cfg.Issuer); iuErr == nil && cfg.Issuer != "" {
+		if bu, buErr := url.Parse(cfg.BaseURL); buErr == nil && cfg.BaseURL != "" && iu.Hostname() != bu.Hostname() {
+			ec.addf("ISSUER host (%q) must match BASE_URL host (%q)", iu.Host, bu.Host)
+		}
+	}
+
 	cfg.MasterKeyID = strings.TrimSpace(getenv("APP_MASTER_KEY_ID"))
 	if cfg.MasterKeyID == "" {
 		cfg.MasterKeyID = "master"
@@ -142,7 +151,8 @@ func loadConfig(getenv func(string) string) (Config, error) {
 	if raw := strings.TrimSpace(getenv("TRUSTED_PROXIES")); raw != "" {
 		for _, item := range strings.Split(raw, ",") {
 			item = strings.TrimSpace(item)
-			if item == "" {
+			if _, _, err := net.ParseCIDR(item); err != nil && net.ParseIP(item) == nil {
+				ec.addf("TRUSTED_PROXIES: %q must be an IP or CIDR", item)
 				continue
 			}
 			cfg.TrustedProxies[item] = true
@@ -193,7 +203,7 @@ func oauthProvidersEnv(ec *errConfig, getenv func(string) string, baseURL string
 	if raw == "" {
 		return nil
 	}
-	var seen map[string]bool
+	var seenPrefix map[string]bool
 	var providers []OAuthProviderConfig
 	for _, id := range strings.Split(raw, ",") {
 		id = strings.TrimSpace(id)
@@ -201,14 +211,17 @@ func oauthProvidersEnv(ec *errConfig, getenv func(string) string, baseURL string
 			ec.addf("OAUTH_PROVIDER_IDS: empty provider id in list")
 			continue
 		}
-		if seen[id] {
-			ec.addf("OAUTH_PROVIDER_IDS: duplicate provider id %q", id)
+		// Коллизия по env-префиксу: разные id с одинаковым префиксом
+		// (Google+google) читали бы одни и те же переменные.
+		prefix := providerIDPrefix(id)
+		if seenPrefix[prefix] {
+			ec.addf("OAUTH_PROVIDER_IDS: duplicate provider prefix %q", prefix)
 			continue
 		}
-		if seen == nil {
-			seen = map[string]bool{}
+		if seenPrefix == nil {
+			seenPrefix = map[string]bool{}
 		}
-		seen[id] = true
+		seenPrefix[prefix] = true
 		providers = append(providers, oauthProviderEnv(ec, getenv, baseURL, id))
 	}
 	return providers
