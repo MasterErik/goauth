@@ -46,14 +46,16 @@ const (
 	maxBodyBytes          = 16 << 10 // MaxBytesReader на всех POST
 )
 
-// Config — конфигурация Server.
+// Config — конфигурация Server. Broker и Storage — потребительские
+// интерфейсы web (объявлены ниже): конкретные *broker.AuthService и
+// *oidc.Storage реализуют их, тесты подставляют fake.
 type Config struct {
 	// Broker — бизнес-логика (обязателен).
-	Broker *broker.AuthService
+	Broker BrokerService
 	// Provider — zitadel OP-handler (обязателен: /authorize, /token...).
 	Provider op.OpenIDProvider
 	// Storage — login-seam OP (обязателен: страница /login с request_id).
-	Storage *oidc.Storage
+	Storage LoginSeam
 	// Sessions — cookie-сессии (обязателен).
 	Sessions store.SessionStore
 	// Users — для профиля (обязателен).
@@ -98,6 +100,45 @@ type SessionToucher interface {
 	TouchSessionLastSeen(ctx context.Context, tokenHash []byte, now time.Time) error
 	RevokeSessionByTokenHash(ctx context.Context, tokenHash []byte) error
 }
+
+// BrokerService — потребительский интерфейс web над бизнес-логикой:
+// методы по фактическим вызовам handlers.go. Реализуется *broker.AuthService.
+type BrokerService interface {
+	// Локальный вход.
+	Login(ctx context.Context, email, password string) (broker.LoginResult, error)
+	CompleteTOTPLogin(ctx context.Context, challenge, code string) (broker.LoginResult, error)
+	CompleteTOTPLoginForRequest(ctx context.Context, challenge, code, requestID string) (broker.LoginResult, error)
+	// Регистрация и email.
+	Register(ctx context.Context, email, password string) error
+	ConfirmEmail(ctx context.Context, token string) error
+	// Пароль.
+	RequestPasswordReset(ctx context.Context, email string) error
+	ResetPassword(ctx context.Context, token, newPassword string) error
+	ChangePassword(ctx context.Context, sub, currentPassword, newPassword string) (broker.LoginResult, error)
+	// TOTP-профиль.
+	BeginTOTPEnrollment(ctx context.Context, sub string) (broker.TOTPEnrollment, error)
+	ConfirmTOTPEnrollment(ctx context.Context, sub, code string) ([]string, error)
+	// Федеративный вход.
+	BeginOAuthFlow(ctx context.Context, providerID string) (authURL, stateCookieValue string, err error)
+	BeginOAuthFlowForRequest(ctx context.Context, providerID, requestID string) (authURL, stateCookieValue string, err error)
+	HandleOAuthCallback(ctx context.Context, providerID, code, stateParam, stateCookieValue string) (broker.LoginResult, error)
+}
+
+// LoginSeam — потребительский интерфейс web над login-seam OP:
+// методы по фактическим вызовам handlers.go. Реализуется *oidc.Storage.
+type LoginSeam interface {
+	PendingRequest(ctx context.Context, requestID string) (oidc.PendingAuthRequest, error)
+	PasswordLogin(ctx context.Context, requestID, email, password string) (oidc.LoginOutcome, error)
+	TOTPLogin(ctx context.Context, requestID, code string) (oidc.LoginOutcome, error)
+	CompleteLoginWithResult(ctx context.Context, requestID string, res broker.LoginResult, amr []string) error
+}
+
+// Compile-time проверки: конкретные типы wiring'а реализуют интерфейсы
+// (cmd/server присваивает их полям Config без изменений).
+var (
+	_ BrokerService = (*broker.AuthService)(nil)
+	_ LoginSeam     = (*oidc.Storage)(nil)
+)
 
 // Server — HTTP-сервер приложения (handlers + монтаж OP).
 type Server struct {
