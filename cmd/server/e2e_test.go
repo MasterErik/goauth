@@ -650,6 +650,10 @@ type fakeSSOUpstream struct {
 	rotateAfter  int
 	tokensIssued int
 	jwksFetches  int
+	// servedKID — kid, подписавший последний id_token (/jwks отдаёт его:
+	// брокер фетчит JWKS после token-обмена, ротация между ними не должна
+	// прятать ключ валидного токена).
+	servedKID string
 	// accessDenied: /authorize отвечает error=access_denied.
 	accessDenied bool
 
@@ -740,6 +744,11 @@ func (p *fakeSSOUpstream) handleToken(w http.ResponseWriter, r *http.Request) {
 	tamper := p.tamperSig
 	key, kid := p.activeKey()
 	p.tokensIssued++
+	if !omitIDToken {
+		// JWKS обязан отдавать ключ, подписавший ПОСЛЕДНИЙ id_token:
+		// брокер фетчит JWKS уже после token-обмена.
+		p.servedKID = kid
+	}
 	p.mu.Unlock()
 	now := time.Now()
 	resp := map[string]any{
@@ -796,9 +805,12 @@ func (p *fakeSSOUpstream) handleUserinfo(w http.ResponseWriter, r *http.Request)
 
 func (p *fakeSSOUpstream) handleJWKS(w http.ResponseWriter, _ *http.Request) {
 	p.mu.Lock()
-	_, kid := p.activeKey()
+	kid := p.servedKID
 	p.jwksFetches++
 	p.mu.Unlock()
+	if kid == "" {
+		kid = p.kidA
+	}
 	var pub *rsa.PublicKey
 	if kid == p.kidB {
 		pub = p.keyB.Public().(*rsa.PublicKey)

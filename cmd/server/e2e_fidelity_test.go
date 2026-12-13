@@ -17,12 +17,15 @@ import (
 	"encoding/base32"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"regexp"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -204,17 +207,6 @@ func TestE2EUpstreamJWKSRotation(t *testing.T) {
 	// Anti-herd: refetch по unknown-kid не чаще 1/2 с — ждём.
 	time.Sleep(2200 * time.Millisecond)
 
-	// Ротация подтверждена: /jwks отдаёт kid_B.
-	jwksResp, err := http.Get(up.srv.URL + "/jwks")
-	if err != nil {
-		t.Fatalf("upstream jwks: %v", err)
-	}
-	jwksBody, _ := io.ReadAll(jwksResp.Body)
-	_ = jwksResp.Body.Close()
-	if !strings.Contains(string(jwksBody), "sso-test-kid-b") {
-		t.Fatalf("upstream jwks after rotation: %s", jwksBody)
-	}
-
 	// Проход 2: тот же брокер, кэш с kid_A только — kid-miss refetch.
 	e.cookies = map[string]string{}
 	rid2 := e.authorizeStart(t)
@@ -229,6 +221,17 @@ func TestE2EUpstreamJWKSRotation(t *testing.T) {
 	up.mu.Unlock()
 	if fetches2 < 2 {
 		t.Fatalf("pass 2 jwks fetches = %d, want >=2 (kid-miss refetch)", fetches2)
+	}
+
+	// Ротация подтверждена: /jwks сейчас отдаёт kid_B (подписал pass 2).
+	jwksResp, err := http.Get(up.srv.URL + "/jwks")
+	if err != nil {
+		t.Fatalf("upstream jwks: %v", err)
+	}
+	jwksBody, _ := io.ReadAll(jwksResp.Body)
+	_ = jwksResp.Body.Close()
+	if !strings.Contains(string(jwksBody), "sso-test-kid-b") {
+		t.Fatalf("upstream jwks after rotation: %s", jwksBody)
 	}
 }
 
@@ -329,6 +332,59 @@ func totpCode(t *testing.T, secretB32 string, at time.Time) string {
 	return fmt.Sprintf("%06d", code)
 }
 
+// Рестарт-сценарий на общем TLS-listener: http.Server.Shutdown ждёт
+// возврата Serve, Serve завершается только по ошибке Accept. Поэтому
+// настоящий listener переживает «рестарт»: единственный accept-цикл
+// (acceptPump) владеет ln.Accept, а каждый стек serve-ит на своей
+// обёртке (restartListener), чей Close только разблокирует Accept.
+type acceptPump struct {
+	conns chan net.Conn
+	addr  net.Addr
+}
+
+func startAcceptPump(ln net.Listener) *acceptPump {
+	p := &acceptPump{conns: make(chan net.Conn, 1), addr: ln.Addr()}
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return // listener закрыт (конец теста)
+			}
+			// Между стеками читателя нет: соединение ждёт в канале,
+			// пока очередной стек не начнёт Accept — dial клиента
+			// уже завершён на уровне ядра, ожидание прозрачно.
+			p.conns <- c
+		}
+	}()
+	return p
+}
+
+type restartListener struct {
+	pump     *acceptPump
+	stop     chan struct{}
+	stopOnce sync.Once
+}
+
+func newRestartListener(pump *acceptPump) *restartListener {
+	return &restartListener{pump: pump, stop: make(chan struct{})}
+}
+
+func (l *restartListener) Accept() (net.Conn, error) {
+	select {
+	case c := <-l.pump.conns:
+		return c, nil
+	case <-l.stop:
+		return nil, errors.New("listener stopped for restart")
+	}
+}
+
+func (l *restartListener) Close() error {
+	l.stopOnce.Do(func() { close(l.stop) })
+	return nil
+}
+
+func (l *restartListener) Addr() net.Addr { return l.pump.addr }
+
 // TestE2EOPRestartCompletesPendingTOTP: вход внутри OIDC-флоу до 2FA,
 // затем «рестарт процесса» — пересоздание broker/oidc/web на той же БД и
 // том же listener (тот же issuer). In-memory pendingTOTP теряется
@@ -341,7 +397,9 @@ func TestE2EOPRestartCompletesPendingTOTP(t *testing.T) {
 		t.Fatalf("listen: %v", err)
 	}
 	baseURL := "https://" + ln.Addr().String()
-	e := buildE2EEnv(t, ln, baseURL, nil)
+	t.Cleanup(func() { _ = ln.Close() }) // останавливает acceptPump
+	pump := startAcceptPump(ln)
+	e := buildE2EEnv(t, newRestartListener(pump), baseURL, nil)
 
 	email := e.registerAndConfirm(t)
 
@@ -357,6 +415,7 @@ func TestE2EOPRestartCompletesPendingTOTP(t *testing.T) {
 		t.Fatalf("totp setup: status %d body %s", resp.StatusCode, body)
 	}
 	secret := parseTOTPSecret(t, body)
+	enrollStep := time.Now().Unix() / 30
 	resp, body = e.do(t, http.MethodPost, "/profile/totp/confirm", url.Values{
 		"code": {totpCode(t, secret, time.Now())},
 	})
@@ -379,7 +438,7 @@ func TestE2EOPRestartCompletesPendingTOTP(t *testing.T) {
 
 	// «Рестарт»: первый стек остановлен, второй — на той же БД/listener.
 	e.shutdown(t)
-	e2 := buildE2EEnv(t, ln, baseURL, nil)
+	e2 := buildE2EEnv(t, newRestartListener(pump), baseURL, nil)
 
 	// Память процесса потеряна: password-шаг повторяется на новом стеке,
 	// pending auth-request жив (PasswordLogin находит его в БД).
@@ -391,6 +450,11 @@ func TestE2EOPRestartCompletesPendingTOTP(t *testing.T) {
 	}
 
 	// Завершение 2FA: CompleteLoginWithResult погашает персистентный pending.
+	// Anti-replay TOTP: код шага активации уже потрачен — ждём СЛЕДУЮЩИЙ
+	// time-step и подаём свежий код (не ослабление — семантика anti-replay).
+	for time.Now().Unix()/30 <= enrollStep {
+		time.Sleep(500 * time.Millisecond)
+	}
 	resp, body = e2.do(t, http.MethodPost, "/login/2fa", url.Values{
 		"code": {totpCode(t, secret, time.Now())}, "request_id": {rid},
 	})
@@ -422,7 +486,7 @@ func TestE2EOPRestartCompletesPendingTOTP(t *testing.T) {
 		"code":          {code},
 		"redirect_uri":  {e2eRedirect},
 		"client_id":     {e2eClientID},
-		"code_verifier": {e2.verifier},
+		"code_verifier": {e.verifier}, // challenge принадлежит rid из authorizeStart первого стека
 	})
 	if status != http.StatusOK {
 		t.Fatalf("token exchange after restart: %d %v", status, tr)
