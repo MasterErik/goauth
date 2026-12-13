@@ -240,6 +240,7 @@ func newE2EEnv(t *testing.T, providerFactory ...func(baseURL string) map[string]
 		"authorize": "authorization_endpoint",
 		"token":     "token_endpoint",
 		"userinfo":  "userinfo_endpoint",
+		"jwks":      "jwks_uri",
 	} {
 		v, _ := doc[field].(string)
 		u, err := url.Parse(v)
@@ -248,8 +249,6 @@ func newE2EEnv(t *testing.T, providerFactory ...func(baseURL string) map[string]
 		}
 		env.endp[key] = u.Path
 	}
-	// JWKS: маршрут fake upstream ("/jwks"), zitadel не отдаёт jwks_uri в discovery.
-	env.endp["jwks"] = "/jwks"
 	return env
 }
 
@@ -600,7 +599,7 @@ type fakeSSOUpstream struct {
 	mu      sync.Mutex
 	subject string
 	email   string            // пусто => email в id_token не отдаётся
-	byState map[string]string // state -> nonce (captured на /authorize)
+	byCode  map[string]string // code -> nonce (captured на /authorize)
 }
 
 const ssoUpstreamSub = "upstream-sub-42"
@@ -614,7 +613,7 @@ func newFakeSSOUpstream(t *testing.T) *fakeSSOUpstream {
 	p := &fakeSSOUpstream{
 		key: key, kid: "sso-test-kid", clientID: "sso-upstream-client",
 		subject: ssoUpstreamSub, email: "sso-user@example.com",
-		byState: map[string]string{},
+		byCode: map[string]string{},
 	}
 	mux := http.NewServeMux()
 	mux.HandleFunc("/authorize", p.handleAuthorize)
@@ -626,7 +625,8 @@ func newFakeSSOUpstream(t *testing.T) *fakeSSOUpstream {
 }
 
 // handleAuthorize: код выдаётся сразу (согласие не моделируем), nonce
-// запоминается по state, браузер уходит на redirect_uri брокера.
+// запоминается по code (token-обмен не передаёт state), браузер уходит
+// на redirect_uri брокера.
 func (p *fakeSSOUpstream) handleAuthorize(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
 	state := q.Get("state")
@@ -634,12 +634,13 @@ func (p *fakeSSOUpstream) handleAuthorize(w http.ResponseWriter, r *http.Request
 		http.Error(w, "no state", http.StatusBadRequest)
 		return
 	}
+	code := "good-upstream-code"
 	p.mu.Lock()
-	p.byState[state] = q.Get("nonce")
+	p.byCode[code] = q.Get("nonce")
 	p.mu.Unlock()
 	u, _ := url.Parse(p.redirect)
 	uq := u.Query()
-	uq.Set("code", "good-upstream-code")
+	uq.Set("code", code)
 	uq.Set("state", state)
 	u.RawQuery = uq.Encode()
 	http.Redirect(w, r, u.String(), http.StatusFound)
@@ -655,7 +656,7 @@ func (p *fakeSSOUpstream) handleToken(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	p.mu.Lock()
-	nonce := p.byState[r.Form.Get("state")]
+	nonce := p.byCode[r.Form.Get("code")]
 	subject, email := p.subject, p.email
 	p.mu.Unlock()
 	now := time.Now()
@@ -908,8 +909,10 @@ func TestE2ESSOBrokerFlow(t *testing.T) {
 		if claims["iss"] != e.issuer {
 			t.Fatalf("iss = %v, want %v", claims["iss"], e.issuer)
 		}
-		if aud := fmt.Sprintf("%v", claims["aud"]); !strings.Contains(aud, e2eClientID) {
-			t.Fatalf("aud = %v, want client %v", claims["aud"], e2eClientID)
+		// aud is taken from the config (oidc.Config.Audience); in the e2e environment it is not
+		// set => issuer, as in TestE2EFullFlow (oidc.go: "empty => Issuer").
+		if aud := fmt.Sprintf("%v", claims["aud"]); !strings.Contains(aud, e.issuer) {
+			t.Fatalf("aud = %v, want to contain issuer %v", claims["aud"], e.issuer)
 		}
 		if expf, _ := claims["exp"].(float64); expf <= float64(time.Now().Unix()) {
 			t.Fatalf("exp = %v in the past", claims["exp"])
@@ -922,14 +925,41 @@ func TestE2ESSOBrokerFlow(t *testing.T) {
 		if idc["nonce"] != "e2e-nonce" {
 			t.Fatalf("id_token nonce = %v, want e2e-nonce", idc["nonce"])
 		}
-		if withEmail != (idc["email"] != nil) {
-			t.Fatalf("id_token email presence = %v, want email=%v", idc["email"], withEmail)
+		// В code-flow zitadel удаляет userinfo-scopes из id_token
+		// (removeUserinfoScopes в op/token.go), email там не попадает —
+		// проверяем email через userinfo-эндпоинт поверх access-токена.
+		uiReq, _ := http.NewRequest(http.MethodGet, e.srvURL+e.endp["userinfo"], nil)
+		uiReq.Header.Set("Authorization", "Bearer "+access)
+		for name, val := range e.cookies {
+			uiReq.AddCookie(&http.Cookie{Name: name, Value: val})
+		}
+		uiResp, err := e.client.Do(uiReq)
+		if err != nil {
+			t.Fatalf("userinfo: %v", err)
+		}
+		uiBody, _ := io.ReadAll(uiResp.Body)
+		_ = uiResp.Body.Close()
+		if uiResp.StatusCode != http.StatusOK {
+			t.Fatalf("userinfo: status %d body %s", uiResp.StatusCode, uiBody)
+		}
+		var ui map[string]any
+		if err := json.Unmarshal(uiBody, &ui); err != nil {
+			t.Fatalf("userinfo decode: %v", err)
+		}
+		if ui["sub"] != tokenSub {
+			t.Fatalf("userinfo sub = %v, want %v", ui["sub"], tokenSub)
+		}
+		if withEmail && ui["email"] != "sso-user@example.com" {
+			t.Fatalf("userinfo email = %v, want sso-user@example.com", ui["email"])
 		}
 		return tokenSub
 	}
 
 	sub := runSSOPass(true)
-	// В БД пользователь создан с sub = upstream subject, без пароля.
+	// В БД пользователь создан с sub = upstream subject. Пароль — рандомный
+	// placeholder (broker/oauth2.go: хэш случайного секрета, выбрасывается):
+	// password_hash IS NOT NULL, но парольный логин невозможен — проверяем
+	// отказом /login (секрет не знает никто).
 	var hasPassword bool
 	var nUsers int
 	err := setupPool.QueryRow(context.Background(),
@@ -938,8 +968,13 @@ func TestE2ESSOBrokerFlow(t *testing.T) {
 	if err != nil {
 		t.Fatalf("query user: %v", err)
 	}
-	if nUsers != 1 || hasPassword {
-		t.Fatalf("users with sub %q: n=%d has_password=%v", ssoUpstreamSub, nUsers, hasPassword)
+	if nUsers != 1 || !hasPassword {
+		t.Fatalf("users with sub %q: n=%d has_password=%v (placeholder expected)", ssoUpstreamSub, nUsers, hasPassword)
+	}
+	if resp, body := e.do(t, http.MethodPost, "/login", url.Values{
+		"email": {"sso-user@example.com"}, "password": {"any-guess"},
+	}); resp.StatusCode == http.StatusSeeOther && strings.HasPrefix(resp.Header.Get("Location"), "/profile") {
+		t.Fatalf("password login must not succeed for oauth-created user: %d %s", resp.StatusCode, body)
 	}
 
 	// Повторный вход тем же upstream-пользователем, email в id_token нет:
