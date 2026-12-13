@@ -90,18 +90,27 @@ func (s *Server) allowIdentity(identity string) bool {
 
 // opEndpoints оборачивает zitadel OP-handler: Cache-Control: no-store
 // на всех ответах /token (RFC 6749 §5.1 — токены в ответе), MaxBytesReader
-// с 413 на oversized form POST /token и rate limiting /token по client_id
-// из формы (высокая квота, не по IP — машины, не люди).
+// с 413 на oversized body и rate limiting по client_id (высокая квота,
+// не по IP — машины, не люди). Защита безусловна для любого POST /token,
+// независимо от Content-Type: ParseForm вызывается всегда (для не-form CT
+// он парсит только query, тело не читается) — client_id из query тоже
+// лимитируется, а MaxBytesReader навешивается до передачи в OP-хендлер.
 func (s *Server) opEndpoints(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		isToken := strings.HasSuffix(r.URL.Path, "/token")
 		if isToken {
 			noStore(w)
 		}
-		if isToken && r.Method == http.MethodPost &&
-			strings.Contains(r.Header.Get("Content-Type"), "application/x-www-form-urlencoded") {
+		if isToken && r.Method == http.MethodPost {
 			r.Body = http.MaxBytesReader(w, r.Body, maxBodyBytes)
+			// Быстрый путь: известный oversized Content-Length — 413 сразу
+			// (для не-form CT ParseForm тело не читает, ошибка придёт поздно).
+			if r.ContentLength > maxBodyBytes {
+				http.Error(w, "request body too large", http.StatusRequestEntityTooLarge)
+				return
+			}
 			// ParseForm кэширует результат: OP-хендлер прочитает ту же форму.
+			// Для не-form CT парсится только query — тело не читается.
 			if err := r.ParseForm(); err != nil {
 				if isMaxBytesError(err) {
 					http.Error(w, "request body too large", http.StatusRequestEntityTooLarge)
