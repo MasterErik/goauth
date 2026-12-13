@@ -102,9 +102,14 @@ type RefreshResult struct {
 // pendingTOTP — незавершённый логин между паролем и вторым фактором.
 // Живёт только в памяти процесса (без тикеров: истёкшие вычищаются лениво
 // на Begin/Complete); рестарт процесса = повторный логин.
+// requestID — привязка к запросу входа (BeginOAuthFlowForRequest):
+// непустое значение означает, что завершить challenge можно только
+// с тем же requestID (CompleteTOTPLoginForRequest); пустое — привязки
+// нет (локальный логин, прямой OAuth без request_id).
 type pendingTOTP struct {
-	user    AuthenticatedUser
-	expires time.Time
+	user      AuthenticatedUser
+	requestID string
+	expires   time.Time
 }
 
 // Config — конфигурация AuthService. Нулевые TTL/лимиты заменяются
@@ -406,13 +411,14 @@ func (s *AuthService) Login(ctx context.Context, email, password string) (LoginR
 	if err != nil {
 		return LoginResult{}, err
 	}
-	return s.finishLogin(ctx, user)
+	return s.finishLogin(ctx, user, "")
 }
 
 // finishLogin применяет 2FA-прерывание или финализирует сессию+семью.
-func (s *AuthService) finishLogin(ctx context.Context, user AuthenticatedUser) (LoginResult, error) {
+// requestID привязывает TOTP-challenge к запросу входа ("" — без привязки).
+func (s *AuthService) finishLogin(ctx context.Context, user AuthenticatedUser, requestID string) (LoginResult, error) {
 	if user.TotpEnabled {
-		challenge, err := s.beginPending(ctx, user)
+		challenge, err := s.beginPending(ctx, user, requestID)
 		if err != nil {
 			return LoginResult{}, fmt.Errorf("broker: begin totp challenge: %w", err)
 		}
@@ -477,7 +483,7 @@ func (s *AuthService) purgeExpiredPendingLocked(now time.Time) {
 	}
 }
 
-func (s *AuthService) beginPending(_ context.Context, user AuthenticatedUser) (string, error) {
+func (s *AuthService) beginPending(_ context.Context, user AuthenticatedUser, requestID string) (string, error) {
 	challenge, err := crypto.RandomToken(defaultChallengeByte)
 	if err != nil {
 		return "", err
@@ -486,7 +492,7 @@ func (s *AuthService) beginPending(_ context.Context, user AuthenticatedUser) (s
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.purgeExpiredPendingLocked(now)
-	s.pending[challengeKey(challenge)] = pendingTOTP{user: user, expires: now.Add(s.cfg.PendingTOTPTTL)}
+	s.pending[challengeKey(challenge)] = pendingTOTP{user: user, requestID: requestID, expires: now.Add(s.cfg.PendingTOTPTTL)}
 	return challenge, nil
 }
 
@@ -501,10 +507,22 @@ func (s *AuthService) purgeUserPending(userID int64) {
 }
 
 // CompleteTOTPLogin завершает прерванный логин кодом второго фактора
-// (TOTP или резервный код). Неудача challenge не сжигает (повтор в окне
-// TTL разрешён, защищает lockout 5/15мин в internal/totp); успех сжигает
-// challenge и финализирует сессию+семью.
+// (TOTP или резервный код) без привязки к запросу входа. Для challenge,
+// выданного с непустой привязкой (федеративный/OIDC-флоу с request_id),
+// возвращает ErrTOTPInvalid — используйте CompleteTOTPLoginForRequest.
 func (s *AuthService) CompleteTOTPLogin(ctx context.Context, challenge, code string) (LoginResult, error) {
+	return s.CompleteTOTPLoginForRequest(ctx, challenge, code, "")
+}
+
+// CompleteTOTPLoginForRequest завершает прерванный логин кодом второго
+// фактора с привязкой к запросу входа. Если challenge выдан с непустым
+// requestID и передан другой requestID — ErrTOTPInvalid, challenge НЕ
+// сжигается (повтор с верным requestID в окне TTL разрешён). Пустой
+// requestID у challenge означает отсутствие привязки (локальный логин,
+// прямой OAuth) и завершается с любым requestID. Неудачный код challenge
+// не сжигает (защищает lockout 5/15мин в internal/totp); успех сжигает
+// challenge и финализирует сессию+семью.
+func (s *AuthService) CompleteTOTPLoginForRequest(ctx context.Context, challenge, code, requestID string) (LoginResult, error) {
 	if challenge == "" {
 		return LoginResult{}, ErrTOTPInvalid
 	}
@@ -516,6 +534,10 @@ func (s *AuthService) CompleteTOTPLogin(ctx context.Context, challenge, code str
 	if !ok || s.now().After(p.expires) {
 		return LoginResult{}, ErrTOTPInvalid
 	}
+	if p.requestID != "" && p.requestID != requestID {
+		// Чужой запрос: challenge остаётся валиден для своего requestID.
+		return LoginResult{}, ErrTOTPInvalid
+	}
 	// Свежая загрузка по sub: TOTP-стейт мог измениться после пароля.
 	fresh, err := s.verifySecondFactor(ctx, p.user.Sub, code)
 	if err != nil {
@@ -524,7 +546,14 @@ func (s *AuthService) CompleteTOTPLogin(ctx context.Context, challenge, code str
 	s.mu.Lock()
 	delete(s.pending, key)
 	s.mu.Unlock()
-	return s.finalizeLogin(ctx, fresh)
+	res, err := s.finalizeLogin(ctx, fresh)
+	if err != nil {
+		return LoginResult{}, err
+	}
+	// Привязка едет с результатом: oidc.CompleteLoginWithResult сверит
+	// res.OIDCRequestID с request_id из формы (defense-in-depth).
+	res.OIDCRequestID = p.requestID
+	return res, nil
 }
 
 // VerifyTOTP проверяет второй фактор по sub без pending-challenge —

@@ -340,7 +340,7 @@ func (s *AuthService) HandleOAuthCallback(ctx context.Context, providerID, code,
 	if err != nil {
 		return LoginResult{}, err
 	}
-	res, err := s.resolveFederatedLogin(ctx, providerID, p, claims)
+	res, err := s.resolveFederatedLogin(ctx, providerID, p, claims, payload.RequestID)
 	if err != nil {
 		return LoginResult{}, err
 	}
@@ -592,12 +592,12 @@ func trustedForLinking(providerID string, p OAuthProvider) bool {
 //     email_verified локально := providerVerified && trustedForLinking.
 //
 // Во всех успешных ветках — finishLogin (2FA-прерывание при включённом TOTP).
-func (s *AuthService) resolveFederatedLogin(ctx context.Context, providerID string, p OAuthProvider, claims upstreamClaims) (LoginResult, error) {
+func (s *AuthService) resolveFederatedLogin(ctx context.Context, providerID string, p OAuthProvider, claims upstreamClaims, requestID string) (LoginResult, error) {
 	if s.cfg.Federated == nil {
 		return LoginResult{}, ErrFederatedStoreUnavailable
 	}
 	if u, err := s.cfg.Federated.UserByFederatedIdentity(ctx, providerID, claims.Subject); err == nil {
-		return s.finishLogin(ctx, authUserFromStore(u))
+		return s.finishLogin(ctx, authUserFromStore(u), requestID)
 	} else if !errors.Is(err, store.ErrNotFound) {
 		return LoginResult{}, fmt.Errorf("broker: federated lookup: %w", err)
 	}
@@ -612,7 +612,7 @@ func (s *AuthService) resolveFederatedLogin(ctx context.Context, providerID stri
 			if err := s.cfg.Federated.LinkFederatedIdentity(ctx, local.ID, providerID, claims.Subject); err != nil {
 				return LoginResult{}, fmt.Errorf("broker: link federated identity: %w", err)
 			}
-			return s.finishLogin(ctx, authUserFromStore(local))
+			return s.finishLogin(ctx, authUserFromStore(local), requestID)
 		} else if !errors.Is(err, store.ErrNotFound) {
 			return LoginResult{}, fmt.Errorf("broker: lookup local user: %w", err)
 		}
@@ -649,7 +649,7 @@ func (s *AuthService) resolveFederatedLogin(ctx context.Context, providerID stri
 				if lerr := s.cfg.Federated.LinkFederatedIdentity(ctx, local.ID, providerID, claims.Subject); lerr != nil {
 					return LoginResult{}, fmt.Errorf("broker: link federated identity: %w", lerr)
 				}
-				return s.finishLogin(ctx, authUserFromStore(local))
+				return s.finishLogin(ctx, authUserFromStore(local), requestID)
 			}
 		}
 		return LoginResult{}, fmt.Errorf("broker: create oauth user: %w", err)
@@ -665,7 +665,7 @@ func (s *AuthService) resolveFederatedLogin(ctx context.Context, providerID stri
 		}
 		user.EmailVerified = true
 	}
-	return s.finishLogin(ctx, authUserFromStore(user))
+	return s.finishLogin(ctx, authUserFromStore(user), requestID)
 }
 
 // OAuthStateCookieFromRequest достаёт значение state-cookie из запроса

@@ -828,6 +828,32 @@ func TestTOTPEnrollmentAndLoginInterruption(t *testing.T) {
 	}
 }
 
+// TestTOTPUnboundChallengeAnyRequestID: локальный Login создаёт challenge
+// без привязки (requestID "") — CompleteTOTPLoginForRequest завершает его
+// с любым requestID (привязка действует только при непустом pending.requestID).
+func TestTOTPUnboundChallengeAnyRequestID(t *testing.T) {
+	e := newTestEnv(t)
+	ctx := context.Background()
+	u := e.registerConfirmed(t, "unbound@example.com", "password-123")
+	secret, _ := enrollTOTP(t, e, u.Sub)
+	e.clock.Advance(31 * time.Second)
+	res, err := e.svc.Login(ctx, "unbound@example.com", "password-123")
+	if err != nil || res.Status != LoginTOTPRequired {
+		t.Fatalf("login: %+v %v", res, err)
+	}
+	code, err := totp.CodeAt(secret, totp.Timestep(e.clock.Now()))
+	if err != nil {
+		t.Fatalf("code at: %v", err)
+	}
+	done, err := e.svc.CompleteTOTPLoginForRequest(ctx, res.TOTPChallenge, code, "req-unrelated-1")
+	if err != nil {
+		t.Fatalf("complete with unrelated request id: %v", err)
+	}
+	if done.Status != LoginSuccess || done.SessionToken == "" {
+		t.Fatalf("done: %+v", done)
+	}
+}
+
 func TestTOTPBackupCodeLogin(t *testing.T) {
 	e := newTestEnv(t)
 	ctx := context.Background()

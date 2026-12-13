@@ -45,6 +45,12 @@ var (
 	// ErrPasswordStepRequired — шаг пароля ещё не пройден (нужен TOTP-шаг
 	// только после PasswordLogin).
 	ErrPasswordStepRequired = errors.New("oidc: password step required before totp step")
+	// ErrInvalidLoginResult — CompleteLoginWithResult получил результат,
+	// который не является успешным логином (не LoginSuccess).
+	ErrInvalidLoginResult = errors.New("oidc: login result is not a successful login")
+	// ErrRequestMismatch — результат финализирован для другого запроса
+	// входа (res.OIDCRequestID != requestID).
+	ErrRequestMismatch = errors.New("oidc: login result belongs to another auth request")
 )
 
 // Дефолты конфигурации.

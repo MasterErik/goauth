@@ -156,7 +156,7 @@ func (s *Server) login2FA(w http.ResponseWriter, r *http.Request) {
 	c, cookieErr := r.Cookie(totpChallengeCookieName)
 	// Федеративный путь: challenge в cookie, результат уже у брокера.
 	if requestID != "" && cookieErr == nil && c.Value != "" {
-		res, err := s.cfg.cfg.Broker.CompleteTOTPLogin(r.Context(), c.Value, code)
+		res, err := s.cfg.cfg.Broker.CompleteTOTPLoginForRequest(r.Context(), c.Value, code, requestID)
 		if err != nil {
 			slog.Warn("federated totp failed")
 			s.renderPage(w, http.StatusUnauthorized, "login2fa.html", pageData{

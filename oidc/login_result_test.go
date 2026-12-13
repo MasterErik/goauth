@@ -54,6 +54,43 @@ func TestCompleteLoginWithResultDoneAndNegatives(t *testing.T) {
 	}
 }
 
+// TestCompleteLoginWithResultGuards — res.Status != LoginSuccess →
+// ErrInvalidLoginResult; непустой res.OIDCRequestID != requestID →
+// ErrRequestMismatch; guards НЕ помечают запрос done (валидный res после
+// отказа всё ещё завершает его).
+func TestCompleteLoginWithResultGuards(t *testing.T) {
+	env := setupEnv(t, 0)
+	rid, resp := env.authorize(t, defaultScopes, s256(testVerifier), "S256")
+	if resp.StatusCode != http.StatusFound || rid == "" {
+		t.Fatalf("authorize status %d", resp.StatusCode)
+	}
+	res := finalizeLikeOAuthCallback(t, env)
+
+	// Не-успешный результат (TOTP-прерывание) — ErrInvalidLoginResult.
+	totpRes := res
+	totpRes.Status = broker.LoginTOTPRequired
+	if err := env.storage.CompleteLoginWithResult(context.Background(), rid, totpRes, nil); !errors.Is(err, ErrInvalidLoginResult) {
+		t.Fatalf("totp status guard: err %v, want ErrInvalidLoginResult", err)
+	}
+	// Результат «чужого» запроса — ErrRequestMismatch.
+	mismatch := res
+	mismatch.OIDCRequestID = "req-other-42"
+	if err := env.storage.CompleteLoginWithResult(context.Background(), rid, mismatch, nil); !errors.Is(err, ErrRequestMismatch) {
+		t.Fatalf("request mismatch guard: err %v, want ErrRequestMismatch", err)
+	}
+	// Guards не сожгли запрос: совпавший OIDCRequestID завершает успешно.
+	matched := res
+	matched.OIDCRequestID = rid
+	if err := env.storage.CompleteLoginWithResult(context.Background(), rid, matched, nil); err != nil {
+		t.Fatalf("complete with matching result: %v", err)
+	}
+	code := env.callbackCode(t, rid)
+	status, tr := env.exchangeCode(t, code, testVerifier)
+	if status != http.StatusOK || tr.RefreshToken == "" {
+		t.Fatalf("exchange after guards: status %d: %+v", status, tr)
+	}
+}
+
 func TestCompleteLoginWithResultSurvivesRestart(t *testing.T) {
 	env := setupEnv(t, 0)
 	rid, resp := env.authorize(t, defaultScopes, s256(testVerifier), "S256")

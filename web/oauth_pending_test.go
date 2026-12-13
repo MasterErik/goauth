@@ -318,3 +318,53 @@ func TestFederatedTOTPCompletesPending(t *testing.T) {
 		t.Fatalf("federated totp redirect = %q", loc)
 	}
 }
+
+// TestFederatedTOTPRequestMismatch: challenge выдан для rid, форма с чужим
+// request_id отклоняется (401) и НЕ сжигает challenge — повторная отправка
+// с верным rid завершает флоу (login2FA федеративная ветка обязана звать
+// CompleteTOTPLoginForRequest с request_id из формы).
+func TestFederatedTOTPRequestMismatch(t *testing.T) {
+	up := newFakeUpstream(t)
+	up.mu.Lock()
+	up.email = wEmail
+	up.mu.Unlock()
+	env := newFedEnv(t, up)
+	env.registerAndConfirm(t)
+
+	user := env.userByEmail(t)
+	enr, err := env.broker.BeginTOTPEnrollment(context.Background(), user.Sub)
+	if err != nil {
+		t.Fatalf("begin enrollment: %v", err)
+	}
+	code0, err := totp.CodeAt(enr.Secret, totp.Timestep(time.Now()))
+	if err != nil {
+		t.Fatalf("code: %v", err)
+	}
+	if _, err := env.broker.ConfirmTOTPEnrollment(context.Background(), user.Sub, code0); err != nil {
+		t.Fatalf("confirm enrollment: %v", err)
+	}
+
+	rid := pendingRequestID(t, env)
+	authURL := beginFed(t, env, rid)
+	up.setNonceFromAuthURL(t, authURL)
+	resp := callbackFed(t, env, stateFromAuthURL(t, authURL))
+	_ = bodyOf(t, resp)
+	mustStatus(t, resp, http.StatusOK, "federated totp challenge")
+
+	// Чужой request_id: 401, challenge жив.
+	wrongCode, err := totp.CodeAt(enr.Secret, totp.Timestep(time.Now())+1)
+	if err != nil {
+		t.Fatalf("code: %v", err)
+	}
+	resp = env.postForm(t, "/login/2fa", url.Values{"request_id": {"req-not-mine"}, "code": {wrongCode}})
+	_ = bodyOf(t, resp)
+	mustStatus(t, resp, http.StatusUnauthorized, "federated totp wrong request id")
+
+	// Верный request_id тем же (не израсходованным) кодом — завершение.
+	resp = env.postForm(t, "/login/2fa", url.Values{"request_id": {rid}, "code": {wrongCode}})
+	defer func() { _ = resp.Body.Close() }()
+	mustStatus(t, resp, http.StatusSeeOther, "federated totp after mismatch")
+	if loc := resp.Header.Get("Location"); !strings.HasPrefix(loc, "/authorize/callback?id="+rid) {
+		t.Fatalf("federated totp redirect = %q", loc)
+	}
+}

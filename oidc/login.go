@@ -183,11 +183,23 @@ func (s *Storage) markDoneAndPersist(ctx context.Context, st *authRequestState, 
 // УЖЕ финализированным брокером (HandleOAuthCallback создаёт сессию и
 // refresh-семью внутри finishLogin). amr — значения для id_token
 // ([]string{"otp"} при федеративном логине с TOTP, nil — без 2FA).
+// Guards до markDoneAndPersist: res.Status != LoginSuccess →
+// ErrInvalidLoginResult; непустой res.OIDCRequestID != requestID →
+// ErrRequestMismatch (результат «чужого» запроса не завершает этот).
 // Повторный вызов — ErrRequestDone.
 func (s *Storage) CompleteLoginWithResult(ctx context.Context, requestID string, res broker.LoginResult, amr []string) error {
 	st, err := s.pendingState(ctx, requestID)
 	if err != nil {
 		return err
+	}
+	if st.Done() {
+		return ErrRequestDone
+	}
+	if res.Status != broker.LoginSuccess {
+		return ErrInvalidLoginResult
+	}
+	if res.OIDCRequestID != "" && res.OIDCRequestID != requestID {
+		return ErrRequestMismatch
 	}
 	return s.markDoneAndPersist(ctx, st, res, res.User.Sub, amr)
 }

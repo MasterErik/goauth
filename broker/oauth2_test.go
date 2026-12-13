@@ -691,12 +691,30 @@ func TestOAuthRequestIDPlumbing(t *testing.T) {
 	if err != nil {
 		t.Fatalf("code at: %v", err)
 	}
-	done, err := e2.svc.CompleteTOTPLogin(ctx, res2.TOTPChallenge, code)
+	// Привязка challenge к rid: чужой requestID (и пустой) — ErrTOTPInvalid,
+	// challenge НЕ сжигается; верный requestID — успех.
+	if _, err := e2.svc.CompleteTOTPLoginForRequest(ctx, res2.TOTPChallenge, code, "req-other-999"); !errors.Is(err, ErrTOTPInvalid) {
+		t.Fatalf("wrong request id: err=%v, want ErrTOTPInvalid", err)
+	}
+	if _, err := e2.svc.CompleteTOTPLogin(ctx, res2.TOTPChallenge, code); !errors.Is(err, ErrTOTPInvalid) {
+		t.Fatalf("empty request id on bound challenge: err=%v, want ErrTOTPInvalid", err)
+	}
+	if e2.fake.sessionCount() != 0 {
+		t.Fatal("mismatched request id must not finalize login")
+	}
+	done, err := e2.svc.CompleteTOTPLoginForRequest(ctx, res2.TOTPChallenge, code, rid)
 	if err != nil {
 		t.Fatalf("complete: %v", err)
 	}
 	if done.Status != LoginSuccess || done.User.UserID != local.ID {
 		t.Fatalf("done: %+v", done)
+	}
+	if done.OIDCRequestID != rid {
+		t.Fatalf("done oidc_request_id = %q, want %q", done.OIDCRequestID, rid)
+	}
+	// После погашения повтор с верным requestID — ErrTOTPInvalid.
+	if _, err := e2.svc.CompleteTOTPLoginForRequest(ctx, res2.TOTPChallenge, code, rid); !errors.Is(err, ErrTOTPInvalid) {
+		t.Fatalf("challenge reuse: err=%v, want ErrTOTPInvalid", err)
 	}
 }
 
