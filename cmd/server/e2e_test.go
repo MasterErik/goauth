@@ -10,9 +10,11 @@ package main
 
 import (
 	"context"
+	"crypto"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
+	"crypto/rsa"
 	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
@@ -23,9 +25,11 @@ import (
 	"math/big"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"os"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -129,7 +133,7 @@ type e2eEnv struct {
 	endp     map[string]string
 }
 
-func newE2EEnv(t *testing.T) *e2eEnv {
+func newE2EEnv(t *testing.T, providerFactory ...func(baseURL string) map[string]broker.OAuthProvider) *e2eEnv {
 	t.Helper()
 
 	kr, err := icrypto.NewKeyring(map[string][]byte{"k1": []byte("01234567890123456789012345678901")}, "k1")
@@ -165,6 +169,11 @@ func newE2EEnv(t *testing.T) *e2eEnv {
 	bcfg.Federated = db
 	bcfg.Hasher = hasher
 	bcfg.Keyring = kr
+	// Провайдеры федеративного входа (передаются из SSO-теста; redirect_uri
+	// строится от фактического baseURL тестового стенда).
+	if len(providerFactory) > 0 && providerFactory[0] != nil {
+		bcfg.Providers = providerFactory[0](baseURL)
+	}
 	svc, err := broker.NewAuthService(bcfg)
 	if err != nil {
 		t.Fatalf("broker: %v", err)
@@ -573,4 +582,378 @@ func jwtClaims(t *testing.T, token string) map[string]any {
 		t.Fatalf("jwt claims json: %v", err)
 	}
 	return c
+}
+
+// --- SSO: федеративный вход через внешний провайдер --------------------------
+
+// fakeSSOUpstream — фейковый внешний OIDC-провайдер: /authorize выдаёт код,
+// /token подписывает id_token RS256 (RS256-ключ теста), /jwks отдаёт публику.
+type fakeSSOUpstream struct {
+	srv      *httptest.Server
+	key      *rsa.PrivateKey
+	kid      string
+	clientID string
+	redirect string // redirect_uri зарегистрированный у брокера
+
+	mu      sync.Mutex
+	subject string
+	email   string            // пусто => email в id_token не отдаётся
+	byState map[string]string // state -> nonce (captured на /authorize)
+}
+
+const ssoUpstreamSub = "upstream-sub-42"
+
+func newFakeSSOUpstream(t *testing.T) *fakeSSOUpstream {
+	t.Helper()
+	key, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatalf("rsa key: %v", err)
+	}
+	p := &fakeSSOUpstream{
+		key: key, kid: "sso-test-kid", clientID: "sso-upstream-client",
+		subject: ssoUpstreamSub, email: "sso-user@example.com",
+		byState: map[string]string{},
+	}
+	mux := http.NewServeMux()
+	mux.HandleFunc("/authorize", p.handleAuthorize)
+	mux.HandleFunc("/token", p.handleToken)
+	mux.HandleFunc("/jwks", p.handleJWKS)
+	p.srv = httptest.NewServer(mux)
+	t.Cleanup(p.srv.Close)
+	return p
+}
+
+// handleAuthorize: код выдаётся сразу (согласие не моделируем), nonce
+// запоминается по state, браузер уходит на redirect_uri брокера.
+func (p *fakeSSOUpstream) handleAuthorize(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	state := q.Get("state")
+	if state == "" {
+		http.Error(w, "no state", http.StatusBadRequest)
+		return
+	}
+	p.mu.Lock()
+	p.byState[state] = q.Get("nonce")
+	p.mu.Unlock()
+	u, _ := url.Parse(p.redirect)
+	uq := u.Query()
+	uq.Set("code", "good-upstream-code")
+	uq.Set("state", state)
+	u.RawQuery = uq.Encode()
+	http.Redirect(w, r, u.String(), http.StatusFound)
+}
+
+func (p *fakeSSOUpstream) handleToken(w http.ResponseWriter, r *http.Request) {
+	if err := r.ParseForm(); err != nil {
+		http.Error(w, "bad form", http.StatusBadRequest)
+		return
+	}
+	if r.Form.Get("grant_type") != "authorization_code" || r.Form.Get("code") != "good-upstream-code" {
+		http.Error(w, "bad grant", http.StatusBadRequest)
+		return
+	}
+	p.mu.Lock()
+	nonce := p.byState[r.Form.Get("state")]
+	subject, email := p.subject, p.email
+	p.mu.Unlock()
+	now := time.Now()
+	header := map[string]any{"alg": "RS256", "typ": "JWT", "kid": p.kid}
+	claims := map[string]any{
+		"iss": p.srv.URL, "aud": p.clientID, "sub": subject,
+		"nonce": nonce, "exp": now.Add(5 * time.Minute).Unix(), "iat": now.Unix(),
+	}
+	if email != "" {
+		claims["email"] = email
+		claims["email_verified"] = true
+	}
+	idToken, err := signRS256(p.key, header, claims)
+	if err != nil {
+		http.Error(w, "sign failed", http.StatusInternalServerError)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(map[string]any{
+		"access_token": "upstream-access", "token_type": "Bearer",
+		"expires_in": 3600, "id_token": idToken,
+	})
+}
+
+func (p *fakeSSOUpstream) handleJWKS(w http.ResponseWriter, _ *http.Request) {
+	pub := p.key.Public().(*rsa.PublicKey)
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(map[string]any{
+		"keys": []map[string]any{{
+			"kty": "RSA", "kid": p.kid, "use": "sig", "alg": "RS256",
+			"n": b64u(pub.N.Bytes()), "e": b64u(big.NewInt(int64(pub.E)).Bytes()),
+		}},
+	})
+}
+
+func b64u(b []byte) string { return base64.RawURLEncoding.EncodeToString(b) }
+
+func signRS256(key *rsa.PrivateKey, header, claims map[string]any) (string, error) {
+	hb, _ := json.Marshal(header)
+	cb, _ := json.Marshal(claims)
+	signing := b64u(hb) + "." + b64u(cb)
+	sum := sha256.Sum256([]byte(signing))
+	sig, err := rsa.SignPKCS1v15(rand.Reader, key, crypto.SHA256, sum[:])
+	if err != nil {
+		return "", err
+	}
+	return signing + "." + b64u(sig), nil
+}
+
+// setNoEmail: второй проход — тот же subject, email в id_token отсутствует.
+func (p *fakeSSOUpstream) setNoEmail() {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.email = ""
+}
+
+// doAbs — как do, но с абсолютным URL (upstream живёт на своём порту).
+func (e *e2eEnv) doAbs(t *testing.T, method, rawURL string, form url.Values) (*http.Response, string) {
+	t.Helper()
+	var body io.Reader
+	if form != nil {
+		body = strings.NewReader(form.Encode())
+	}
+	req, err := http.NewRequest(method, rawURL, body)
+	if err != nil {
+		t.Fatalf("new request %s: %v", rawURL, err)
+	}
+	if form != nil {
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	}
+	for name, val := range e.cookies {
+		req.AddCookie(&http.Cookie{Name: name, Value: val})
+	}
+	resp, err := e.client.Do(req)
+	if err != nil {
+		t.Fatalf("%s %s: %v", method, rawURL, err)
+	}
+	for _, c := range resp.Cookies() {
+		if c.Value == "" {
+			delete(e.cookies, c.Name)
+		} else {
+			e.cookies[c.Name] = c.Value
+		}
+	}
+	raw, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatalf("read body %s: %v", rawURL, err)
+	}
+	_ = resp.Body.Close()
+	return resp, string(raw)
+}
+
+// federatedHop: begin (с request_id или без) -> upstream authorize -> callback.
+// Возвращает Location последнего hop'а на стороне goauth (OP-callback или /profile).
+func federatedHop(t *testing.T, e *e2eEnv, up *fakeSSOUpstream, providerID, requestID string) string {
+	t.Helper()
+	begin := "/oauth/" + providerID + "/begin"
+	if requestID != "" {
+		begin += "?request_id=" + url.QueryEscape(requestID)
+	}
+	resp, body := e.do(t, http.MethodGet, begin, nil)
+	authURL := resp.Header.Get("Location")
+	if resp.StatusCode != http.StatusSeeOther || authURL == "" || !strings.HasPrefix(authURL, up.srv.URL) {
+		t.Fatalf("begin: status %d location %q body %s", resp.StatusCode, authURL, body)
+	}
+	// upstream: authorize -> 303 на callback брокера (code+state).
+	resp, body = e.doAbs(t, http.MethodGet, authURL, nil)
+	cbURL := resp.Header.Get("Location")
+	if resp.StatusCode != http.StatusFound || !strings.HasPrefix(cbURL, e.srvURL+"/oauth/"+providerID+"/callback") {
+		t.Fatalf("upstream authorize: status %d location %q body %s", resp.StatusCode, cbURL, body)
+	}
+	// callback брокера: CompleteLoginWithResult -> OP authorization callback.
+	resp, body = e.do(t, http.MethodGet, strings.TrimPrefix(cbURL, e.srvURL), nil)
+	loc := resp.Header.Get("Location")
+	if resp.StatusCode != http.StatusSeeOther || loc == "" {
+		t.Fatalf("federated callback: status %d location %q body %s", resp.StatusCode, loc, body)
+	}
+	return loc
+}
+
+// verifyWithOPJWKS: подпись access-токена по ключам goauth OP через реальный
+// HTTP-запрос к jwks_uri (никаких подмен логики под тестом).
+func verifyWithOPJWKS(t *testing.T, e *e2eEnv, token string) {
+	t.Helper()
+	jwksBody, err := e.fetchBody(t, e.endp["jwks"])
+	if err != nil {
+		t.Fatalf("jwks: %v", err)
+	}
+	var jwks struct {
+		Keys []struct {
+			Kid string `json:"kid"`
+			N   string `json:"n"`
+			E   string `json:"e"`
+		} `json:"keys"`
+	}
+	if err := json.Unmarshal([]byte(jwksBody), &jwks); err != nil {
+		t.Fatalf("jwks decode: %v", err)
+	}
+	if len(jwks.Keys) == 0 {
+		t.Fatalf("empty JWKS")
+	}
+	parts := strings.Split(token, ".")
+	if len(parts) != 3 {
+		t.Fatalf("not a JWT")
+	}
+	var hdr map[string]any
+	raw, _ := base64.RawURLEncoding.DecodeString(parts[0])
+	if err := json.Unmarshal(raw, &hdr); err != nil {
+		t.Fatalf("jwt header: %v", err)
+	}
+	kid, _ := hdr["kid"].(string)
+	var key *rsa.PublicKey
+	for _, k := range jwks.Keys {
+		if k.Kid == kid {
+			nBytes, _ := base64.RawURLEncoding.DecodeString(k.N)
+			eBytes, _ := base64.RawURLEncoding.DecodeString(k.E)
+			key = &rsa.PublicKey{N: new(big.Int).SetBytes(nBytes), E: int(new(big.Int).SetBytes(eBytes).Int64())}
+		}
+	}
+	if key == nil {
+		t.Fatalf("kid %q not in OP JWKS", kid)
+	}
+	sig, err := base64.RawURLEncoding.DecodeString(parts[2])
+	if err != nil {
+		t.Fatalf("sig decode: %v", err)
+	}
+	sum := sha256.Sum256([]byte(parts[0] + "." + parts[1]))
+	if err := rsa.VerifyPKCS1v15(key, crypto.SHA256, sum[:], sig); err != nil {
+		t.Fatalf("OP signature verify: %v", err)
+	}
+}
+
+// TestE2ESSOBrokerFlow: публичный клиент с PKCE S256 идёт через OP authorize,
+// логин-страницу с request_id, федеративный begin/upstream/callback, возврат
+// в OP-callback, обмен кода на /token без client_secret; sub равен upstream
+// subject (SubjectAsLocalSub); повторный вход без email в id_token проходит
+// по биндингу; прямой федеративный вход без request_id ведёт на /profile.
+func TestE2ESSOBrokerFlow(t *testing.T) {
+	up := newFakeSSOUpstream(t)
+	up.redirect = "/oauth/sso-upstream/callback"
+	e := newE2EEnv(t, func(baseURL string) map[string]broker.OAuthProvider {
+		up.mu.Lock()
+		up.redirect = baseURL + "/oauth/sso-upstream/callback"
+		up.mu.Unlock()
+		return map[string]broker.OAuthProvider{
+			"sso-upstream": {
+				ClientID: up.clientID, ClientSecret: "sso-upstream-secret",
+				RedirectURL: up.redirect,
+				AuthURL:     up.srv.URL + "/authorize", TokenURL: up.srv.URL + "/token",
+				Issuer: up.srv.URL, JWKSURL: up.srv.URL + "/jwks",
+				Scopes: []string{"openid", "email"}, OIDC: true,
+				TrustEmailForLinking: true, SubjectAsLocalSub: true,
+			},
+		}
+	})
+
+	runSSOPass := func(withEmail bool) string {
+		t.Helper()
+		if !withEmail {
+			up.setNoEmail()
+		}
+		e.cookies = map[string]string{} // новая «браузерная» сессия на проход
+		rid := e.authorizeStart(t)
+		loc := federatedHop(t, e, up, "sso-upstream", rid)
+		if !strings.HasPrefix(loc, "/") {
+			t.Fatalf("OP callback redirect not relative: %q", loc)
+		}
+		resp, body := e.do(t, http.MethodGet, loc, nil)
+		loc2 := resp.Header.Get("Location")
+		if (resp.StatusCode != http.StatusSeeOther && resp.StatusCode != http.StatusFound) ||
+			!strings.HasPrefix(loc2, e2eRedirect) {
+			t.Fatalf("OP finalize: status %d location %q body %s", resp.StatusCode, loc2, body)
+		}
+		u, err := url.Parse(loc2)
+		if err != nil {
+			t.Fatalf("finalize location parse: %v", err)
+		}
+		if u.Query().Get("state") != "e2e-state" {
+			t.Fatalf("state mismatch: %q", loc2)
+		}
+		code := u.Query().Get("code")
+		if code == "" {
+			t.Fatalf("no code in %q", loc2)
+		}
+		// Обмен кода: только client_id + code_verifier, без секрета.
+		form := url.Values{
+			"grant_type":    {"authorization_code"},
+			"code":          {code},
+			"redirect_uri":  {e2eRedirect},
+			"client_id":     {e2eClientID},
+			"code_verifier": {e.verifier},
+		}
+		if form.Get("client_secret") != "" {
+			t.Fatalf("client_secret must not be sent by public client")
+		}
+		status, tr, hdr := e.postToken(t, form)
+		if status != http.StatusOK {
+			t.Fatalf("token exchange: %d %v", status, tr)
+		}
+		if hdr.Get("Cache-Control") != "no-store" {
+			t.Fatalf("token cache-control = %q", hdr.Get("Cache-Control"))
+		}
+		access, _ := tr["access_token"].(string)
+		idToken, _ := tr["id_token"].(string)
+		if access == "" || idToken == "" {
+			t.Fatalf("token response missing access/id_token: %v", tr)
+		}
+		verifyWithOPJWKS(t, e, access)
+		claims := jwtClaims(t, access)
+		if claims["iss"] != e.issuer {
+			t.Fatalf("iss = %v, want %v", claims["iss"], e.issuer)
+		}
+		if aud := fmt.Sprintf("%v", claims["aud"]); !strings.Contains(aud, e2eClientID) {
+			t.Fatalf("aud = %v, want client %v", claims["aud"], e2eClientID)
+		}
+		if expf, _ := claims["exp"].(float64); expf <= float64(time.Now().Unix()) {
+			t.Fatalf("exp = %v in the past", claims["exp"])
+		}
+		tokenSub, _ := claims["sub"].(string)
+		if tokenSub != ssoUpstreamSub {
+			t.Fatalf("access sub = %q, want upstream subject %q", tokenSub, ssoUpstreamSub)
+		}
+		idc := jwtClaims(t, idToken)
+		if idc["nonce"] != "e2e-nonce" {
+			t.Fatalf("id_token nonce = %v, want e2e-nonce", idc["nonce"])
+		}
+		if withEmail != (idc["email"] != nil) {
+			t.Fatalf("id_token email presence = %v, want email=%v", idc["email"], withEmail)
+		}
+		return tokenSub
+	}
+
+	sub := runSSOPass(true)
+	// В БД пользователь создан с sub = upstream subject, без пароля.
+	var hasPassword bool
+	var nUsers int
+	err := setupPool.QueryRow(context.Background(),
+		`SELECT COUNT(*), BOOL_OR(password_hash IS NOT NULL) FROM auth.users WHERE sub = $1`,
+		ssoUpstreamSub).Scan(&nUsers, &hasPassword)
+	if err != nil {
+		t.Fatalf("query user: %v", err)
+	}
+	if nUsers != 1 || hasPassword {
+		t.Fatalf("users with sub %q: n=%d has_password=%v", ssoUpstreamSub, nUsers, hasPassword)
+	}
+
+	// Повторный вход тем же upstream-пользователем, email в id_token нет:
+	// вход по биндингу из первого прохода, тот же sub.
+	if sub2 := runSSOPass(false); sub2 != sub {
+		t.Fatalf("second pass sub = %q, want %q", sub2, sub)
+	}
+
+	// Прямой федеративный вход без request_id: callback ведёт на /profile.
+	e.cookies = map[string]string{}
+	loc := federatedHop(t, e, up, "sso-upstream", "")
+	if loc != "/profile" {
+		t.Fatalf("direct federated login redirect = %q, want /profile", loc)
+	}
+	resp, body := e.do(t, http.MethodGet, "/profile", nil)
+	if resp.StatusCode != http.StatusOK || !strings.Contains(body, "sso-user@example.com") {
+		t.Fatalf("profile: status %d body %s", resp.StatusCode, body)
+	}
 }
