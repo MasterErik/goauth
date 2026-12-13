@@ -166,7 +166,7 @@ func (s *Server) login2FA(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		clearCookie(w, totpChallengeCookieName, "/login")
-		if err := s.cfg.cfg.Storage.CompleteLoginWithResult(r.Context(), requestID, res); err != nil {
+		if err := s.cfg.cfg.Storage.CompleteLoginWithResult(r.Context(), requestID, res, []string{"otp"}); err != nil {
 			s.completeResultError(w, err)
 			return
 		}
@@ -540,7 +540,7 @@ func (s *Server) oauthCallback(w http.ResponseWriter, r *http.Request) {
 	if res.OIDCRequestID != "" {
 		// Запрос уже финализирован брокером: завершаем pending и
 		// возвращаем браузер в OP-callback (не на /profile).
-		if err := s.cfg.cfg.Storage.CompleteLoginWithResult(r.Context(), res.OIDCRequestID, res); err != nil {
+		if err := s.cfg.cfg.Storage.CompleteLoginWithResult(r.Context(), res.OIDCRequestID, res, nil); err != nil {
 			s.completeResultError(w, err)
 			return
 		}

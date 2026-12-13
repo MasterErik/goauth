@@ -152,41 +152,17 @@ func (s *Storage) CompleteLoginWithAMR(ctx context.Context, requestID string, us
 	return s.completeLogin(ctx, st, user, amr)
 }
 
-// CompleteLoginWithResult — завершение pending-запроса результатом,
-// УЖЕ финализированным брокером (HandleOAuthCallback создаёт сессию и
-// refresh-семью внутри finishLogin). Зеркалит completeLogin: помечает
-// Done, фиксирует subject и auth_time, сохраняет результат в state и
-// персистит снимок без секретов. Повторный вызов — ErrRequestDone.
-func (s *Storage) CompleteLoginWithResult(ctx context.Context, requestID string, res broker.LoginResult) error {
-	st, err := s.pendingState(ctx, requestID)
-	if err != nil {
-		return err
-	}
-	if st.Done() {
+// markDoneAndPersist — общий finish-путь: помечает pending-запрос done,
+// фиксирует subject, auth_time и amr, сохраняет результат и персистит
+// снимок. amr копируется (слайс не делится с вызывающим). Вызов на уже
+// завершённом запросе — ErrRequestDone. persistAuthRequest строго вне st.mu.
+func (s *Storage) markDoneAndPersist(ctx context.Context, st *authRequestState, res broker.LoginResult, subject string, amr []string) error {
+	st.mu.Lock()
+	if st.done {
+		st.mu.Unlock()
 		return ErrRequestDone
 	}
-	st.mu.Lock()
-	st.subject = res.User.Sub
-	st.done = true
-	st.authTime = s.cfg.now()
-	st.amr = nil
-	st.login = &res
-	// passwordUser больше не нужен: повторные шаги закрывает Done.
-	st.passwordUser = nil
-	st.mu.Unlock()
-	if err := s.persistAuthRequest(ctx, st); err != nil {
-		return fmt.Errorf("oidc: persist auth request: %w", err)
-	}
-	return nil
-}
-
-func (s *Storage) completeLogin(ctx context.Context, st *authRequestState, user broker.AuthenticatedUser, amr []string) (broker.LoginResult, error) {
-	res, err := s.cfg.cfg.Broker.FinalizeLogin(ctx, user)
-	if err != nil {
-		return broker.LoginResult{}, fmt.Errorf("oidc: finalize login: %w", err)
-	}
-	st.mu.Lock()
-	st.subject = user.Sub
+	st.subject = subject
 	st.done = true
 	st.authTime = s.cfg.now()
 	st.amr = append([]string(nil), amr...)
@@ -198,7 +174,31 @@ func (s *Storage) completeLogin(ctx context.Context, st *authRequestState, user 
 	// не попадают); при рестарте между логином и кодом обмен кода
 	// реконструируется из строки oauth_codes.
 	if err := s.persistAuthRequest(ctx, st); err != nil {
-		return broker.LoginResult{}, fmt.Errorf("oidc: persist auth request: %w", err)
+		return fmt.Errorf("oidc: persist auth request: %w", err)
+	}
+	return nil
+}
+
+// CompleteLoginWithResult — завершение pending-запроса результатом,
+// УЖЕ финализированным брокером (HandleOAuthCallback создаёт сессию и
+// refresh-семью внутри finishLogin). amr — значения для id_token
+// ([]string{"otp"} при федеративном логине с TOTP, nil — без 2FA).
+// Повторный вызов — ErrRequestDone.
+func (s *Storage) CompleteLoginWithResult(ctx context.Context, requestID string, res broker.LoginResult, amr []string) error {
+	st, err := s.pendingState(ctx, requestID)
+	if err != nil {
+		return err
+	}
+	return s.markDoneAndPersist(ctx, st, res, res.User.Sub, amr)
+}
+
+func (s *Storage) completeLogin(ctx context.Context, st *authRequestState, user broker.AuthenticatedUser, amr []string) (broker.LoginResult, error) {
+	res, err := s.cfg.cfg.Broker.FinalizeLogin(ctx, user)
+	if err != nil {
+		return broker.LoginResult{}, fmt.Errorf("oidc: finalize login: %w", err)
+	}
+	if err := s.markDoneAndPersist(ctx, st, res, user.Sub, amr); err != nil {
+		return broker.LoginResult{}, err
 	}
 	return res, nil
 }
