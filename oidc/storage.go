@@ -35,6 +35,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	jose "github.com/go-jose/go-jose/v4"
@@ -67,7 +68,15 @@ type Storage struct {
 	usedCodes   map[string]usedCode
 	refreshMeta map[string]*refreshMeta // hex(tokenHash) -> meta
 	accessMeta  map[string]*accessMeta  // jti -> meta
+
+	// cleanupLastUnix — atomic time-gate последнего CleanupRuntimeStates
+	// (unix-секунды); без mutex поверх s.mu и без тикеров.
+	cleanupLastUnix atomic.Int64
 }
+
+// runtimeCleanupInterval — минимальный интервал между вызовами
+// CleanupRuntimeStates (ленивая чистка не чаще раза в 10 минут).
+const runtimeCleanupInterval = 10 * time.Minute
 
 type usedCode struct {
 	familyID  string
@@ -304,15 +313,28 @@ func strValOrEmpty(p *string) string {
 // runtime возвращает персистентное хранилище или nil (режим памяти).
 func (s *Storage) runtime() store.OIDCRuntimeStore { return s.cfg.cfg.Runtime }
 
-// maybeCleanupRuntime — ленивая чистка истёкших runtime-строк без тикеров.
+// maybeCleanupRuntime — ленивая чистка истёкших runtime-строк: time-gate без
+// тикера — не чаще раза в runtimeCleanupInterval; часы — s.cfg.now(); gate —
+// atomic CAS по unix-времени (первый вызов проходит всегда, последний
+// зафиксированный интервал читается lock-free).
 func (s *Storage) maybeCleanupRuntime(ctx context.Context) {
 	rt := s.runtime()
 	if rt == nil {
 		return
 	}
-	if c, ok := rt.(runtimeCleaner); ok {
-		_ = c.CleanupRuntimeStates(ctx) // best-effort: чистка не блокирует флоу
+	c, ok := rt.(runtimeCleaner)
+	if !ok {
+		return
 	}
+	now := s.cfg.now().Unix()
+	last := s.cleanupLastUnix.Load()
+	if last != 0 && now-last < int64(runtimeCleanupInterval/time.Second) {
+		return
+	}
+	if !s.cleanupLastUnix.CompareAndSwap(last, now) {
+		return // параллельный вызов уже открыл окно чистки
+	}
+	_ = c.CleanupRuntimeStates(ctx) // best-effort: чистка не блокирует флоу
 }
 
 // persistAuthRequest пишет снимок pending-авторизации (без результата

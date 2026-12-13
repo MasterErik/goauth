@@ -90,12 +90,13 @@ func (db *DB) DeleteRuntimeStateByFamily(ctx context.Context, familyID string) e
 	return nil
 }
 
-// CleanupRuntimeStates — ленивая чистка истёкших runtime-строк (вызывается
-// из горячих путей oidc-адаптера; собственных тикеров нет).
+// CleanupRuntimeStates — ленивая чистка истёкших runtime-строк батчами
+// ≤1000 (вызывается из горячих путей oidc-адаптера не чаще раза в 10 минут;
+// собственных тикеров нет). Остаток добивается повторными вызовами.
 func (db *DB) CleanupRuntimeStates(ctx context.Context) error {
 	ctx, cancel := withTimeout(ctx)
 	defer cancel()
-	if _, err := juice.ExecContext(ctx, db.engine, stStateCleanupExpired, nil); err != nil {
+	if _, err := juice.ExecContext(ctx, db.engine, stStateCleanupUpdated, nil); err != nil {
 		return fmt.Errorf("postgres: cleanup runtime states: %w", mapErr(err))
 	}
 	return nil

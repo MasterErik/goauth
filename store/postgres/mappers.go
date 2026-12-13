@@ -76,7 +76,7 @@ const (
 	stStateDelete          = "goauth.runtime.stateDelete"
 	stStateDeleteBySubject = "goauth.runtime.stateDeleteBySubject"
 	stStateDeleteByFamily  = "goauth.runtime.stateDeleteByFamily"
-	stStateCleanupExpired  = "goauth.runtime.stateCleanupExpired"
+	stStateCleanupUpdated  = "goauth.runtime.stateCleanupUpdated"
 	stFederatedLink        = "goauth.runtime.federatedLink"
 	stFederatedUser        = "goauth.runtime.federatedUser"
 	stSessionTouch         = "goauth.runtime.sessionTouchLastSeen"

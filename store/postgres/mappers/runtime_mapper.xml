@@ -41,9 +41,13 @@
         WHERE family_id = #{FamilyID}
     </delete>
 
-    <delete id="stateCleanupExpired">
+    <delete id="stateCleanupUpdated">
         DELETE FROM auth.oidc_runtime_states
-        WHERE expires_at &lt;= now()
+        WHERE id IN (
+            SELECT id FROM auth.oidc_runtime_states
+            WHERE expires_at &lt;= now()
+            LIMIT 1000
+        )
     </delete>
 
     <!-- федеративные линковки (этап 4 gap, этап 6) -->
