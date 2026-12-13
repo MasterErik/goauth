@@ -55,6 +55,9 @@ type fakeStore struct {
 	// новый Storage поверх того же fakeStore.
 	runtime map[string]store.RuntimeState // kind|key -> row
 
+	// fedLinks — "provider:subject" -> userID (федеративная линковка).
+	fedLinks map[string]int64
+
 	refreshSeq int
 	keyCreates int
 }
@@ -72,7 +75,37 @@ func newFakeStore() *fakeStore {
 		totpFail:  map[int64]int{},
 		totpLock:  map[int64]time.Time{},
 		runtime:   map[string]store.RuntimeState{},
+		fedLinks:  map[string]int64{},
 	}
+}
+
+// --- federated identities (тесты федеративного входа) -------------------------------
+
+func (f *fakeStore) UserByFederatedIdentity(_ context.Context, provider, subject string) (store.User, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	userID, ok := f.fedLinks[provider+":"+subject]
+	if !ok {
+		return store.User{}, store.ErrNotFound
+	}
+	u, ok := f.users[userID]
+	if !ok || u.DeletedAt != nil {
+		return store.User{}, store.ErrNotFound
+	}
+	return u, nil
+}
+
+func (f *fakeStore) LinkFederatedIdentity(_ context.Context, userID int64, provider, subject string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if _, ok := f.users[userID]; !ok {
+		return store.ErrNotFound
+	}
+	if f.fedLinks == nil {
+		f.fedLinks = map[string]int64{}
+	}
+	f.fedLinks[provider+":"+subject] = userID
+	return nil
 }
 
 func fakeRandToken(prefix string) string {

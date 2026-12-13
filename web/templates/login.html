@@ -8,7 +8,7 @@
 {{if .RequestID}}<p>Вход выполняется по запросу приложения {{.ClientID}} (области: {{.Scopes}}).</p>{{end}}
 {{if .OAuthProviders}}
 <div class="oauth">
-{{range .OAuthProviders}}<a href="/oauth/{{.}}/begin">Войти через {{.}}</a>{{end}}
+{{range .OAuthProviders}}<a href="/oauth/{{.}}/begin{{if $.RequestID}}?request_id={{$.RequestID}}{{end}}">Войти через {{.}}</a>{{end}}
 </div>
 {{end}}
 <p><a href="/register">Регистрация</a> · <a href="/password-reset">Забыли пароль?</a></p>

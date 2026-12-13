@@ -144,13 +144,37 @@ func (s *Server) loginFailed(w http.ResponseWriter, email string) {
 }
 
 // login2FA — завершение логина кодом второго фактора: прямого (challenge
-// из cookie) или внутри OIDC-флоу (request_id + challenge из формы).
+// из cookie), внутри OIDC-флоу (request_id + challenge из формы) или
+// федеративного (request_id + challenge из cookie, результат уже
+// финализирован брокером — CompleteLoginWithResult).
 func (s *Server) login2FA(w http.ResponseWriter, r *http.Request) {
 	if !parsePost(w, r) {
 		return
 	}
 	code := formString(r, "code", 16)
-	if requestID := formString(r, "request_id", 256); requestID != "" {
+	requestID := formString(r, "request_id", 256)
+	c, cookieErr := r.Cookie(totpChallengeCookieName)
+	// Федеративный путь: challenge в cookie, результат уже у брокера.
+	if requestID != "" && cookieErr == nil && c.Value != "" {
+		res, err := s.cfg.cfg.Broker.CompleteTOTPLogin(r.Context(), c.Value, code)
+		if err != nil {
+			slog.Warn("federated totp failed")
+			s.renderPage(w, http.StatusUnauthorized, "login2fa.html", pageData{
+				Title: "Второй фактор", RequestID: requestID,
+				Flash: "Код неверен или истёк.", FlashClass: "error",
+			})
+			return
+		}
+		clearCookie(w, totpChallengeCookieName)
+		if err := s.cfg.cfg.Storage.CompleteLoginWithResult(r.Context(), requestID, res); err != nil {
+			s.completeResultError(w, err)
+			return
+		}
+		setSessionCookie(w, res.SessionToken, res.SessionExpiry)
+		s.authCallbackRedirect(w, r, requestID)
+		return
+	}
+	if requestID != "" {
 		challenge := formString(r, "challenge", 256)
 		out, err := s.cfg.cfg.Storage.TOTPLogin(r.Context(), requestID, code)
 		if err != nil || !out.Done {
@@ -162,8 +186,7 @@ func (s *Server) login2FA(w http.ResponseWriter, r *http.Request) {
 		s.authCallbackRedirect(w, r, requestID)
 		return
 	}
-	c, err := r.Cookie(totpChallengeCookieName)
-	if err != nil || c.Value == "" {
+	if cookieErr != nil || c.Value == "" {
 		s.renderPage(w, http.StatusBadRequest, "login.html", pageData{
 			Title: "Вход", Flash: "Сессия входа истекла. Начните заново.", FlashClass: "error",
 		})
@@ -189,22 +212,25 @@ func (s *Server) totpChallengePage(w http.ResponseWriter, requestID, challenge s
 	})
 }
 
-// login2FAOIDC вызывается из oauthCallback/loginSubmit OIDC-ветки.
-func (s *Server) login2FAOIDC(w http.ResponseWriter, r *http.Request) {
-	if !parsePost(w, r) {
-		return
+// completeResultError — pending-запрос не дожил до завершения (повтор
+// callback, истёкший запрос): message-страницы 409/410, без редиректа
+// на /profile; прочие ошибки — generic 500.
+func (s *Server) completeResultError(w http.ResponseWriter, err error) {
+	switch {
+	case errors.Is(err, oidc.ErrRequestDone):
+		s.renderPage(w, http.StatusConflict, "message.html", pageData{
+			Title: "Вход уже выполнен", Text: "Запрос авторизации уже завершён. Начните вход заново.",
+		})
+	case errors.Is(err, oidc.ErrRequestNotFound):
+		s.renderPage(w, http.StatusGone, "message.html", pageData{
+			Title: "Вход истёк", Text: "Запрос авторизации не найден или истёк. Начните вход заново.",
+		})
+	default:
+		slog.Warn("complete login with result failed", "err", err)
+		s.renderPage(w, http.StatusInternalServerError, "message.html", pageData{
+			Title: "Ошибка входа", Text: "Не удалось завершить вход. Начните заново.",
+		})
 	}
-	requestID := formString(r, "request_id", 256)
-	challenge := formString(r, "challenge", 256)
-	code := formString(r, "code", 16)
-	out, err := s.cfg.cfg.Storage.TOTPLogin(r.Context(), requestID, code)
-	if err != nil || !out.Done {
-		slog.Warn("oidc totp failed", "err", err != nil)
-		s.totpChallengePage(w, requestID, challenge)
-		return
-	}
-	setSessionCookie(w, out.Result.SessionToken, out.Result.SessionExpiry)
-	s.authCallbackRedirect(w, r, requestID)
 }
 
 // authCallbackRedirect — браузер обратно в OP-callback zitadel.
@@ -442,9 +468,26 @@ func (s *Server) logoutSubmit(w http.ResponseWriter, r *http.Request) {
 }
 
 // oauthBegin стартует федеративный вход: state-cookie ставит брокер.
+// request_id (OIDC-флоу) валидируется до старта upstream и пробрасывается
+// в state-cookie (вернётся в LoginResult.OIDCRequestID).
 func (s *Server) oauthBegin(w http.ResponseWriter, r *http.Request) {
 	providerID := r.PathValue("provider")
-	authURL, cookieValue, err := s.cfg.cfg.Broker.BeginOAuthFlow(r.Context(), providerID)
+	requestID := r.URL.Query().Get("request_id")
+	if requestID != "" {
+		if _, err := s.cfg.cfg.Storage.PendingRequest(r.Context(), requestID); err != nil {
+			s.renderPage(w, http.StatusGone, "message.html", pageData{
+				Title: "Вход истёк", Text: "Запрос авторизации не найден или истёк. Начните вход заново.",
+			})
+			return
+		}
+	}
+	var authURL, cookieValue string
+	var err error
+	if requestID != "" {
+		authURL, cookieValue, err = s.cfg.cfg.Broker.BeginOAuthFlowForRequest(r.Context(), providerID, requestID)
+	} else {
+		authURL, cookieValue, err = s.cfg.cfg.Broker.BeginOAuthFlow(r.Context(), providerID)
+	}
 	if err != nil {
 		slog.Warn("oauth begin failed", "provider", providerID)
 		s.renderPage(w, http.StatusBadRequest, "message.html", pageData{
@@ -484,7 +527,23 @@ func (s *Server) oauthCallback(w http.ResponseWriter, r *http.Request) {
 			Path: "/login", HttpOnly: true, SameSite: http.SameSiteLaxMode,
 			MaxAge: int(time.Duration(5 * time.Minute).Seconds()),
 		})
+		if res.OIDCRequestID != "" {
+			// Федеративный путь внутри OIDC-флоу: форма тащит request_id.
+			s.totpChallengePage(w, res.OIDCRequestID, res.TOTPChallenge)
+			return
+		}
 		s.renderPage(w, http.StatusOK, "login2fa.html", pageData{Title: "Второй фактор"})
+		return
+	}
+	if res.OIDCRequestID != "" {
+		// Запрос уже финализирован брокером: завершаем pending и
+		// возвращаем браузер в OP-callback (не на /profile).
+		if err := s.cfg.cfg.Storage.CompleteLoginWithResult(r.Context(), res.OIDCRequestID, res); err != nil {
+			s.completeResultError(w, err)
+			return
+		}
+		setSessionCookie(w, res.SessionToken, res.SessionExpiry)
+		s.authCallbackRedirect(w, r, res.OIDCRequestID)
 		return
 	}
 	setSessionCookie(w, res.SessionToken, res.SessionExpiry)

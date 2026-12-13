@@ -135,6 +135,7 @@ func newWebEnvOpt(t *testing.T, extra func(*broker.Config)) *webEnv {
 	bcfg.EmailTokens = fake
 	bcfg.Totp = fake
 	bcfg.BackupCodes = fake
+	bcfg.Federated = tt // fakeStore: линковка федеративных идентичностей (тесты OAuth)
 	bcfg.Hasher = hasher
 	bcfg.Keyring = kr
 	if extra != nil {
@@ -154,10 +155,15 @@ func newWebEnvOpt(t *testing.T, extra func(*broker.Config)) *webEnv {
 		t.Fatalf("provider: %v", err)
 	}
 
+	// Кнопки провайдеров на странице логина — ключи broker.Config.Providers.
+	oauthIDs := []string{}
+	for id := range bcfg.Providers {
+		oauthIDs = append(oauthIDs, id)
+	}
 	server, err := New(Config{
 		Broker: svc, Provider: provider, Storage: storage,
 		Sessions: tt, Users: fake, SessionToucher: tt,
-		BaseURL: "https://auth.example.com",
+		BaseURL: "https://auth.example.com", OAuthProviders: oauthIDs,
 	})
 	if err != nil {
 		t.Fatalf("web server: %v", err)
