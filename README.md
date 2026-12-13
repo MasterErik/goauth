@@ -226,6 +226,8 @@ Atlas применённые так миграции не знает, для к�
 | `TOTP_ISSUER` | нет | `goauth` | issuer в otpauth-URI |
 | `ARGON_MEMORY_KIB` / `ARGON_ITERATIONS` / `ARGON_PARALLELISM` | нет | 19456/2/1 | параметры argon2id |
 | `PASSWORD_SEMAPHORE_CAP` | нет | `2` | предел параллельных хэширований |
+| `OAUTH_PROVIDER_IDS` | нет | пусто | список id внешних провайдеров через запятую (порядок сохраняется) |
+| `OAUTH_<ID>_*` | `CLIENT_ID`/`AUTH_URL`/`TOKEN_URL` — да | см. `docs/INTEGRATION.md` | переменные провайдера с id `<ID>` (префикс `OAUTH_` + верхний регистр id); детальная таблица и bootstrap-политика — `docs/INTEGRATION.md` |
 | `HTTP_READ_HEADER_TIMEOUT` / `HTTP_READ_TIMEOUT` / `HTTP_WRITE_TIMEOUT` / `HTTP_IDLE_TIMEOUT` / `HTTP_SHUTDOWN_TIMEOUT` | нет | 10s/30s/60s/2m/10s | таймауты http.Server и drain |
 
 Секреты передаются только через env; локальный `.env` в корне проекта
