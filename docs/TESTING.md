@@ -11,8 +11,22 @@ go build ./...
 go test -count=1 ./...        # все unit-пакеты
 ```
 
-`make check` = fmt-check + vet + build + test; на Windows без make —
-команды выше напрямую.
+`make check` = fmt-check + vet + build + test + db-validate + db-schema-drift;
+на Windows без make — команды выше напрямую (плюс `atlas migrate validate
+--env goauth --config file://db/atlas.hcl`).
+
+### Гейт дрейфа db/schema.sql (`db-schema-drift`)
+
+- `db/schema.hcl` — источник истины; `db/schema.sql` — сгенерированный
+  артефакт (`make db-schema-sql`), руками не редактируется.
+- Цель `make db-schema-drift` регенерирует схему во временный файл и
+  сравнивает её с коммитнутым `db/schema.sql`; непустой diff = ошибка
+  (лечится `make db-schema-sql`).
+- Для работы цели нужна отдельная пустая dev-БД: env `ATLAS_DEV_URL`.
+  Без него цель печатает предупреждение в stderr и пропускает проверку —
+  `check` остаётся runnable без dev-БД.
+- Merge-гейт оркестратора/CI обязан выставлять `ATLAS_DEV_URL`, чтобы
+  drift-проверка выполнялась, а не пропускалась.
 
 `go test -race ./...` на текущем Windows-хосте падает по среде, а не по
 коду: ThreadSanitizer не может выделить память
