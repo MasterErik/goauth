@@ -328,9 +328,12 @@ func (s *AuthService) HandleOAuthCallback(ctx context.Context, providerID, code,
 		return LoginResult{}, err
 	}
 	res, err := s.resolveFederatedLogin(ctx, providerID, p, claims)
+	if err != nil {
+		return LoginResult{}, err
+	}
 	// В том числе TOTP-ветка: результат finishLogin приходит отсюда.
 	res.OIDCRequestID = payload.RequestID
-	return res, err
+	return res, nil
 }
 
 func (s *AuthService) upstreamIdentity(ctx context.Context, providerID string, p OAuthProvider, token *oauth2.Token, expectedNonce string) (upstreamClaims, error) {

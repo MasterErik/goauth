@@ -634,6 +634,39 @@ func TestOAuthRequestIDPlumbing(t *testing.T) {
 	}
 }
 
+// TestOAuthRequestIDEmptyOnError: при ошибке линковки resolveFederatedLogin
+// возвращается нулевой LoginResult — OIDCRequestID пуст даже если RequestID
+// был в state-cookie.
+func TestOAuthRequestIDEmptyOnError(t *testing.T) {
+	key := testRSAKey(t)
+	clock := &testClock{t: time.Unix(1_700_000_000, 0).UTC()}
+	prov := newFakeProvider(t, key, clock.Now)
+	prov.email = "" // линковка упадёт с ErrOAuthEmailRequired
+	e := oauthEnv(t, prov, clock)
+	ctx := context.Background()
+
+	const rid = "req-err-1"
+	if _, cookieVal, err := e.svc.BeginOAuthFlowForRequest(ctx, "google", rid); err != nil {
+		t.Fatalf("begin for request: %v", err)
+	} else {
+		payload, err := e.svc.decryptState(cookieVal)
+		if err != nil {
+			t.Fatalf("decrypt state: %v", err)
+		}
+		prov.setExpectedNonce(payload.Nonce)
+		res, err := e.svc.HandleOAuthCallback(ctx, "google", "good-code", payload.State, cookieVal)
+		if !errors.Is(err, ErrOAuthEmailRequired) {
+			t.Fatalf("err=%v, want ErrOAuthEmailRequired", err)
+		}
+		if res != (LoginResult{}) {
+			t.Fatalf("result on error = %+v, want zero LoginResult", res)
+		}
+		if res.OIDCRequestID != "" {
+			t.Fatalf("oidc_request_id = %q, want empty", res.OIDCRequestID)
+		}
+	}
+}
+
 func TestOAuthSubjectAsLocalSub(t *testing.T) {
 	key := testRSAKey(t)
 	clock := &testClock{t: time.Unix(1_700_000_000, 0).UTC()}
