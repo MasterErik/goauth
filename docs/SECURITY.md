@@ -147,6 +147,62 @@ rsc.io/qr (BSD-Go, не MIT, ~52 КиБ), tuotoo/qrcode (~3 МиБ) — ни о�
 поддерживают ручной ввод. Пересмотр решения — при появлении подходящей
 библиотеки или выделенном бюджете на аудит собственного энкодера.
 
+## 7. Федеративный вход: траст userinfo, AMR, JWKS-кэш, таймауты
+
+### Userinfo-траст и границы доверия email
+
+- Plain-OAuth2 (без OIDC): идентичность берётся ИСКЛЮЧИТЕЛЬНО из userinfo
+  (`fetchUserInfo`: subject, email, email_verified) — id_token нет, проверять
+  нечего (`broker/oauth2.go`, ветка `else` в `fetchUpstreamClaims`).
+- OIDC: email берётся из id_token; если в id_token email ПУСТОЙ —
+  выполняется fallback в userinfo (subject сверяется, email и его
+  `email_verified` дозаполняются из userinfo). Fallback только при пустом
+  email в id_token — непустой email из id_token userinfo-значением не
+  перезаписывается.
+- Граница траста: `email_verified` от провайдера само по себе НЕ даёт
+  линковку. Линковка существующего локального аккаунта разрешена только при
+  `local.EmailVerified && providerVerified && trustedForLinking(providerID, p)`;
+  `trustedForLinking` = провайдер разрешён конфигом
+  (`OAUTH_<ID>_TRUST_EMAIL_FOR_LINKING`) И это не facebook (последний
+  исключается всегда, нормализация регистра/пробелов — «Facebook» не
+  обходится). Несоответствие — `ErrOAuthLinkingDenied` (pre-hijacking).
+
+### pendingTOTP — memory-only (принятое ограничение, решение D2=i)
+
+Незавершённый TOTP-логин (шаг «пароль принят, ждём второй фактор») живёт
+ТОЛЬКО в памяти процесса (`AuthService.pending` / тип `pendingTOTP` в
+`broker/broker.go`): challenge TTL 5 минут, истёкшие вычищаются лениво при
+Begin/Complete (без тикеров).
+Рестарт процесса = повторный логин с нуля; состояние fail-closed — после
+рестарта завершить начатый логин невозможно. Это осознанное ограничение
+(в отличие от персистентного OIDC runtime-состояния, §5).
+
+### AMR-семантика (id_token)
+
+- Пароль → `amr=["pwd"]`; пароль + TOTP → `["pwd","otp"]`.
+- Федеративный вход без 2FA → claim `amr` опускается.
+- Федеративный вход с подтверждённым TOTP → `["otp"]`.
+Реализация — единый finish-путь (`oidc/login.go`: `amrPassword`/`amrOTP`,
+`CompleteLoginWithAMR`/`CompleteLoginWithResult`). Восстановление кода после
+рестарта OP фиксирует `amr=["pwd"]` (см. §5) — двухфакторность уже выпущенного
+кода не восстанавливается.
+
+### JWKS-кэш upstream-провайдеров
+
+Ключи upstream OIDC-провайдеров кэшируются per-provider (по JWKS-URL) с TTL
+`JWKSCacheTTL` (по умолчанию 15 минут, `broker.Config`). При промахе по `kid`
+выполняется refetch, но не чаще одного раза в 2 секунды (anti-herd,
+`jwksRefetchMinInterval`); неудачный refetch существующий кэш не инвалидирует.
+Следствие: выведенный из ротации ключ остаётся валидным до TTL (≤15 минут по
+умолчанию). Свежесть проверяется при доступе — тикеров нет.
+
+### Upstream-таймауты
+
+Каждый upstream-сетевой вызов (token exchange, userinfo, JWKS) ограничен
+`broker.Config.UpstreamTimeout`, по умолчанию 10 секунд; в cmd/server — env
+`UPSTREAM_TIMEOUT` (см. таблицу в README). Отсутствие таймаута в конфиге
+невозможно: значение 0 подменяется дефолтом, отрицательное — ошибка конфигурации.
+
 ## 8. Инварианты: реализация и подтверждение тестами
 
 | Инвариант | Реализация (path:line) | Тест (name) |

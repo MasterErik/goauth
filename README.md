@@ -228,6 +228,7 @@ Atlas применённые так миграции не знает, для к�
 | `PASSWORD_SEMAPHORE_CAP` | нет | `2` | предел параллельных хэширований |
 | `OAUTH_PROVIDER_IDS` | нет | пусто | список id внешних провайдеров через запятую (порядок сохраняется); префиксы id (`OAUTH_<PREFIX>_`) обязаны быть уникальными (`Google,google` — ошибка при старте) |
 | `OAUTH_<ID>_*` | `CLIENT_ID`/`AUTH_URL`/`TOKEN_URL` — да | см. `docs/INTEGRATION.md` | переменные провайдера с id `<ID>` (префикс `OAUTH_` + верхний регистр id); детальная таблица и bootstrap-политика — `docs/INTEGRATION.md` |
+| `UPSTREAM_TIMEOUT` | нет | `10s` | лимит одного upstream-вызова внешнего провайдера (token exchange, userinfo, JWKS); пусто/`0` — дефолт, отрицательное — fail-fast |
 | `HTTP_READ_HEADER_TIMEOUT` / `HTTP_READ_TIMEOUT` / `HTTP_WRITE_TIMEOUT` / `HTTP_IDLE_TIMEOUT` / `HTTP_SHUTDOWN_TIMEOUT` | нет | 10s/30s/60s/2m/10s | таймауты http.Server и drain |
 
 Секреты передаются только через env; локальный `.env` в корне проекта
