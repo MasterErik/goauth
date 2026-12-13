@@ -67,6 +67,28 @@ Rate limiting (см. ниже), dummy-verify при отсутствии пол�
 - Секреты — только из env (`DATABASE_URL`, `APP_MASTER_KEY` и т.д.);
   в репозитории лишь `.env.example` без значений.
 
+### Поверхности SSO-брокера (внешние провайдеры)
+
+- `request_id` pending OIDC-запроса передаётся внутри зашифрованной
+  аутентифицированной state-cookie (`__Host-goauth-oauth-state`), не
+  отдельной cookie и не query-параметром — защита login-CSRF
+  сохраняется (state сверяется constant-time до обмена кода).
+- `SUBJECT_AS_SUB` (SubjectAsLocalSub) делает `sub` предсказуемым:
+  subject известен upstream-провайдеру. Это осознанный компромисс
+  интеграции (соответствие `account_identity('sso', sub)` на стороне
+  OMR); локальные аккаунты без флага сохраняют случайный `sub`.
+- Создание аккаунта без email запрещено для всех провайдеров:
+  `ErrOAuthEmailRequired`; Telegram/no-email идентичности только
+  входят в существующие (линковка — оператор/seed, self-service
+  endpoint отсутствует).
+- Скрипт сидирования `scripts/seed-sso.sql` не пишет password-хэшей
+  (`password_hash NULL`) — парольного входа у сидированных
+  идентичностей нет.
+- Orphan-состояние: если pending-запрос истекает между финализацией
+  в broker и проверкой в web — сессия/refresh-семья остаются без
+  выданного кода и истекают по своему TTL (сессия ≤24 ч); код при
+  этом не выдаётся. Считается приемлемым.
+
 ## 3. Rate limiting
 
 - `/login`, `/login/2fa`, `/register`, `/password-reset*` — 5/мин по IP

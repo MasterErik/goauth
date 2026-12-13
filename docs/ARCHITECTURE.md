@@ -53,6 +53,14 @@ restart-семантика — `docs/SECURITY.md` §5.
   локально подтверждённом email и доверии провайдеру.
 - Telegram Login Widget: верификация HMAC подписи — `broker`, endpoint
   в web пока не смонтирован (токен резервируется в конфиге).
+- Федеративный callback внутри OIDC-флоу: после `HandleOAuthCallback`
+  брокер возвращает `LoginResult.OIDCRequestID` (сквозная связка через
+  state-cookie); web завершает pending-запрос через
+  `CompleteLoginWithResult` и возвращает браузер в OP-callback
+  (`authCallbackRedirect`), а не на `/profile`. Ветка федеративного
+  TOTP: challenge в cookie `__Host-`-класса, `request_id` в форме —
+  завершение через `CompleteTOTPLogin` тем же механизмом. Env-конфиг
+  провайдеров, bootstrap-политика и сидирование — `docs/INTEGRATION.md`.
 
 ## OIDC OP (zitadel/oidc v3)
 
