@@ -44,6 +44,8 @@ const (
 	defaultSessionTokenByte = 32
 	defaultChallengeByte    = 32
 	defaultUpstreamTimeout  = 10 * time.Second
+	defaultJWKSCacheTTL     = 15 * time.Minute
+	jwksRefetchMinInterval  = 2 * time.Second // anti-herd: не чаще 1 refetch / 2 c при unknown-kid
 )
 
 // AuthenticatedUser — проверенная идентичность после пароля (или внешнего
@@ -146,8 +148,11 @@ type Config struct {
 	// exchange, userinfo, JWKS). 0 => defaultUpstreamTimeout (10 c);
 	// < 0 => ErrInvalidConfig.
 	UpstreamTimeout time.Duration
-	HTTPClient      *http.Client // nil => внутренний upstreamHTTPClient (Timeout не задан, таймауты контекстные)
-	Now             func() time.Time
+	// JWKSCacheTTL — срок жизни закэшированных JWKS-ключей per-provider.
+	// 0 => defaultJWKSCacheTTL (15 мин); < 0 => ErrInvalidConfig.
+	JWKSCacheTTL time.Duration
+	HTTPClient   *http.Client // nil => внутренний upstreamHTTPClient (Timeout не задан, таймауты контекстные)
+	Now          func() time.Time
 }
 
 // DefaultConfig возвращает конфиг с дефолтами (включая семафор cap=2).
@@ -160,6 +165,7 @@ func DefaultConfig() Config {
 		PendingTOTPTTL:       defaultPendingTOTPTTL,
 		StateCookieTTL:       defaultStateCookieTTL,
 		UpstreamTimeout:      defaultUpstreamTimeout,
+		JWKSCacheTTL:         defaultJWKSCacheTTL,
 		TOTP:                 totp.DefaultPolicy(),
 		TOTPIssuer:           defaultTOTPIssuer,
 	}
@@ -174,6 +180,9 @@ type AuthService struct {
 
 	mu      sync.Mutex
 	pending map[string]pendingTOTP // ключ: string(store.HashToken(challenge))
+
+	jwksMu    sync.Mutex
+	jwksCache map[string]jwksEntry // ключ: JWKS-URL провайдера; ленивая инициализация
 }
 
 // NewAuthService валидирует конфиг fail-fast и собирает сервис.
@@ -205,6 +214,12 @@ func NewAuthService(cfg Config) (*AuthService, error) {
 	}
 	if cfg.UpstreamTimeout < 0 {
 		return nil, fmt.Errorf("%w: upstream timeout must be >= 0 (0 = default %s)", ErrInvalidConfig, defaultUpstreamTimeout)
+	}
+	if cfg.JWKSCacheTTL == 0 {
+		cfg.JWKSCacheTTL = def.JWKSCacheTTL
+	}
+	if cfg.JWKSCacheTTL < 0 {
+		return nil, fmt.Errorf("%w: jwks cache ttl must be >= 0 (0 = default %s)", ErrInvalidConfig, defaultJWKSCacheTTL)
 	}
 	if cfg.TOTP.MaxFailedAttempts == 0 && cfg.TOTP.Lockout == 0 {
 		cfg.TOTP = def.TOTP

@@ -50,6 +50,7 @@ type fakeProvider struct {
 	mu            sync.Mutex
 	tokenHits     int
 	userinfoHits  int
+	jwksHits      int
 	verifierSeen  string
 	expectedNonce string // выставляет тест после BeginOAuthFlow
 }
@@ -160,15 +161,25 @@ func (p *fakeProvider) handleToken(w http.ResponseWriter, r *http.Request) {
 }
 
 func (p *fakeProvider) handleJWKS(w http.ResponseWriter, _ *http.Request) {
+	p.mu.Lock()
+	p.jwksHits++
+	kid := p.kid
+	p.mu.Unlock()
 	pub := p.key.Public().(*rsa.PublicKey)
 	n := b64url(pub.N.Bytes())
 	e := b64url(big.NewInt(int64(pub.E)).Bytes())
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(map[string]any{
 		"keys": []map[string]any{{
-			"kty": "RSA", "kid": p.kid, "use": "sig", "alg": "RS256", "n": n, "e": e,
+			"kty": "RSA", "kid": kid, "use": "sig", "alg": "RS256", "n": n, "e": e,
 		}},
 	})
+}
+
+func (p *fakeProvider) jwksFetches() int {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.jwksHits
 }
 
 func (p *fakeProvider) handleUserInfo(w http.ResponseWriter, r *http.Request) {

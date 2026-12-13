@@ -518,14 +518,27 @@ func (s *AuthService) verifyIDToken(ctx context.Context, p OAuthProvider, raw st
 	return claims, nil
 }
 
-func (s *AuthService) publicKeyForKID(ctx context.Context, p OAuthProvider, kid string) (*rsa.PublicKey, error) {
+// jwksEntry — закэшированные JWKS одного провайдера.
+type jwksEntry struct {
+	keys      map[string]*rsa.PublicKey
+	fetchedAt time.Time
+}
+
+// jwksURLFor — JWKS-URL провайдера (JWKSURL или Issuer + well-known путь).
+// Также служит стабильным ключом кэша per-provider.
+func jwksURLFor(p OAuthProvider) (string, error) {
 	jwksURL := p.JWKSURL
 	if jwksURL == "" && p.Issuer != "" {
 		jwksURL = strings.TrimRight(p.Issuer, "/") + "/.well-known/jwks.json"
 	}
 	if jwksURL == "" {
-		return nil, fmt.Errorf("%w: no JWKS URL for provider", ErrOAuthFailed)
+		return "", fmt.Errorf("%w: no JWKS URL for provider", ErrOAuthFailed)
 	}
+	return jwksURL, nil
+}
+
+// fetchJWKS — один сетевой fetch JWKS (ctx-таймаут из upstreamCtx).
+func (s *AuthService) fetchJWKS(ctx context.Context, jwksURL string) (map[string]*rsa.PublicKey, error) {
 	jwksCtx, cancel := s.upstreamCtx(ctx)
 	defer cancel()
 	req, err := http.NewRequestWithContext(jwksCtx, http.MethodGet, jwksURL, nil)
@@ -544,8 +557,9 @@ func (s *AuthService) publicKeyForKID(ctx context.Context, p OAuthProvider, kid 
 	if err := json.NewDecoder(io.LimitReader(resp.Body, 256<<10)).Decode(&doc); err != nil {
 		return nil, fmt.Errorf("%w: jwks decode: %w", ErrOAuthFailed, err)
 	}
+	keys := make(map[string]*rsa.PublicKey, len(doc.Keys))
 	for _, k := range doc.Keys {
-		if k.KID != kid || k.Kty != "RSA" {
+		if k.Kty != "RSA" {
 			continue
 		}
 		nBytes, err := base64.RawURLEncoding.DecodeString(k.N)
@@ -563,9 +577,60 @@ func (s *AuthService) publicKeyForKID(ctx context.Context, p OAuthProvider, kid 
 		if e == 0 {
 			continue
 		}
-		return &rsa.PublicKey{N: new(big.Int).SetBytes(nBytes), E: e}, nil
+		keys[k.KID] = &rsa.PublicKey{N: new(big.Int).SetBytes(nBytes), E: e}
 	}
-	return nil, fmt.Errorf("%w: kid %q not in JWKS", ErrOAuthFailed, kid)
+	return keys, nil
+}
+
+// publicKeyForKID возвращает публичный ключ по kid с per-provider кэшем
+// (TTL cfg.JWKSCacheTTL, дефолт 15 мин) и kid-miss refetch: ротация ключей
+// покрывается refetch'ем при промахе, но не чаще jwksRefetchMinInterval
+// (анти-herd от молотилки unknown-kid; между окнами — сразу miss-ошибка).
+// Из-за TTL выведенный из ротации ключ остаётся валидным до TTL (см. SECURITY.md).
+// Никаких тикеров: свежесть проверяется при доступе. Неудачный refetch
+// существующий entry не инвалилирует.
+func (s *AuthService) publicKeyForKID(ctx context.Context, p OAuthProvider, kid string) (*rsa.PublicKey, error) {
+	jwksURL, err := jwksURLFor(p)
+	if err != nil {
+		return nil, err
+	}
+	notFound := func() (*rsa.PublicKey, error) {
+		return nil, fmt.Errorf("%w: kid %q not in JWKS", ErrOAuthFailed, kid)
+	}
+
+	s.jwksMu.Lock()
+	entry, ok := s.jwksCache[jwksURL]
+	now := s.now()
+	if ok {
+		if pub, hit := entry.keys[kid]; hit && now.Sub(entry.fetchedAt) < s.cfg.JWKSCacheTTL {
+			s.jwksMu.Unlock()
+			return pub, nil
+		}
+		// kid не найден или TTL истёк: refetch не чаще jwksRefetchMinInterval.
+		if now.Sub(entry.fetchedAt) < jwksRefetchMinInterval {
+			s.jwksMu.Unlock()
+			return notFound()
+		}
+	}
+	s.jwksMu.Unlock()
+
+	keys, err := s.fetchJWKS(ctx, jwksURL)
+	if err != nil {
+		// Существующий entry не инвалилируем; наружу — ошибка вызова.
+		return nil, err
+	}
+
+	s.jwksMu.Lock()
+	if s.jwksCache == nil {
+		s.jwksCache = make(map[string]jwksEntry)
+	}
+	s.jwksCache[jwksURL] = jwksEntry{keys: keys, fetchedAt: s.now()}
+	s.jwksMu.Unlock()
+
+	if pub, hit := keys[kid]; hit {
+		return pub, nil
+	}
+	return notFound()
 }
 
 // --- Строгая линковка ------------------------------------------------------
