@@ -68,16 +68,14 @@ export OAUTH_GOOGLE_TRUST_EMAIL_FOR_LINKING=true
    с `ON CONFLICT (provider, subject) DO NOTHING`; `provider` задаётся
    psql-переменной `:provider`).
 
-Контроль результата — встречные запросы количества вставленных и
-пропущенных строк (inserted vs skipped) после каждой партии.
-
 ## Схема Dieza/OMR
 
 - Клиент `dieza-auth` зарегистрирован на sso (goauth OP) с audience
   `dieza-auth`; fosite кладёт audience в `id_token.aud`, goauth
   проверяет `aud == upstream client_id`.
 - Обмен code-to-token — без секрета, PKCE S256 (публичный клиент).
-- Access-токен goauth имеет `aud == issuer` (дефолт `oidc.Config.Audience`).
+- Access-токен goauth по умолчанию имеет `aud == issuer` (когда
+  `oidc.Config.Audience` не задан, как в конфигурации `cmd/server`).
 - Ожидания на стороне OMR (вне этого репозитория):
   `OMR_SSO_LEGACY_ISSUER` для приёма legacy-issuer'а; идентичность
   аккаунта — `account_identity('sso', sub)`.

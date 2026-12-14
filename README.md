@@ -77,7 +77,7 @@ mux := http.NewServeMux(); server.Mount(mux)
 ## Компиляция
 
 Требования: Go 1.27+ (директива `go 1.27.0`, toolchain зафиксирован на
-go1.27.5; проверено на go1.27.0 windows/amd64), для миграций ниже —
+go1.27.5; проверено на go1.27.5 windows/amd64), для миграций ниже —
 Atlas CLI и PostgreSQL 14+ (проверено на 18). Зависимости подняты до
 последних версий (juice v1.27.2, zitadel/oidc v3.55.1, x/time v0.16.0,
 pgx v5.13.0); перед bump любой зависимости проверять `go`-директиву в её
@@ -229,7 +229,7 @@ Atlas применённые так миграции не знает, для к�
 | `REFRESH_GRACE` | нет | `10s` | grace повторного использования refresh |
 | `SESSION_ABSOLUTE_TTL` | нет | `24h` | абсолютный TTL сессии |
 | `SESSION_IDLE_TTL` | нет | `12h` | idle-таймаут сессии |
-| `TRUSTED_PROXIES` | нет | пусто | IP/CIDR через запятую для X-Forwarded-For; каждый элемент обязан быть валидным IP или CIDR (IPv6 — по /64), иначе fail-fast при старте |
+| `TRUSTED_PROXIES` | нет | пусто | IP/CIDR через запятую для X-Forwarded-For; парсинг принимает любой валидный IP или CIDR, иначе fail-fast при старте (агрегация клиентских IPv6 в `internal/ratelimit` — по /64) |
 | `TELEGRAM_BOT_TOKEN` | нет | пусто | резервируется (endpoint логина ещё не смонтирован) |
 | `TOTP_ISSUER` | нет | `goauth` | issuer в otpauth-URI |
 | `ARGON_MEMORY_KIB` / `ARGON_ITERATIONS` / `ARGON_PARALLELISM` | нет | 19456/2/1 | параметры argon2id |
@@ -265,5 +265,5 @@ go test -race ./...
 GOAUTH_TEST_DATABASE_URL=... go test -tags integration ./store/... ./oidc/...
 ```
 
-52 модуля в графе зависимостей (`go list -m all`). Go 1.27+ (директива
+56 модулей в графе зависимостей (`go list -m all`, включая корневой модуль). Go 1.27+ (директива
 `go 1.27.0`, toolchain зафиксирован на go1.27.5).
