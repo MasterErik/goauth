@@ -13,10 +13,50 @@ package oidc
 import (
 	"context"
 	"fmt"
+	"sync"
 	"time"
 
 	"github.com/mastererik/goauth/broker"
+	"github.com/mastererik/goauth/store"
 )
+
+// sessionTokenRevoker — опциональный интерфейс для точечного отзыва сессии
+// по хэшу токена при откате неудавшейся персистенции (реализует store/postgres).
+type sessionTokenRevoker interface {
+	RevokeSessionByTokenHash(ctx context.Context, tokenHash []byte) error
+}
+
+// loginInFlight сериализует конкурирующие вызовы login-seam на одном
+// *authRequestState: пока один вызов выполняет VerifyPassword/VerifyTOTP/
+// FinalizeLogin/persistAuthRequest, второй получает ErrRequestDone (без гонки
+// и утечки сессий/refresh-семей). Запись удаляется в defer.
+var loginInFlight = struct {
+	mu sync.Mutex
+	m  map[*authRequestState]bool
+}{m: map[*authRequestState]bool{}}
+
+func acquireLoginInFlight(st *authRequestState) (func(), error) {
+	st.mu.Lock()
+	if st.done {
+		st.mu.Unlock()
+		return nil, ErrRequestDone
+	}
+	loginInFlight.mu.Lock()
+	if loginInFlight.m[st] {
+		loginInFlight.mu.Unlock()
+		st.mu.Unlock()
+		return nil, ErrRequestDone
+	}
+	loginInFlight.m[st] = true
+	loginInFlight.mu.Unlock()
+	st.mu.Unlock()
+
+	return func() {
+		loginInFlight.mu.Lock()
+		delete(loginInFlight.m, st)
+		loginInFlight.mu.Unlock()
+	}, nil
+}
 
 // AMR-значения (OIDC стандарт: pwd — пароль, otp — одноразовый код).
 const (
@@ -79,9 +119,12 @@ func (s *Storage) PasswordLogin(ctx context.Context, requestID, email, password 
 	if err != nil {
 		return LoginOutcome{}, err
 	}
-	if st.Done() {
-		return LoginOutcome{}, ErrRequestDone
+	release, err := acquireLoginInFlight(st)
+	if err != nil {
+		return LoginOutcome{}, err
 	}
+	defer release()
+
 	user, err := s.cfg.cfg.Broker.VerifyPassword(ctx, email, password)
 	if err != nil {
 		return LoginOutcome{}, err
@@ -109,9 +152,12 @@ func (s *Storage) TOTPLogin(ctx context.Context, requestID, code string) (LoginO
 	if err != nil {
 		return LoginOutcome{}, err
 	}
-	if st.Done() {
-		return LoginOutcome{}, ErrRequestDone
+	release, err := acquireLoginInFlight(st)
+	if err != nil {
+		return LoginOutcome{}, err
 	}
+	defer release()
+
 	st.mu.Lock()
 	pu := st.passwordUser
 	st.mu.Unlock()
@@ -146,9 +192,12 @@ func (s *Storage) CompleteLoginWithAMR(ctx context.Context, requestID string, us
 	if err != nil {
 		return broker.LoginResult{}, err
 	}
-	if st.Done() {
-		return broker.LoginResult{}, ErrRequestDone
+	release, err := acquireLoginInFlight(st)
+	if err != nil {
+		return broker.LoginResult{}, err
 	}
+	defer release()
+
 	return s.completeLogin(ctx, st, user, amr)
 }
 
@@ -156,12 +205,19 @@ func (s *Storage) CompleteLoginWithAMR(ctx context.Context, requestID string, us
 // фиксирует subject, auth_time и amr, сохраняет результат и персистит
 // снимок. amr копируется (слайс не делится с вызывающим). Вызов на уже
 // завершённом запросе — ErrRequestDone. persistAuthRequest строго вне st.mu.
+// При ошибке persistAuthRequest состояние st откатывается (done=false,
+// passwordUser восстанавливается), а созданные сессия и refresh-семья
+// отзываются (best-effort). Внимание для TOTP-пути: из-за anti-replay
+// в internal/totp тот же одноразовый код повторно принять нельзя — после
+// отката пользователь должен ввести код следующего шага или backup-код.
 func (s *Storage) markDoneAndPersist(ctx context.Context, st *authRequestState, res broker.LoginResult, subject string, amr []string) error {
 	st.mu.Lock()
 	if st.done {
 		st.mu.Unlock()
 		return ErrRequestDone
 	}
+	prevSubject := st.subject
+	prevPasswordUser := st.passwordUser
 	st.subject = subject
 	st.done = true
 	st.authTime = s.cfg.now()
@@ -174,9 +230,33 @@ func (s *Storage) markDoneAndPersist(ctx context.Context, st *authRequestState, 
 	// не попадают); при рестарте между логином и кодом обмен кода
 	// реконструируется из строки oauth_codes.
 	if err := s.persistAuthRequest(ctx, st); err != nil {
+		st.mu.Lock()
+		st.subject = prevSubject
+		st.done = false
+		st.authTime = time.Time{}
+		st.amr = nil
+		st.login = nil
+		st.passwordUser = prevPasswordUser
+		st.mu.Unlock()
+		s.revokeLoginResult(ctx, res)
 		return fmt.Errorf("oidc: persist auth request: %w", err)
 	}
 	return nil
+}
+
+func (s *Storage) revokeLoginResult(ctx context.Context, res broker.LoginResult) {
+	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	if res.SessionToken != "" && s.cfg.cfg.Sessions != nil {
+		if rev, ok := s.cfg.cfg.Sessions.(sessionTokenRevoker); ok {
+			// Best-effort: откат созданной сессии при ошибке персистенции.
+			_ = rev.RevokeSessionByTokenHash(cleanupCtx, store.HashToken(res.SessionToken))
+		}
+	}
+	if res.RefreshFamilyID != "" && s.cfg.cfg.Refresh != nil {
+		// Best-effort: откат созданной refresh-семьи при ошибке персистенции.
+		_ = s.cfg.cfg.Refresh.RevokeRefreshFamily(cleanupCtx, res.RefreshFamilyID)
+	}
 }
 
 // CompleteLoginWithResult — завершение pending-запроса результатом,
@@ -192,15 +272,24 @@ func (s *Storage) CompleteLoginWithResult(ctx context.Context, requestID string,
 	if err != nil {
 		return err
 	}
-	if st.Done() {
-		return ErrRequestDone
-	}
 	if res.Status != broker.LoginSuccess {
+		if st.Done() {
+			return ErrRequestDone
+		}
 		return ErrInvalidLoginResult
 	}
 	if res.OIDCRequestID != "" && res.OIDCRequestID != requestID {
+		if st.Done() {
+			return ErrRequestDone
+		}
 		return ErrRequestMismatch
 	}
+	release, err := acquireLoginInFlight(st)
+	if err != nil {
+		return err
+	}
+	defer release()
+
 	return s.markDoneAndPersist(ctx, st, res, res.User.Sub, amr)
 }
 
