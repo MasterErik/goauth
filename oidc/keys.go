@@ -52,8 +52,12 @@ var (
 	_ op.Key        = (*publicKeyAdapter)(nil)
 )
 
-func signingKeyAAD(kid string) (crypto.AAD, error) {
-	return crypto.NewPurposeAAD("signing-key:" + kid)
+func signingKeyAAD(kid string) (AAD, error) {
+	aad, err := crypto.NewPurposeAAD("signing-key:" + kid)
+	if err != nil {
+		return "", err
+	}
+	return AAD(aad), nil
 }
 
 // EnsureSigningKey гарантирует наличие активного ключа подписи
@@ -123,7 +127,7 @@ func (s *Storage) generateSigningKeyCandidate() (store.NewSigningKey, error) {
 	if err != nil {
 		return store.NewSigningKey{}, fmt.Errorf("oidc: signing key aad: %w", err)
 	}
-	enc, err := s.cfg.cfg.Keyring.Encrypt(crypto.PurposeSigningKey, aad, privPEM)
+	enc, err := s.cfg.cfg.Keyring.Encrypt(PurposeSigningKey, aad, privPEM)
 	if err != nil {
 		return store.NewSigningKey{}, fmt.Errorf("oidc: encrypt signing key: %w", err)
 	}
@@ -147,7 +151,7 @@ func (s *Storage) parseSigningKey(key store.SigningKey) (*rsa.PrivateKey, error)
 	if err != nil {
 		return nil, fmt.Errorf("oidc: signing key aad: %w", err)
 	}
-	pt, err := s.cfg.cfg.Keyring.Decrypt(crypto.PurposeSigningKey, aad, key.PrivateKeyEnc)
+	pt, err := s.cfg.cfg.Keyring.Decrypt(PurposeSigningKey, aad, key.PrivateKeyEnc)
 	if err != nil {
 		return nil, fmt.Errorf("oidc: decrypt signing key %q: %w", key.KID, err)
 	}

@@ -38,6 +38,44 @@ func (logMailer) SendPasswordReset(_ context.Context, to string, _ string) error
 	return nil
 }
 
+// brokerKeyringAdapter адаптирует *icrypto.Keyring к broker.EnvelopeKeyring
+// с сохранением байт-в-байт формата конверта и AAD.
+type brokerKeyringAdapter struct{ kr *icrypto.Keyring }
+
+func (a brokerKeyringAdapter) Encrypt(purpose string, aad broker.AAD, plaintext []byte) ([]byte, error) {
+	return a.kr.Encrypt(purpose, icrypto.AAD(aad), plaintext)
+}
+
+func (a brokerKeyringAdapter) Decrypt(purpose string, aad broker.AAD, envelope []byte) ([]byte, error) {
+	return a.kr.Decrypt(purpose, icrypto.AAD(aad), envelope)
+}
+
+// oidcKeyringAdapter адаптирует *icrypto.Keyring к oidc.EnvelopeKeyring
+// с сохранением байт-в-байт формата конверта, AAD и HKDF-субключей.
+type oidcKeyringAdapter struct{ kr *icrypto.Keyring }
+
+func (a oidcKeyringAdapter) Encrypt(purpose string, aad oidc.AAD, plaintext []byte) ([]byte, error) {
+	return a.kr.Encrypt(purpose, icrypto.AAD(aad), plaintext)
+}
+
+func (a oidcKeyringAdapter) Decrypt(purpose string, aad oidc.AAD, envelope []byte) ([]byte, error) {
+	return a.kr.Decrypt(purpose, icrypto.AAD(aad), envelope)
+}
+
+func (a oidcKeyringAdapter) DeriveKey(purpose, keyID string) ([]byte, error) {
+	return a.kr.DeriveKey(purpose, keyID)
+}
+
+func (a oidcKeyringAdapter) ActiveKeyID() string {
+	return a.kr.ActiveKeyID()
+}
+
+var (
+	_ broker.EnvelopeKeyring = brokerKeyringAdapter{}
+	_ broker.PasswordHasher  = (*icrypto.PasswordHasher)(nil)
+	_ oidc.EnvelopeKeyring   = oidcKeyringAdapter{}
+)
+
 func main() {
 	if err := run(); err != nil {
 		slog.Error("server exited with error", "err", err)
@@ -89,7 +127,7 @@ func run() error {
 	bcfg.BackupCodes = db
 	bcfg.Federated = db
 	bcfg.Hasher = hasher
-	bcfg.Keyring = kr
+	bcfg.Keyring = brokerKeyringAdapter{kr: kr}
 	bcfg.SessionTTL = cfg.SessionAbsoluteTTL
 	bcfg.RefreshTTL = cfg.RefreshTTL
 	bcfg.RefreshGrace = cfg.RefreshGrace
@@ -137,7 +175,7 @@ func run() error {
 		Sessions:       db,
 		Refresh:        db,
 		Runtime:        db,
-		Keyring:        kr,
+		Keyring:        oidcKeyringAdapter{kr: kr},
 		AccessTokenTTL: cfg.AccessTTL,
 		RefreshTTL:     cfg.RefreshTTL,
 		RefreshGrace:   cfg.RefreshGrace,

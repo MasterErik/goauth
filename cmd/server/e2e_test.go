@@ -178,7 +178,7 @@ func buildE2EEnv(t *testing.T, ln net.Listener, baseURL string, providerFactory 
 	bcfg.BackupCodes = db
 	bcfg.Federated = db
 	bcfg.Hasher = hasher
-	bcfg.Keyring = kr
+	bcfg.Keyring = brokerKeyringAdapter{kr: kr}
 	// Провайдеры федеративного входа (передаются из SSO-теста; redirect_uri
 	// строится от фактического baseURL тестового стенда).
 	if providerFactory != nil {
@@ -199,7 +199,7 @@ func buildE2EEnv(t *testing.T, ln net.Listener, baseURL string, providerFactory 
 		Sessions:  db,
 		Refresh:   db,
 		Runtime:   db,
-		Keyring:   kr,
+		Keyring:   oidcKeyringAdapter{kr: kr},
 	})
 	if err != nil {
 		t.Fatalf("oidc provider: %v", err)

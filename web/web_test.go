@@ -96,6 +96,34 @@ func (t *touchTrackingStore) RevokeSessionByTokenHash(_ context.Context, hash []
 	return nil
 }
 
+type testBrokerKeyring struct{ kr *icrypto.Keyring }
+
+func (a testBrokerKeyring) Encrypt(purpose string, aad broker.AAD, plaintext []byte) ([]byte, error) {
+	return a.kr.Encrypt(purpose, icrypto.AAD(aad), plaintext)
+}
+
+func (a testBrokerKeyring) Decrypt(purpose string, aad broker.AAD, envelope []byte) ([]byte, error) {
+	return a.kr.Decrypt(purpose, icrypto.AAD(aad), envelope)
+}
+
+type testOIDCKeyring struct{ kr *icrypto.Keyring }
+
+func (a testOIDCKeyring) Encrypt(purpose string, aad oidc.AAD, plaintext []byte) ([]byte, error) {
+	return a.kr.Encrypt(purpose, icrypto.AAD(aad), plaintext)
+}
+
+func (a testOIDCKeyring) Decrypt(purpose string, aad oidc.AAD, envelope []byte) ([]byte, error) {
+	return a.kr.Decrypt(purpose, icrypto.AAD(aad), envelope)
+}
+
+func (a testOIDCKeyring) DeriveKey(purpose, keyID string) ([]byte, error) {
+	return a.kr.DeriveKey(purpose, keyID)
+}
+
+func (a testOIDCKeyring) ActiveKeyID() string {
+	return a.kr.ActiveKeyID()
+}
+
 func newWebEnv(t *testing.T) *webEnv {
 	t.Helper()
 	return newWebEnvOpt(t, nil)
@@ -143,7 +171,7 @@ func newWebEnvWebOpt(t *testing.T, extra func(*broker.Config), webExtra func(*Co
 	bcfg.BackupCodes = fake
 	bcfg.Federated = tt // fakeStore: линковка федеративных идентичностей (тесты OAuth)
 	bcfg.Hasher = hasher
-	bcfg.Keyring = kr
+	bcfg.Keyring = testBrokerKeyring{kr: kr}
 	if extra != nil {
 		extra(&bcfg)
 	}
@@ -155,7 +183,7 @@ func newWebEnvWebOpt(t *testing.T, extra func(*broker.Config), webExtra func(*Co
 	provider, storage, err := oidc.NewProvider(context.Background(), oidc.Config{
 		Issuer: "https://auth.example.com", Audience: "https://api.example.com",
 		Broker: svc, Users: fake, Clients: fake, Keys: fake, Ephemeral: fake,
-		Sessions: tt, Refresh: fake, Runtime: fake, Keyring: kr,
+		Sessions: tt, Refresh: fake, Runtime: fake, Keyring: testOIDCKeyring{kr: kr},
 	})
 	if err != nil {
 		t.Fatalf("provider: %v", err)

@@ -5,12 +5,14 @@
 package oidc
 
 import (
+	"bytes"
 	"context"
 	"crypto"
 	"crypto/rsa"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"io"
 	"math/big"
 	"net/http"
@@ -52,6 +54,34 @@ type testEnv struct {
 	user      store.User
 	endpoints map[string]string
 	cfg       Config
+}
+
+type testBrokerKeyring struct{ kr *icrypto.Keyring }
+
+func (a testBrokerKeyring) Encrypt(purpose string, aad broker.AAD, plaintext []byte) ([]byte, error) {
+	return a.kr.Encrypt(purpose, icrypto.AAD(aad), plaintext)
+}
+
+func (a testBrokerKeyring) Decrypt(purpose string, aad broker.AAD, envelope []byte) ([]byte, error) {
+	return a.kr.Decrypt(purpose, icrypto.AAD(aad), envelope)
+}
+
+type testOIDCKeyring struct{ kr *icrypto.Keyring }
+
+func (a testOIDCKeyring) Encrypt(purpose string, aad AAD, plaintext []byte) ([]byte, error) {
+	return a.kr.Encrypt(purpose, icrypto.AAD(aad), plaintext)
+}
+
+func (a testOIDCKeyring) Decrypt(purpose string, aad AAD, envelope []byte) ([]byte, error) {
+	return a.kr.Decrypt(purpose, icrypto.AAD(aad), envelope)
+}
+
+func (a testOIDCKeyring) DeriveKey(purpose, keyID string) ([]byte, error) {
+	return a.kr.DeriveKey(purpose, keyID)
+}
+
+func (a testOIDCKeyring) ActiveKeyID() string {
+	return a.kr.ActiveKeyID()
 }
 
 func testKeyring(t *testing.T) *icrypto.Keyring {
@@ -104,7 +134,7 @@ func setupEnv(t *testing.T, refreshGrace time.Duration) *testEnv {
 	bcfg.Totp = fake
 	bcfg.BackupCodes = fake
 	bcfg.Hasher = hasher
-	bcfg.Keyring = kr
+	bcfg.Keyring = testBrokerKeyring{kr: kr}
 	if refreshGrace > 0 {
 		bcfg.RefreshGrace = refreshGrace
 	}
@@ -113,6 +143,7 @@ func setupEnv(t *testing.T, refreshGrace time.Duration) *testEnv {
 		t.Fatalf("broker: %v", err)
 	}
 
+	oidcKR := testOIDCKeyring{kr: kr}
 	provider, storage, err := NewProvider(context.Background(), Config{
 		Issuer:       testIssuer,
 		Audience:     testAudience,
@@ -125,7 +156,7 @@ func setupEnv(t *testing.T, refreshGrace time.Duration) *testEnv {
 		Sessions:     fake,
 		Refresh:      fake,
 		Runtime:      fake,
-		Keyring:      kr,
+		Keyring:      oidcKR,
 		RefreshGrace: bcfg.RefreshGrace,
 	})
 	if err != nil {
@@ -149,7 +180,7 @@ func setupEnv(t *testing.T, refreshGrace time.Duration) *testEnv {
 			Sessions:     fake,
 			Refresh:      fake,
 			Runtime:      fake,
-			Keyring:      kr,
+			Keyring:      oidcKR,
 			RefreshGrace: bcfg.RefreshGrace,
 		},
 		client: &http.Client{CheckRedirect: func(req *http.Request, via []*http.Request) error {
@@ -845,7 +876,7 @@ func TestParallelFirstStartSingleActiveKey(t *testing.T) {
 	kr := testKeyring(t)
 	storage, err := NewStorage(Config{
 		Issuer: testIssuer, Users: fake, Clients: fake, Keys: fake,
-		Ephemeral: fake, Refresh: fake, Keyring: kr,
+		Ephemeral: fake, Refresh: fake, Keyring: testOIDCKeyring{kr: kr},
 	})
 	if err != nil {
 		t.Fatalf("storage: %v", err)
@@ -897,7 +928,7 @@ func TestConfigValidation(t *testing.T) {
 	fake := newFakeStore()
 	base := func() Config {
 		return Config{Issuer: testIssuer, Users: fake, Clients: fake, Keys: fake,
-			Ephemeral: fake, Refresh: fake, Keyring: testKeyring(t)}
+			Ephemeral: fake, Refresh: fake, Keyring: testOIDCKeyring{kr: testKeyring(t)}}
 	}
 	if _, err := NewStorage(base()); err != nil {
 		t.Fatalf("valid config rejected: %v", err)
@@ -1161,7 +1192,7 @@ func TestSigningKeyRotationAndOverlap(t *testing.T) {
 		Keys:           fake,
 		Ephemeral:      fake,
 		Refresh:        fake,
-		Keyring:        kr,
+		Keyring:        testOIDCKeyring{kr: kr},
 		SigningKeyTTL:  2 * time.Hour,
 		AccessTokenTTL: 15 * time.Minute,
 		IDTokenTTL:     15 * time.Minute,
@@ -1367,7 +1398,7 @@ func TestSigningKeyRotationJWKSAndNewKeySigns(t *testing.T) {
 	bcfg.Totp = fake
 	bcfg.BackupCodes = fake
 	bcfg.Hasher = hasher
-	bcfg.Keyring = kr
+	bcfg.Keyring = testBrokerKeyring{kr: kr}
 	svc, err := broker.NewAuthService(bcfg)
 	if err != nil {
 		t.Fatalf("broker: %v", err)
@@ -1390,7 +1421,7 @@ func TestSigningKeyRotationJWKSAndNewKeySigns(t *testing.T) {
 		Sessions:       fake,
 		Refresh:        fake,
 		Runtime:        fake,
-		Keyring:        kr,
+		Keyring:        testOIDCKeyring{kr: kr},
 		SigningKeyTTL:  2 * time.Hour,
 		AccessTokenTTL: 15 * time.Minute,
 		IDTokenTTL:     15 * time.Minute,
@@ -1555,5 +1586,80 @@ func TestAMROTPDroppedOnRestart(t *testing.T) {
 	}
 	if !hasPWD || hasOTP {
 		t.Errorf("id_token amr after restart = %v, want [pwd] without otp", amr)
+	}
+}
+
+type shortDeriveKeyring struct{ EnvelopeKeyring }
+
+func (shortDeriveKeyring) DeriveKey(string, string) ([]byte, error) { return []byte("short"), nil }
+
+func TestPublicInterfacesEnvelopeCompatibility(t *testing.T) {
+	if PurposeSigningKey != icrypto.PurposeSigningKey {
+		t.Fatalf("PurposeSigningKey = %q, want %q", PurposeSigningKey, icrypto.PurposeSigningKey)
+	}
+	if PurposeOPCrypto != "op-crypto" {
+		t.Fatalf("PurposeOPCrypto = %q, want op-crypto", PurposeOPCrypto)
+	}
+
+	rawKR, err := icrypto.NewKeyring(map[string][]byte{"compat-k1": []byte("01234567890123456789012345678901")}, "compat-k1")
+	if err != nil {
+		t.Fatalf("raw keyring: %v", err)
+	}
+	fake := newFakeStore()
+	storage, err := NewStorage(Config{
+		Issuer:    testIssuer,
+		Users:     fake,
+		Clients:   fake,
+		Keys:      fake,
+		Ephemeral: fake,
+		Refresh:   fake,
+		Keyring:   testOIDCKeyring{kr: rawKR},
+	})
+	if err != nil {
+		t.Fatalf("NewStorage: %v", err)
+	}
+
+	// Derived OP crypto key must match raw *icrypto.Keyring.DeriveKey byte-for-byte.
+	wantSub, err := rawKR.DeriveKey("op-crypto", rawKR.ActiveKeyID())
+	if err != nil {
+		t.Fatalf("raw derive key: %v", err)
+	}
+	if !bytes.Equal(storage.cfg.cryptoKey[:], wantSub) {
+		t.Fatalf("derived cryptoKey mismatch")
+	}
+
+	// Signing key encrypted via EnvelopeKeyring must decrypt byte-for-byte with raw *icrypto.Keyring.
+	ctx := context.Background()
+	if err := storage.EnsureSigningKey(ctx); err != nil {
+		t.Fatalf("EnsureSigningKey: %v", err)
+	}
+	sk, err := fake.ActiveSigningKey(ctx)
+	if err != nil {
+		t.Fatalf("ActiveSigningKey: %v", err)
+	}
+	rawAAD, err := icrypto.NewPurposeAAD("signing-key:" + sk.KID)
+	if err != nil {
+		t.Fatalf("raw aad: %v", err)
+	}
+	pemBytes, err := rawKR.Decrypt(icrypto.PurposeSigningKey, rawAAD, sk.PrivateKeyEnc)
+	if err != nil {
+		t.Fatalf("raw decrypt signing key: %v", err)
+	}
+	if !bytes.Contains(pemBytes, []byte("BEGIN PRIVATE KEY")) {
+		t.Fatalf("decrypted signing key is not PKCS8 PEM: %q", string(pemBytes[:min(len(pemBytes), 32)]))
+	}
+
+	// Short derived key from custom EnvelopeKeyring must be rejected fail-fast.
+	_, err = NewStorage(Config{
+		Issuer:    testIssuer,
+		Users:     fake,
+		Clients:   fake,
+		Keys:      fake,
+		Ephemeral: fake,
+		Refresh:   fake,
+		Keyring:   shortDeriveKeyring{EnvelopeKeyring: testOIDCKeyring{kr: rawKR}},
+	})
+	if !errors.Is(err, ErrInvalidConfig) {
+		t.Fatalf("short derived key err = %v, want ErrInvalidConfig", err)
 	}
 }

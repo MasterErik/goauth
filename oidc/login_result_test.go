@@ -424,7 +424,7 @@ func setupHookedEnv(t *testing.T) (*testEnv, *testRuntimeHookStore) {
 	bcfg.Totp = hook
 	bcfg.BackupCodes = hook
 	bcfg.Hasher = hasher
-	bcfg.Keyring = kr
+	bcfg.Keyring = testBrokerKeyring{kr: kr}
 	svc, err := broker.NewAuthService(bcfg)
 	if err != nil {
 		t.Fatalf("broker: %v", err)
@@ -442,7 +442,7 @@ func setupHookedEnv(t *testing.T) (*testEnv, *testRuntimeHookStore) {
 		Sessions:     hook,
 		Refresh:      hook,
 		Runtime:      hook,
-		Keyring:      kr,
+		Keyring:      testOIDCKeyring{kr: kr},
 		RefreshGrace: bcfg.RefreshGrace,
 	}
 	provider, storage, err := NewProvider(context.Background(), cfg)

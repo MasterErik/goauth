@@ -28,9 +28,31 @@ import (
 	"github.com/zitadel/oidc/v3/pkg/op"
 
 	"github.com/mastererik/goauth/broker"
-	"github.com/mastererik/goauth/internal/crypto"
 	"github.com/mastererik/goauth/store"
 )
+
+// Назначения конвертного шифрования и HKDF-вывода субключей
+// (совпадают с internal/crypto).
+const (
+	PurposeSigningKey = "signing-key"
+	PurposeOPCrypto   = "op-crypto"
+)
+
+// AAD — дополнительные аутентифицированные данные конверта (строка).
+// Для ключей подписи: "purpose:signing-key:<kid>".
+type AAD string
+
+// Bytes возвращает байтовое представление AAD для AEAD (AES-GCM).
+func (a AAD) Bytes() []byte { return []byte(a) }
+
+// EnvelopeKeyring — потребительский интерфейс конвертного шифрования
+// (private_key_enc ключей подписи) и вывода субключей (CryptoKey OP).
+type EnvelopeKeyring interface {
+	Encrypt(purpose string, aad AAD, plaintext []byte) ([]byte, error)
+	Decrypt(purpose string, aad AAD, envelope []byte) ([]byte, error)
+	DeriveKey(purpose, keyID string) ([]byte, error)
+	ActiveKeyID() string
+}
 
 // Sentinel-ошибки пакета.
 var (
@@ -106,8 +128,8 @@ type Config struct {
 
 	// Keyring — конверт для private_key_enc ключей подписи и вывод
 	// CryptoKey провайдера. Обязателен.
-	Keyring   *crypto.Keyring
-	CryptoKey [32]byte // ноль => вывод из Keyring (purpose "op-crypto")
+	Keyring   EnvelopeKeyring
+	CryptoKey [32]byte // ноль => вывод из Keyring (purpose PurposeOPCrypto)
 
 	AccessTokenTTL  time.Duration // default 15m
 	IDTokenTTL      time.Duration // default = AccessTokenTTL
@@ -231,12 +253,16 @@ func normalizeConfig(cfg Config) (normalizedConfig, error) {
 	nc.cryptoKey = cfg.CryptoKey
 	nc.cryptoKeyID = "op"
 	if isZeroKey(nc.cryptoKey) {
-		sub, err := cfg.Keyring.DeriveKey("op-crypto", cfg.Keyring.ActiveKeyID())
+		activeID := cfg.Keyring.ActiveKeyID()
+		sub, err := cfg.Keyring.DeriveKey(PurposeOPCrypto, activeID)
 		if err != nil {
 			return nc, fmt.Errorf("%w: derive op crypto key: %w", ErrInvalidConfig, err)
 		}
+		if len(sub) < len(nc.cryptoKey) {
+			return nc, fmt.Errorf("%w: derived op crypto key too short (%d bytes)", ErrInvalidConfig, len(sub))
+		}
 		copy(nc.cryptoKey[:], sub)
-		nc.cryptoKeyID = cfg.Keyring.ActiveKeyID()
+		nc.cryptoKeyID = activeID
 	}
 	for _, s := range cfg.SupportedScopes {
 		nc.extraScopes[s] = true

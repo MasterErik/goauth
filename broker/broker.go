@@ -33,6 +33,59 @@ const (
 // вычислений (stage-3 nit): пик памяти = cap × m из DefaultPasswordParams.
 const DefaultPasswordSemaphoreCap = 2
 
+// Назначения конвертного шифрования (совпадают с HKDF info в internal/crypto).
+const (
+	PurposeTOTP       = "totp"
+	PurposeOAuthState = "state-cookie"
+)
+
+// AAD — дополнительные аутентифицированные данные конверта (строка).
+// Формат: "table|column|row_id" (для строк БД) или "purpose:<назначение>".
+type AAD string
+
+// Bytes возвращает байтовое представление AAD для AEAD (AES-GCM).
+func (a AAD) Bytes() []byte { return []byte(a) }
+
+// PasswordHasher — потребительский интерфейс хеширования и проверки паролей
+// (argon2id PHC). Если Config.Hasher == nil, NewAuthService создаёт дефолтный
+// хешер с параметрами OWASP и семафором Config.PasswordSemaphoreCap.
+type PasswordHasher interface {
+	Hash(ctx context.Context, password string) (string, error)
+	Verify(ctx context.Context, phc, password string) (bool, error)
+	VerifyWithRehash(ctx context.Context, phc, password string) (ok bool, newPHC string, err error)
+	VerifyDummy(ctx context.Context, password string) (bool, error)
+}
+
+// EnvelopeKeyring — потребительский интерфейс конвертного шифрования
+// (TOTP-секреты в БД и зашифрованная OAuth state-cookie).
+type EnvelopeKeyring interface {
+	Encrypt(purpose string, aad AAD, plaintext []byte) ([]byte, error)
+	Decrypt(purpose string, aad AAD, envelope []byte) ([]byte, error)
+}
+
+// BackupCodeStore — потребительский интерфейс одноразового погашения
+// резервных кодов 2FA (совпадает с store.EphemeralStore.ConsumeBackupCode;
+// *store/postgres.DB удовлетворяет интерфейсу).
+type BackupCodeStore interface {
+	ConsumeBackupCode(ctx context.Context, userID int64, codeHash []byte) error
+}
+
+// TOTPConfig — политика защиты TOTP от перебора: после MaxFailedAttempts
+// неудач пользователь блокируется на Lockout (дефолт 5 / 15 минут).
+type TOTPConfig struct {
+	MaxFailedAttempts int
+	Lockout           time.Duration
+}
+
+// DefaultTOTPConfig возвращает дефолтную политику TOTP (5 неудач / 15 минут).
+func DefaultTOTPConfig() TOTPConfig {
+	p := totp.DefaultPolicy()
+	return TOTPConfig{
+		MaxFailedAttempts: p.MaxFailedAttempts,
+		Lockout:           p.Lockout,
+	}
+}
+
 // Дефолты конфига (DefaultConfig).
 const (
 	defaultSessionTTL       = 24 * time.Hour // absolute TTL cookie-сессии
@@ -127,14 +180,14 @@ type Config struct {
 	Totp        store.TotpStore
 	// BackupCodes потребляет резервные коды (тот же *postgres.DB обычно);
 	// nil допустим — резервные коды тогда не принимаются.
-	BackupCodes totp.BackupCodeStore
+	BackupCodes BackupCodeStore
 	// Federated необязателен для локальных флоу; OAuth-callback без него
 	// вернёт ErrFederatedStoreUnavailable.
 	Federated        FederatedIdentityStore
 	PasswordResetter store.PasswordResetter // опционально: транзакционный сброс пароля; иначе определяется через EmailTokens/Users
 
-	Hasher  *crypto.PasswordHasher // nil => создаётся из DefaultPasswordParams + semaphore cap
-	Keyring *crypto.Keyring        // конверт: TOTP-секреты и state-cookie
+	Hasher  PasswordHasher  // nil => создаётся дефолтный argon2id-хешер с семафором cap
+	Keyring EnvelopeKeyring // конверт: TOTP-секреты и state-cookie
 
 	PasswordSemaphoreCap int
 	SessionTTL           time.Duration
@@ -142,7 +195,7 @@ type Config struct {
 	RefreshGrace         time.Duration
 	PendingTOTPTTL       time.Duration
 	StateCookieTTL       time.Duration
-	TOTP                 totp.Policy
+	TOTP                 TOTPConfig
 	TOTPIssuer           string
 	Providers            map[string]OAuthProvider
 	// UpstreamTimeout — лимит одного upstream-сетевого вызова (token
@@ -167,7 +220,7 @@ func DefaultConfig() Config {
 		StateCookieTTL:       defaultStateCookieTTL,
 		UpstreamTimeout:      defaultUpstreamTimeout,
 		JWKSCacheTTL:         defaultJWKSCacheTTL,
-		TOTP:                 totp.DefaultPolicy(),
+		TOTP:                 DefaultTOTPConfig(),
 		TOTPIssuer:           defaultTOTPIssuer,
 	}
 }
@@ -175,7 +228,7 @@ func DefaultConfig() Config {
 // AuthService — брокер авторизации.
 type AuthService struct {
 	cfg     Config
-	hasher  *crypto.PasswordHasher
+	hasher  PasswordHasher
 	totpSvc *totp.Service
 	now     func() time.Time
 
@@ -260,7 +313,10 @@ func NewAuthService(cfg Config) (*AuthService, error) {
 		}
 		hasher = h
 	}
-	totpSvc, err := totp.NewService(cfg.Totp, cfg.BackupCodes, cfg.TOTP)
+	totpSvc, err := totp.NewService(cfg.Totp, cfg.BackupCodes, totp.Policy{
+		MaxFailedAttempts: cfg.TOTP.MaxFailedAttempts,
+		Lockout:           cfg.TOTP.Lockout,
+	})
 	if err != nil {
 		return nil, fmt.Errorf("%w: totp service: %w", ErrInvalidConfig, err)
 	}
@@ -283,7 +339,7 @@ func NewAuthService(cfg Config) (*AuthService, error) {
 }
 
 // Hasher возвращает хешер паролей (диагностика/тесты wiring).
-func (s *AuthService) Hasher() *crypto.PasswordHasher { return s.hasher }
+func (s *AuthService) Hasher() PasswordHasher { return s.hasher }
 
 // NormalizeEmail нормализует и валидирует email: trim, lower-case,
 // один '@', локальная часть <=64, домен с точкой, длина <=254, без пробелов/контролов.
@@ -622,7 +678,7 @@ func (s *AuthService) decryptTOTPSecret(u store.User) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	pt, err := s.cfg.Keyring.Decrypt(crypto.PurposeTOTP, aad, u.TotpSecretEnc)
+	pt, err := s.cfg.Keyring.Decrypt(PurposeTOTP, AAD(aad), u.TotpSecretEnc)
 	if err != nil {
 		return "", err
 	}
@@ -634,7 +690,7 @@ func (s *AuthService) encryptTOTPSecret(userID int64, secret string) ([]byte, er
 	if err != nil {
 		return nil, err
 	}
-	return s.cfg.Keyring.Encrypt(crypto.PurposeTOTP, aad, []byte(secret))
+	return s.cfg.Keyring.Encrypt(PurposeTOTP, AAD(aad), []byte(secret))
 }
 
 // --- Refresh / Logout ------------------------------------------------------

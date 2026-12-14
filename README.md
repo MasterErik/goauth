@@ -55,13 +55,21 @@ CGO_ENABLED=0 go build -ldflags='-s -w' -o goauth-server ./cmd/server
 регистрация/сброс «отправляются» в лог (log-mailer, безопасно: токены
 не логируются) — подключите свой `broker.Mailer` для продакшена.
 
-Программный wiring (как в cmd/server):
+Программный wiring (внешний потребитель реализует потребительские интерфейсы
+`broker.EnvelopeKeyring` и `oidc.EnvelopeKeyring`; `broker.Config.Hasher`
+опционален — при `nil` создаётся дефолтный argon2id-хешер; готовые адаптеры
+поверх `internal/crypto` см. в `cmd/server/main.go`):
 
 ```go
 db, _ := postgres.Open(ctx, dsn, postgres.PoolConfig{})
-kr, _ := crypto.NewKeyring(map[string][]byte{"master": key}, "master") // internal/crypto
-svc, _ := broker.NewAuthService(broker.Config{ /* Users: db, Sessions: db, ... */ })
-provider, storage, _ := oidc.NewProvider(ctx, oidc.Config{ Issuer: issuer, Broker: svc, /* ... */ })
+svc, _ := broker.NewAuthService(broker.Config{
+	BaseURL: baseURL, Mailer: myMailer, Keyring: myBrokerKeyring,
+	Users: db, Sessions: db, Refresh: db, EmailTokens: db, Totp: db, BackupCodes: db, Federated: db,
+})
+provider, storage, _ := oidc.NewProvider(ctx, oidc.Config{
+	Issuer: issuer, Broker: svc, Keyring: myOIDCKeyring,
+	Users: db, Clients: db, Keys: db, Ephemeral: db, Sessions: db, Refresh: db, Runtime: db,
+})
 server, _ := web.New(web.Config{ Broker: svc, Provider: provider, Storage: storage, /* ... */ })
 mux := http.NewServeMux(); server.Mount(mux)
 ```

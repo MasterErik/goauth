@@ -3,6 +3,7 @@ package broker
 import (
 	"context"
 	"crypto/rand"
+	"encoding/base64"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -545,7 +546,17 @@ func fastHasher(t *testing.T, memory uint32) *crypto.PasswordHasher {
 	return h
 }
 
-func testKeyring(t *testing.T) *crypto.Keyring {
+type cryptoKeyringAdapter struct{ kr *crypto.Keyring }
+
+func (a cryptoKeyringAdapter) Encrypt(purpose string, aad AAD, plaintext []byte) ([]byte, error) {
+	return a.kr.Encrypt(purpose, crypto.AAD(aad), plaintext)
+}
+
+func (a cryptoKeyringAdapter) Decrypt(purpose string, aad AAD, envelope []byte) ([]byte, error) {
+	return a.kr.Decrypt(purpose, crypto.AAD(aad), envelope)
+}
+
+func testKeyring(t *testing.T) EnvelopeKeyring {
 	t.Helper()
 	key := make([]byte, 32)
 	for i := range key {
@@ -555,7 +566,7 @@ func testKeyring(t *testing.T) *crypto.Keyring {
 	if err != nil {
 		t.Fatalf("keyring: %v", err)
 	}
-	return kr
+	return cryptoKeyringAdapter{kr: kr}
 }
 
 type testEnv struct {
@@ -1350,5 +1361,99 @@ func TestConfirmTOTPEnrollmentWrongCodePreservesBackupCodes(t *testing.T) {
 	}
 	if err := e.fake.ConsumeBackupCode(ctx, u.ID, oldHashes[0]); err != nil {
 		t.Fatalf("old backup code must remain intact: %v", err)
+	}
+}
+
+func TestPublicInterfacesEnvelopeCompatibility(t *testing.T) {
+	if PurposeTOTP != crypto.PurposeTOTP {
+		t.Fatalf("PurposeTOTP = %q, want %q", PurposeTOTP, crypto.PurposeTOTP)
+	}
+	if PurposeOAuthState != crypto.PurposeStateCookie {
+		t.Fatalf("PurposeOAuthState = %q, want %q", PurposeOAuthState, crypto.PurposeStateCookie)
+	}
+	defTOTP := DefaultTOTPConfig()
+	if defTOTP.MaxFailedAttempts != totp.DefaultPolicy().MaxFailedAttempts || defTOTP.Lockout != totp.DefaultPolicy().Lockout {
+		t.Fatalf("DefaultTOTPConfig = %+v, want %+v", defTOTP, totp.DefaultPolicy())
+	}
+
+	rawKey := make([]byte, 32)
+	for i := range rawKey {
+		rawKey[i] = byte(i + 10)
+	}
+	rawKR, err := crypto.NewKeyring(map[string][]byte{"compat-k1": rawKey}, "compat-k1")
+	if err != nil {
+		t.Fatalf("raw keyring: %v", err)
+	}
+
+	fake := newFakeStore()
+	mail := &fakeMailer{}
+	cfg := DefaultConfig()
+	cfg.BaseURL = "https://auth.example.com"
+	cfg.Mailer = mail
+	cfg.Users, cfg.Sessions, cfg.Refresh, cfg.EmailTokens, cfg.Totp = fake, fake, fake, fake, fake
+	cfg.BackupCodes, cfg.Federated = fake, fake
+	cfg.Hasher = fastHasher(t, 64)
+	cfg.Keyring = cryptoKeyringAdapter{kr: rawKR}
+	cfg.TOTP = TOTPConfig{MaxFailedAttempts: 3, Lockout: 5 * time.Minute}
+	cfg.Providers = map[string]OAuthProvider{
+		"demo": {
+			ClientID: "cid", AuthURL: "https://idp.example/auth", TokenURL: "https://idp.example/token",
+		},
+	}
+	svc, err := NewAuthService(cfg)
+	if err != nil {
+		t.Fatalf("NewAuthService: %v", err)
+	}
+	var _ PasswordHasher = svc.Hasher()
+
+	ctx := context.Background()
+	if err := svc.Register(ctx, "compat@example.com", "password-123"); err != nil {
+		t.Fatalf("register: %v", err)
+	}
+	u, ok := fake.userByEmailDirect("compat@example.com")
+	if !ok {
+		t.Fatal("user not found")
+	}
+
+	// TOTP secret encrypted via EnvelopeKeyring must decrypt byte-for-byte with raw *crypto.Keyring.
+	enr, err := svc.BeginTOTPEnrollment(ctx, u.Sub)
+	if err != nil {
+		t.Fatalf("begin totp: %v", err)
+	}
+	stored, err := fake.UserBySub(ctx, u.Sub)
+	if err != nil {
+		t.Fatalf("user by sub: %v", err)
+	}
+	rowAAD, err := crypto.NewRowAAD("users", "totp_secret_enc", stored.ID)
+	if err != nil {
+		t.Fatalf("row aad: %v", err)
+	}
+	gotSecret, err := rawKR.Decrypt(crypto.PurposeTOTP, rowAAD, stored.TotpSecretEnc)
+	if err != nil {
+		t.Fatalf("raw decrypt totp secret: %v", err)
+	}
+	if string(gotSecret) != enr.Secret {
+		t.Fatalf("decrypted totp secret = %q, want %q", string(gotSecret), enr.Secret)
+	}
+
+	// OAuth state cookie encrypted via EnvelopeKeyring must decrypt byte-for-byte with raw *crypto.Keyring.
+	_, cookieVal, err := svc.BeginOAuthFlow(ctx, "demo")
+	if err != nil {
+		t.Fatalf("begin oauth: %v", err)
+	}
+	rawEnv, err := base64.RawURLEncoding.DecodeString(cookieVal)
+	if err != nil {
+		t.Fatalf("decode state cookie: %v", err)
+	}
+	purposeAAD, err := crypto.NewPurposeAAD(crypto.PurposeStateCookie)
+	if err != nil {
+		t.Fatalf("purpose aad: %v", err)
+	}
+	pt, err := rawKR.Decrypt(crypto.PurposeStateCookie, purposeAAD, rawEnv)
+	if err != nil {
+		t.Fatalf("raw decrypt state cookie: %v", err)
+	}
+	if !strings.Contains(string(pt), `"provider":"demo"`) {
+		t.Fatalf("state cookie plaintext = %q, want provider demo", string(pt))
 	}
 }

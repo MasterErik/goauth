@@ -145,7 +145,7 @@ func newPgEnv(t *testing.T, grace time.Duration) *pgEnv {
 	bcfg.BackupCodes = testDB
 	bcfg.Federated = testDB
 	bcfg.Hasher = hasher
-	bcfg.Keyring = kr
+	bcfg.Keyring = testBrokerKeyring{kr: kr}
 	if grace > 0 {
 		bcfg.RefreshGrace = grace
 	}
@@ -165,7 +165,7 @@ func newPgEnv(t *testing.T, grace time.Duration) *pgEnv {
 		Sessions:     testDB,
 		Refresh:      testDB,
 		Runtime:      testDB,
-		Keyring:      kr,
+		Keyring:      testOIDCKeyring{kr: kr},
 		RefreshGrace: bcfg.RefreshGrace,
 	}
 	env := &pgEnv{db: testDB, svc: svc, hasher: hasher, cfg: cfg, userSub: user.Sub}

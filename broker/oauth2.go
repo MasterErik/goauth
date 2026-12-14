@@ -117,11 +117,11 @@ func (s *AuthService) encryptState(payload oauthStatePayload) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("broker: marshal oauth state: %w", err)
 	}
-	aad, err := crypto.NewPurposeAAD(crypto.PurposeStateCookie)
+	aad, err := crypto.NewPurposeAAD(PurposeOAuthState)
 	if err != nil {
 		return "", err
 	}
-	enc, err := s.cfg.Keyring.Encrypt(crypto.PurposeStateCookie, aad, raw)
+	enc, err := s.cfg.Keyring.Encrypt(PurposeOAuthState, AAD(aad), raw)
 	if err != nil {
 		return "", fmt.Errorf("broker: encrypt oauth state: %w", err)
 	}
@@ -133,11 +133,11 @@ func (s *AuthService) decryptState(value string) (oauthStatePayload, error) {
 	if err != nil {
 		return oauthStatePayload{}, fmt.Errorf("%w: bad encoding", ErrOAuthStateInvalid)
 	}
-	aad, err := crypto.NewPurposeAAD(crypto.PurposeStateCookie)
+	aad, err := crypto.NewPurposeAAD(PurposeOAuthState)
 	if err != nil {
 		return oauthStatePayload{}, err
 	}
-	pt, err := s.cfg.Keyring.Decrypt(crypto.PurposeStateCookie, aad, enc)
+	pt, err := s.cfg.Keyring.Decrypt(PurposeOAuthState, AAD(aad), enc)
 	if err != nil {
 		return oauthStatePayload{}, fmt.Errorf("%w: %w", ErrOAuthStateInvalid, err)
 	}
