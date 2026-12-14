@@ -61,6 +61,7 @@ const (
 	defaultAuthRequestTTL   = 10 * time.Minute
 	defaultRefreshTTL       = 30 * 24 * time.Hour // как broker.DefaultConfig
 	defaultRefreshGrace     = 10 * time.Second    // prelude: grace 10s
+	defaultAuthCodeGrace    = 10 * time.Second    // окно double-submit без отзыва семьи
 	defaultSigningKeyTTL    = 90 * 24 * time.Hour
 	defaultSigningKeyBits   = 2048
 	defaultLoginURL         = "/login"
@@ -107,11 +108,11 @@ type Config struct {
 	// CryptoKey провайдера. Обязателен.
 	Keyring   *crypto.Keyring
 	CryptoKey [32]byte // ноль => вывод из Keyring (purpose "op-crypto")
-	// CryptoKeyID — kid для JWE кодов/bearer (пусто => "op").
 
 	AccessTokenTTL  time.Duration // default 15m
 	IDTokenTTL      time.Duration // default = AccessTokenTTL
 	CodeTTL         time.Duration // default 60s, максимум 60s
+	AuthCodeGrace   time.Duration // default 10s (double-submit без отзыва семьи)
 	AuthRequestTTL  time.Duration // default 10m (окно pending-авторизации)
 	RefreshTTL      time.Duration // default 30d (как broker)
 	RefreshGrace    time.Duration // default 10s (как broker)
@@ -123,21 +124,22 @@ type Config struct {
 
 // normalizedConfig — Config с применёнными дефолтами и валидацией.
 type normalizedConfig struct {
-	cfg          Config
-	accessTTL    time.Duration
-	idTokenTTL   time.Duration
-	codeTTL      time.Duration
-	authReqTTL   time.Duration
-	refreshTTL   time.Duration
-	refreshGrace time.Duration
-	keyTTL       time.Duration
-	keyBits      int
-	audience     string
-	loginURL     string
-	cryptoKey    [32]byte
-	cryptoKeyID  string
-	extraScopes  map[string]bool
-	now          func() time.Time
+	cfg           Config
+	accessTTL     time.Duration
+	idTokenTTL    time.Duration
+	codeTTL       time.Duration
+	authCodeGrace time.Duration
+	authReqTTL    time.Duration
+	refreshTTL    time.Duration
+	refreshGrace  time.Duration
+	keyTTL        time.Duration
+	keyBits       int
+	audience      string
+	loginURL      string
+	cryptoKey     [32]byte
+	cryptoKeyID   string
+	extraScopes   map[string]bool
+	now           func() time.Time
 }
 
 func normalizeConfig(cfg Config) (normalizedConfig, error) {
@@ -175,6 +177,13 @@ func normalizeConfig(cfg Config) (normalizedConfig, error) {
 	}
 	if nc.codeTTL <= 0 || nc.codeTTL > maxCodeTTL {
 		return nc, fmt.Errorf("%w: code TTL must be in (0, %s]", ErrInvalidConfig, maxCodeTTL)
+	}
+	nc.authCodeGrace = cfg.AuthCodeGrace
+	if nc.authCodeGrace == 0 {
+		nc.authCodeGrace = defaultAuthCodeGrace
+	}
+	if nc.authCodeGrace < 0 {
+		return nc, fmt.Errorf("%w: auth code grace must be >= 0", ErrInvalidConfig)
 	}
 	nc.authReqTTL = cfg.AuthRequestTTL
 	if nc.authReqTTL == 0 {
