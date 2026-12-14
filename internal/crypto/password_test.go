@@ -92,6 +92,10 @@ func TestParsePasswordHashInvalid(t *testing.T) {
 		"missing v":   "$argon2id$m=256,t=1,p=1$c2FsdHNhbHRzYWx0$c2FsdHNhbHRzYWx0c2FsdHNhbHRzYWx0$",
 		"bad v int":   "$argon2id$v=x$m=256,t=1,p=1$c2FsdHNhbHRzYWx0$c2FsdHNhbHRzYWx0c2FsdHNhbHRzYWx0",
 		"missing eq":  "$argon2id$v=19$m256,t=1,p=1$c2FsdHNhbHRzYWx0$c2FsdHNhbHRzYWx0c2FsdHNhbHRzYWx0",
+		"m too large": "$argon2id$v=19$m=1048577,t=1,p=1$c2FsdHNhbHRzYWx0$c2FsdHNhbHRzYWx0c2FsdHNhbHRzYWx0",
+		"m u32 ovf":   "$argon2id$v=19$m=4294967552,t=1,p=1$c2FsdHNhbHRzYWx0$c2FsdHNhbHRzYWx0c2FsdHNhbHRzYWx0",
+		"t too large": "$argon2id$v=19$m=256,t=65,p=1$c2FsdHNhbHRzYWx0$c2FsdHNhbHRzYWx0c2FsdHNhbHRzYWx0",
+		"t u32 ovf":   "$argon2id$v=19$m=256,t=4294967297,p=1$c2FsdHNhbHRzYWx0$c2FsdHNhbHRzYWx0c2FsdHNhbHRzYWx0",
 	}
 	for name, phc := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -389,6 +393,13 @@ func TestEnvelopeInvalidInputs(t *testing.T) {
 	}
 	if _, err := kr.Decrypt("", aad, good); err == nil {
 		t.Fatal("empty purpose decrypt must fail")
+	}
+	// Неизвестный keyID оборачивается в ErrDecrypt и сохраняет ErrUnknownKeyID.
+	unknownEnv := append([]byte(nil), good...)
+	unknownEnv[3] = 'z'
+	unknownEnv[4] = 'z'
+	if _, err := kr.Decrypt(PurposeTOTP, aad, unknownEnv); !errors.Is(err, ErrDecrypt) || !errors.Is(err, ErrUnknownKeyID) {
+		t.Fatalf("unknown key err=%v, want both ErrDecrypt and ErrUnknownKeyID", err)
 	}
 }
 

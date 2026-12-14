@@ -29,7 +29,6 @@ const (
 	PurposeTOTP        = "totp"
 	PurposeSigningKey  = "signing-key"
 	PurposeStateCookie = "state-cookie"
-	PurposePKCE        = "pkce"
 )
 
 // Sentinel-ошибки конверта и keyring.
@@ -190,7 +189,7 @@ func (k *Keyring) Decrypt(purpose string, aad AAD, envelope []byte) ([]byte, err
 	keyID := string(envelope[3:headerLen])
 	gcm, err := k.gcmFor(purpose, keyID)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("%w: %w", ErrDecrypt, err)
 	}
 	if gcm.NonceSize() != gcmNonceSize {
 		return nil, fmt.Errorf("%w: unexpected nonce size", ErrInvalidEnvelope)
