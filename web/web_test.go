@@ -864,3 +864,314 @@ func TestAdditionalEndpointsRateLimited(t *testing.T) {
 		})
 	}
 }
+
+func TestCrossOriginProtection(t *testing.T) {
+	cases := []struct {
+		name       string
+		origin     string
+		wantReject bool
+	}{
+		{"absent origin", "", false},
+		{"matching BaseURL", "https://auth.example.com", false},
+		{"matching BaseURL uppercase", "https://AUTH.EXAMPLE.COM", false},
+		{"matching BaseURL trailing slash", "https://auth.example.com/", false},
+		{"scheme mismatch http vs https", "http://auth.example.com", true},
+		{"port mismatch", "https://auth.example.com:8443", true},
+		{"host mismatch", "https://evil.example", true},
+		{"null origin", "null", true},
+		{"origin with path", "https://auth.example.com/login", true},
+		{"origin with userinfo", "https://user@auth.example.com", true},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			env := newWebEnv(t)
+			req, _ := http.NewRequest(http.MethodPost, env.srv.URL+"/login", strings.NewReader("email=a@b.c&password=x"))
+			req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+			if tc.origin != "" {
+				req.Header.Set("Origin", tc.origin)
+			}
+			resp, err := env.client.Do(req)
+			if err != nil {
+				t.Fatalf("post: %v", err)
+			}
+			_ = resp.Body.Close()
+			if tc.wantReject && resp.StatusCode != http.StatusForbidden {
+				t.Fatalf("origin %q: status %d, want 403", tc.origin, resp.StatusCode)
+			}
+			if !tc.wantReject && resp.StatusCode == http.StatusForbidden {
+				t.Fatalf("origin %q: got 403, want allowed", tc.origin)
+			}
+		})
+	}
+}
+
+func TestPublicPagesAndAssets(t *testing.T) {
+	env := newWebEnv(t)
+
+	resp := env.get(t, "/register")
+	body := bodyOf(t, resp)
+	mustStatus(t, resp, http.StatusOK, "registerPage")
+	if !strings.Contains(body, "Регистрация") {
+		t.Fatalf("registerPage missing title")
+	}
+
+	resp = env.get(t, "/password-reset")
+	body = bodyOf(t, resp)
+	mustStatus(t, resp, http.StatusOK, "resetRequestPage")
+	if !strings.Contains(body, "Восстановление пароля") {
+		t.Fatalf("resetRequestPage missing title")
+	}
+
+	resp = env.get(t, "/healthz")
+	body = bodyOf(t, resp)
+	mustStatus(t, resp, http.StatusOK, "health")
+	if body != "ok" {
+		t.Fatalf("health body = %q, want ok", body)
+	}
+	if ct := resp.Header.Get("Content-Type"); !strings.HasPrefix(ct, "text/plain") {
+		t.Fatalf("health Content-Type = %q", ct)
+	}
+
+	resp = env.get(t, "/assets/style.css")
+	body = bodyOf(t, resp)
+	mustStatus(t, resp, http.StatusOK, "assetStylesheet")
+	if body == "" {
+		t.Fatalf("assetStylesheet empty")
+	}
+	if ct := resp.Header.Get("Content-Type"); !strings.HasPrefix(ct, "text/css") {
+		t.Fatalf("style.css Content-Type = %q", ct)
+	}
+
+	// notFound handler directly (also covers non-root path in homeRedirect).
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, "/missing-page", nil)
+	env.server.homeRedirect(rec, req)
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("notFound status = %d, want 404", rec.Code)
+	}
+	if !strings.Contains(rec.Body.String(), "Страница не найдена") {
+		t.Fatalf("notFound body = %q", rec.Body.String())
+	}
+}
+
+func TestHomeRedirect(t *testing.T) {
+	env := newWebEnv(t)
+
+	// Unauthenticated -> /login
+	resp := env.get(t, "/")
+	bodyOf(t, resp)
+	mustStatus(t, resp, http.StatusSeeOther, "home unauthenticated")
+	if loc := resp.Header.Get("Location"); loc != "/login" {
+		t.Fatalf("home unauthenticated Location = %q, want /login", loc)
+	}
+
+	// Authenticated -> /profile
+	env.registerAndConfirm(t)
+	env.loginDirect(t)
+	resp = env.get(t, "/")
+	bodyOf(t, resp)
+	mustStatus(t, resp, http.StatusSeeOther, "home authenticated")
+	if loc := resp.Header.Get("Location"); loc != "/profile" {
+		t.Fatalf("home authenticated Location = %q, want /profile", loc)
+	}
+}
+
+func TestTOTPConfirmSubmit(t *testing.T) {
+	env := newWebEnv(t)
+	env.registerAndConfirm(t)
+	env.loginDirect(t)
+
+	user := env.userByEmail(t)
+	enr, err := env.broker.BeginTOTPEnrollment(context.Background(), user.Sub)
+	if err != nil {
+		t.Fatalf("begin enrollment: %v", err)
+	}
+
+	// Invalid code -> 400
+	resp := env.postForm(t, "/profile/totp/confirm", url.Values{"code": {"000000"}})
+	body := bodyOf(t, resp)
+	mustStatus(t, resp, http.StatusBadRequest, "totp confirm invalid")
+	if !strings.Contains(body, "Код неверен") {
+		t.Fatalf("totp confirm invalid body = %q", body)
+	}
+	if env.userByEmail(t).TotpEnabled {
+		t.Fatalf("TotpEnabled should remain false after invalid code")
+	}
+
+	// Valid code -> 200, no-store, backup codes, TotpEnabled=true
+	code, err := totp.CodeAt(enr.Secret, totp.Timestep(time.Now()))
+	if err != nil {
+		t.Fatalf("code: %v", err)
+	}
+	resp = env.postForm(t, "/profile/totp/confirm", url.Values{"code": {code}})
+	body = bodyOf(t, resp)
+	mustStatus(t, resp, http.StatusOK, "totp confirm valid")
+	if cc := resp.Header.Get("Cache-Control"); cc != "no-store" {
+		t.Fatalf("totp confirm Cache-Control = %q, want no-store", cc)
+	}
+	if !strings.Contains(body, "2FA включена") {
+		t.Fatalf("totp confirm missing success title")
+	}
+	if !env.userByEmail(t).TotpEnabled {
+		t.Fatalf("TotpEnabled should be true after valid confirm")
+	}
+}
+
+func TestOldSessionCookieInvalidatedAfterRotation(t *testing.T) {
+	env := newWebEnv(t)
+	env.registerAndConfirm(t)
+	env.loginDirect(t)
+
+	u, _ := url.Parse(env.srv.URL)
+	var oldCookie *http.Cookie
+	for _, c := range env.client.Jar.Cookies(u) {
+		if c.Name == SessionCookieName {
+			oldCookie = &http.Cookie{Name: c.Name, Value: c.Value}
+		}
+	}
+	if oldCookie == nil {
+		t.Fatalf("session cookie not found after login")
+	}
+
+	newPass := "rotated password 12345"
+	resp := env.postForm(t, "/profile/change-password", url.Values{
+		"current": {wPassword}, "new": {newPass},
+	})
+	bodyOf(t, resp)
+	mustStatus(t, resp, http.StatusOK, "change password")
+
+	// New cookie works.
+	resp = env.get(t, "/profile")
+	bodyOf(t, resp)
+	mustStatus(t, resp, http.StatusOK, "profile with new cookie")
+
+	// Old cookie is rejected.
+	req, _ := http.NewRequest(http.MethodGet, env.srv.URL+"/profile", nil)
+	req.AddCookie(oldCookie)
+	noJarClient := &http.Client{
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+	}
+	resp, err := noJarClient.Do(req)
+	if err != nil {
+		t.Fatalf("get profile with old cookie: %v", err)
+	}
+	_ = resp.Body.Close()
+	mustStatus(t, resp, http.StatusSeeOther, "profile with old cookie")
+	if loc := resp.Header.Get("Location"); loc != "/login" {
+		t.Fatalf("old cookie redirect = %q, want /login", loc)
+	}
+}
+
+type expiredEmailTokenStore struct {
+	*fakeStore
+}
+
+func (s *expiredEmailTokenStore) Consume(_ context.Context, _ store.EmailTokenKind, _ string) (int64, error) {
+	return 0, store.ErrTokenExpired
+}
+
+func TestConfirmEmailTokenEdgeCases(t *testing.T) {
+	env := newWebEnv(t)
+
+	// Missing token
+	resp := env.get(t, "/confirm-email")
+	body := bodyOf(t, resp)
+	mustStatus(t, resp, http.StatusOK, "confirm missing")
+	if !strings.Contains(body, "Токен подтверждения отсутствует") {
+		t.Fatalf("confirm missing body = %q", body)
+	}
+
+	// Wrong token
+	resp = env.get(t, "/confirm-email?token=nonexistent-token")
+	body = bodyOf(t, resp)
+	mustStatus(t, resp, http.StatusOK, "confirm wrong")
+	if !strings.Contains(body, "Токен недействителен или истёк") {
+		t.Fatalf("confirm wrong body = %q", body)
+	}
+
+	// Expired token
+	envExp := newWebEnvOpt(t, func(cfg *broker.Config) {
+		cfg.EmailTokens = &expiredEmailTokenStore{fakeStore: cfg.EmailTokens.(*fakeStore)}
+	})
+	resp = envExp.get(t, "/confirm-email?token=expired-token-123")
+	body = bodyOf(t, resp)
+	mustStatus(t, resp, http.StatusOK, "confirm expired")
+	if !strings.Contains(body, "Токен недействителен или истёк") {
+		t.Fatalf("confirm expired body = %q", body)
+	}
+}
+
+func TestResetConfirmEdgeCases(t *testing.T) {
+	env := newWebEnv(t)
+
+	// GET without token -> 400 + no-store
+	resp := env.get(t, "/password-reset/confirm")
+	body := bodyOf(t, resp)
+	mustStatus(t, resp, http.StatusBadRequest, "reset confirm missing token")
+	if cc := resp.Header.Get("Cache-Control"); cc != "no-store" {
+		t.Fatalf("reset confirm 400 Cache-Control = %q, want no-store", cc)
+	}
+	if !strings.Contains(body, "Ссылка недействительна") {
+		t.Fatalf("reset confirm missing token body = %q", body)
+	}
+
+	// POST with mismatched passwords -> 400
+	resp = env.postForm(t, "/password-reset/confirm", url.Values{
+		"token": {"tok-1"}, "password": {"password-one-1"}, "password2": {"password-two-2"},
+	})
+	body = bodyOf(t, resp)
+	mustStatus(t, resp, http.StatusBadRequest, "reset confirm mismatch")
+	if !strings.Contains(body, "Пароли не совпадают") {
+		t.Fatalf("reset confirm mismatch body = %q", body)
+	}
+
+	// POST with invalid/unknown token -> 400
+	resp = env.postForm(t, "/password-reset/confirm", url.Values{
+		"token": {"wrong-reset-token"}, "password": {"a valid new password 1"}, "password2": {"a valid new password 1"},
+	})
+	body = bodyOf(t, resp)
+	mustStatus(t, resp, http.StatusBadRequest, "reset confirm bad token")
+	if !strings.Contains(body, "Ссылка недействительна или истекла") {
+		t.Fatalf("reset confirm bad token body = %q", body)
+	}
+}
+
+func TestSessionAbsoluteExpiry(t *testing.T) {
+	now := time.Now()
+	env := newWebEnvWebOpt(t, nil, func(cfg *Config) {
+		cfg.Now = func() time.Time { return now.Add(2 * time.Hour) }
+	})
+	env.registerAndConfirm(t)
+	user := env.userByEmail(t)
+
+	// Session not expired by wall clock in fakeStore, but expired relative to s.cfg.now() (now.Before(sess.ExpiresAt) == false).
+	_, err := env.fake.CreateSession(context.Background(), store.NewSession{
+		TokenHash: store.HashToken("abs-expired-token"), Sub: user.Sub,
+		AuthTime: now, ExpiresAt: now.Add(time.Hour),
+	})
+	if err != nil {
+		t.Fatalf("session: %v", err)
+	}
+	absKey := hex.EncodeToString(store.HashToken("abs-expired-token"))
+	env.fake.mu.Lock()
+	s := env.fake.sessions[absKey]
+	s.LastSeenAt = now.Add(2 * time.Hour) // recent relative to s.cfg.now(), so idle does not trigger first
+	env.fake.sessions[absKey] = s
+	env.fake.mu.Unlock()
+
+	req, _ := http.NewRequest(http.MethodGet, env.srv.URL+"/profile", nil)
+	req.AddCookie(newSessionCookie("abs-expired-token", now.Add(time.Hour)))
+	resp, err := env.client.Do(req)
+	if err != nil {
+		t.Fatalf("get profile: %v", err)
+	}
+	_ = resp.Body.Close()
+	mustStatus(t, resp, http.StatusSeeOther, "absolute expired session")
+	if loc := resp.Header.Get("Location"); loc != "/login" {
+		t.Fatalf("absolute expired redirect = %q, want /login", loc)
+	}
+	if !env.toucher.revoked[string(store.HashToken("abs-expired-token"))] {
+		t.Fatalf("absolute expired session not revoked")
+	}
+}

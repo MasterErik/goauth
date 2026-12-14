@@ -6,6 +6,7 @@ package web
 
 import (
 	"net/http"
+	"net/url"
 	"strings"
 
 	"github.com/mastererik/goauth/internal/ratelimit"
@@ -53,16 +54,17 @@ func (s *Server) crossOriginProtection(next http.Handler) http.Handler {
 }
 
 func (s *Server) sameOrigin(origin, host string) bool {
-	o := strings.TrimSuffix(strings.ToLower(origin), "/")
-	if o == "" {
+	u, err := url.Parse(strings.TrimSuffix(strings.TrimSpace(origin), "/"))
+	if err != nil || u.User != nil || u.Path != "" || u.RawQuery != "" || u.Fragment != "" {
 		return false
 	}
-	for _, prefix := range []string{"http://", "https://"} {
-		if strings.HasPrefix(o, prefix) {
-			return strings.TrimPrefix(o, prefix) == strings.ToLower(host)
-		}
+	if (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		return false
 	}
-	return false
+	if base, err := url.Parse(s.cfg.cfg.BaseURL); err == nil && base.Scheme != "" && base.Host != "" {
+		return strings.EqualFold(u.Scheme, base.Scheme) && strings.EqualFold(u.Host, base.Host)
+	}
+	return host != "" && strings.EqualFold(u.Host, host)
 }
 
 // rateLimitLogin: лимит по IP (5/мин) до хендлера; лимит по identity

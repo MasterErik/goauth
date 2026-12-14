@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"html/template"
 	"io"
+	"log/slog"
 	"net/http"
 )
 
@@ -64,7 +65,7 @@ func (s *Server) renderPage(w http.ResponseWriter, status int, name string, data
 	w.WriteHeader(status)
 	if err := s.tpl.render(w, name, data); err != nil {
 		// Заголовок уже отправлен: логируем и прекращаем запись.
-		_ = err
+		slog.Error("web: render template failed", "template", name, "err", err)
 	}
 }
 

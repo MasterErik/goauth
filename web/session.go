@@ -85,6 +85,7 @@ func (s *Server) sessionFromRequest(r *http.Request) (*sessionContext, bool) {
 
 func (s *Server) revokeSession(ctx context.Context, hash []byte) {
 	if t := s.cfg.cfg.SessionToucher; t != nil {
+		// best-effort: cookie всё равно очищается, ошибка отзыва не должна ломать logout/редирект.
 		_ = t.RevokeSessionByTokenHash(ctx, hash)
 	}
 }
