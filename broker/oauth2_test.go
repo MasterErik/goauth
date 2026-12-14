@@ -37,15 +37,28 @@ type fakeProvider struct {
 	now func() time.Time
 
 	// Настраиваемые claims.
-	subject       string
-	email         string
-	emailVerified bool
-	expOffset     time.Duration
-	aud           string // пусто => clientID
-	issOverride   string
-	nonceOverride string // пусто => expectedNonce из cookie
-	signWithOther bool
-	audList       bool // aud как JSON-массив
+	subject           string
+	email             string
+	emailVerified     bool
+	expOffset         time.Duration
+	aud               string // пусто => clientID
+	issOverride       string
+	nonceOverride     string // пусто => expectedNonce из cookie
+	signWithOther     bool
+	audList           bool // aud как JSON-массив
+	azpOverride       string
+	omitAZP           bool
+	algOverride       string
+	omitKID           bool
+	rawIDToken        string
+	claimsRawOverride string
+
+	jwksStatus     int
+	jwksBody       string
+	jwksDelay      time.Duration
+	userinfoStatus int
+	userinfoBody   string
+	userinfoSub    string
 
 	mu            sync.Mutex
 	tokenHits     int
@@ -133,7 +146,14 @@ func (p *fakeProvider) handleToken(w http.ResponseWriter, r *http.Request) {
 		nonce = p.nonceOverride
 	}
 	now := p.now()
-	header := map[string]any{"alg": "RS256", "typ": "JWT", "kid": p.kid}
+	alg := "RS256"
+	if p.algOverride != "" {
+		alg = p.algOverride
+	}
+	header := map[string]any{"alg": alg, "typ": "JWT"}
+	if !p.omitKID {
+		header["kid"] = p.kid
+	}
 	audVal := any(p.audience())
 	if p.audList {
 		audVal = []string{p.audience(), "other-aud"}
@@ -143,8 +163,16 @@ func (p *fakeProvider) handleToken(w http.ResponseWriter, r *http.Request) {
 		"email": p.email, "email_verified": p.emailVerified,
 		"nonce": nonce, "exp": now.Add(p.expOffset).Unix(), "iat": now.Unix(),
 	}
+	if p.azpOverride != "" {
+		claims["azp"] = p.azpOverride
+	} else if p.audList && !p.omitAZP {
+		claims["azp"] = p.audience()
+	}
 	hb, _ := json.Marshal(header)
 	cb, _ := json.Marshal(claims)
+	if p.claimsRawOverride != "" {
+		cb = []byte(p.claimsRawOverride)
+	}
 	signing := b64url(hb) + "." + b64url(cb)
 	sum := sha256.Sum256([]byte(signing))
 	sig, err := rsa.SignPKCS1v15(rand.Reader, key, stdcrypto.SHA256, sum[:])
@@ -153,6 +181,9 @@ func (p *fakeProvider) handleToken(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	idToken := signing + "." + b64url(sig)
+	if p.rawIDToken != "" {
+		idToken = p.rawIDToken
+	}
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(map[string]any{
 		"access_token": "access-token-1", "token_type": "Bearer",
@@ -164,7 +195,22 @@ func (p *fakeProvider) handleJWKS(w http.ResponseWriter, _ *http.Request) {
 	p.mu.Lock()
 	p.jwksHits++
 	kid := p.kid
+	delay := p.jwksDelay
+	status := p.jwksStatus
+	body := p.jwksBody
 	p.mu.Unlock()
+	if delay > 0 {
+		time.Sleep(delay)
+	}
+	if status != 0 {
+		http.Error(w, "jwks error", status)
+		return
+	}
+	if body != "" {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(body))
+		return
+	}
 	pub := p.key.Public().(*rsa.PublicKey)
 	n := b64url(pub.N.Bytes())
 	e := b64url(big.NewInt(int64(pub.E)).Bytes())
@@ -185,14 +231,29 @@ func (p *fakeProvider) jwksFetches() int {
 func (p *fakeProvider) handleUserInfo(w http.ResponseWriter, r *http.Request) {
 	p.mu.Lock()
 	p.userinfoHits++
+	status := p.userinfoStatus
+	body := p.userinfoBody
+	sub := p.subject
+	if p.userinfoSub != "" {
+		sub = p.userinfoSub
+	}
 	p.mu.Unlock()
 	if r.Header.Get("Authorization") == "" {
 		http.Error(w, "no token", http.StatusUnauthorized)
 		return
 	}
+	if status != 0 {
+		http.Error(w, "userinfo error", status)
+		return
+	}
+	if body != "" {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(body))
+		return
+	}
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(map[string]any{
-		"sub": p.subject, "id": p.subject,
+		"sub": sub, "id": sub,
 		"email": p.email, "email_verified": p.emailVerified,
 	})
 }
@@ -571,6 +632,13 @@ func TestOAuthIDTokenValidation(t *testing.T) {
 		{"wrong aud", func(p *fakeProvider) { p.aud = "someone-else" }},
 		{"wrong iss", func(p *fakeProvider) { p.issOverride = "https://evil.example" }},
 		{"bad signature", func(p *fakeProvider) { p.signWithOther = true }},
+		{"malformed jwt", func(p *fakeProvider) { p.rawIDToken = "not-a-jwt" }},
+		{"malformed header", func(p *fakeProvider) { p.rawIDToken = b64url([]byte("{bad")) + ".e30.e30" }},
+		{"missing kid", func(p *fakeProvider) { p.omitKID = true }},
+		{"alg not RS256", func(p *fakeProvider) { p.algOverride = "HS256" }},
+		{"tampered claims json", func(p *fakeProvider) { p.claimsRawOverride = "{bad-json" }},
+		{"multi-aud missing azp", func(p *fakeProvider) { p.audList = true; p.omitAZP = true }},
+		{"multi-aud azp mismatch", func(p *fakeProvider) { p.audList = true; p.azpOverride = "other-client" }},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -915,5 +983,165 @@ func TestTrustedForLinkingFacebookNormalization(t *testing.T) {
 				t.Fatalf("trustedForLinking(%q) = %v, want %v", tt.providerID, got, tt.want)
 			}
 		})
+	}
+}
+
+func TestOAuthIDTokenWeakRSAJWKSRejected(t *testing.T) {
+	weakKey, err := rsa.GenerateKey(rand.Reader, 1024)
+	if err != nil {
+		t.Fatalf("generate 1024-bit rsa key: %v", err)
+	}
+	clock := &testClock{t: time.Unix(1_700_000_000, 0).UTC()}
+	prov := newFakeProvider(t, weakKey, clock.Now)
+	e := oauthEnv(t, prov, clock)
+
+	if _, _, _, err := beginAndCallback(t, e, prov, "google"); !errors.Is(err, ErrOAuthFailed) {
+		t.Fatalf("weak RSA key in JWKS: err=%v, want ErrOAuthFailed", err)
+	}
+	if e.fake.sessionCount() != 0 {
+		t.Fatal("no session on weak RSA key rejection")
+	}
+}
+
+func TestOAuthJWKSAndUserInfoHTTPErrors(t *testing.T) {
+	key := testRSAKey(t)
+	cases := []struct {
+		name       string
+		providerID string
+		mutate     func(p *fakeProvider)
+	}{
+		{"jwks 500", "google", func(p *fakeProvider) { p.jwksStatus = http.StatusInternalServerError }},
+		{"jwks bad json", "google", func(p *fakeProvider) { p.jwksBody = "{not-json" }},
+		{"jwks unknown kid", "google", func(p *fakeProvider) { p.jwksBody = `{"keys":[]}` }},
+		{"userinfo 500 oidc", "google", func(p *fakeProvider) { p.userinfoStatus = http.StatusInternalServerError }},
+		{"userinfo sub mismatch", "google", func(p *fakeProvider) { p.userinfoSub = "different-sub" }},
+		{"userinfo bad json plain", "facebook", func(p *fakeProvider) { p.userinfoBody = "{not-json" }},
+		{"userinfo 401 plain", "facebook", func(p *fakeProvider) { p.userinfoStatus = http.StatusUnauthorized }},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			clock := &testClock{t: time.Unix(1_700_000_000, 0).UTC()}
+			prov := newFakeProvider(t, key, clock.Now)
+			tc.mutate(prov)
+			e := oauthEnv(t, prov, clock)
+
+			if _, _, _, err := beginAndCallback(t, e, prov, tc.providerID); !errors.Is(err, ErrOAuthFailed) {
+				t.Fatalf("err=%v, want ErrOAuthFailed", err)
+			}
+			if e.fake.sessionCount() != 0 {
+				t.Fatal("no session on upstream HTTP error")
+			}
+		})
+	}
+}
+
+func TestOAuthJWKSSingleflightConcurrentFetch(t *testing.T) {
+	key := testRSAKey(t)
+	clock := &testClock{t: time.Unix(1_700_000_000, 0).UTC()}
+	prov := newFakeProvider(t, key, clock.Now)
+	prov.jwksDelay = 30 * time.Millisecond
+	e := oauthEnv(t, prov, clock)
+	p := e.svc.cfg.Providers["google"]
+	ctx := context.Background()
+
+	const n = 8
+	var wg sync.WaitGroup
+	errs := make(chan error, n)
+	pubs := make(chan *rsa.PublicKey, n)
+	start := make(chan struct{})
+	for range n {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			pub, err := e.svc.publicKeyForKID(ctx, p, prov.kid)
+			errs <- err
+			pubs <- pub
+		}()
+	}
+	close(start)
+	wg.Wait()
+	close(errs)
+	close(pubs)
+
+	for err := range errs {
+		if err != nil {
+			t.Fatalf("concurrent publicKeyForKID: %v", err)
+		}
+	}
+	for pub := range pubs {
+		if pub == nil || pub.N.Cmp(key.N) != 0 {
+			t.Fatalf("unexpected public key from singleflight: %v", pub)
+		}
+	}
+	if got := prov.jwksFetches(); got != 1 {
+		t.Fatalf("jwks fetches = %d, want 1 (singleflight)", got)
+	}
+}
+
+func TestOAuthInvalidProviderConfig(t *testing.T) {
+	key := testRSAKey(t)
+	clock := &testClock{t: time.Unix(1_700_000_000, 0).UTC()}
+	prov := newFakeProvider(t, key, clock.Now)
+	ctx := context.Background()
+
+	cases := []struct {
+		name        string
+		mutate      func(p *OAuthProvider)
+		wantInvalid bool
+	}{
+		{"oidc missing issuer", func(p *OAuthProvider) { p.Issuer = "" }, true},
+		{"oidc whitespace issuer", func(p *OAuthProvider) { p.Issuer = "   " }, true},
+		{"missing auth url", func(p *OAuthProvider) { p.AuthURL = "" }, false},
+		{"missing token url", func(p *OAuthProvider) { p.TokenURL = "" }, false},
+		{"missing client id", func(p *OAuthProvider) { p.ClientID = "" }, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			e := oauthEnv(t, prov, clock)
+			p := e.svc.cfg.Providers["google"]
+			tc.mutate(&p)
+			e.svc.cfg.Providers["google"] = p
+
+			_, _, err := e.svc.BeginOAuthFlow(ctx, "google")
+			if !errors.Is(err, ErrOAuthFailed) {
+				t.Fatalf("BeginOAuthFlow err=%v, want ErrOAuthFailed", err)
+			}
+			if tc.wantInvalid && !errors.Is(err, ErrInvalidConfig) {
+				t.Fatalf("BeginOAuthFlow err=%v, want ErrInvalidConfig", err)
+			}
+			if _, err := e.svc.HandleOAuthCallback(ctx, "google", "code", "state", "cookie"); !errors.Is(err, ErrOAuthFailed) {
+				t.Fatalf("HandleOAuthCallback err=%v, want ErrOAuthFailed", err)
+			}
+		})
+	}
+}
+
+func TestOAuthPKCECodeChallengeS256(t *testing.T) {
+	key := testRSAKey(t)
+	clock := &testClock{t: time.Unix(1_700_000_000, 0).UTC()}
+	prov := newFakeProvider(t, key, clock.Now)
+	e := oauthEnv(t, prov, clock)
+
+	authURL, cookieVal, err := e.svc.BeginOAuthFlow(context.Background(), "google")
+	if err != nil {
+		t.Fatalf("begin: %v", err)
+	}
+	payload, err := e.svc.decryptState(cookieVal)
+	if err != nil {
+		t.Fatalf("decrypt state: %v", err)
+	}
+	u, err := url.Parse(authURL)
+	if err != nil {
+		t.Fatalf("parse auth url: %v", err)
+	}
+	q := u.Query()
+	if got := q.Get("code_challenge_method"); got != "S256" {
+		t.Fatalf("code_challenge_method = %q, want S256", got)
+	}
+	sum := sha256.Sum256([]byte(payload.Verifier))
+	wantChallenge := base64.RawURLEncoding.EncodeToString(sum[:])
+	if got := q.Get("code_challenge"); got != wantChallenge {
+		t.Fatalf("code_challenge = %q, want %q", got, wantChallenge)
 	}
 }
