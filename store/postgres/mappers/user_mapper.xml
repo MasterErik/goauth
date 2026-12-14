@@ -149,4 +149,14 @@
         WHERE user_id = #{UserID} AND used_at IS NULL
     </update>
 
+    <!-- Ленивая чистка истёкших email-токенов батчами ≤1000. -->
+    <delete id="emailTokenCleanupExpired">
+        DELETE FROM auth.email_tokens
+        WHERE id IN (
+            SELECT id FROM auth.email_tokens
+            WHERE expires_at &lt;= now()
+            LIMIT 1000
+        )
+    </delete>
+
 </mapper>

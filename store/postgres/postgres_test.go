@@ -25,14 +25,20 @@ func TestMappersCompile(t *testing.T) {
 		stTOTPRegisterFailure, stTOTPClearFailures, stTOTPUpdateTimestep,
 		stTOTPSetSecret, stTOTPEnable, stBackupCodeConsume, stBackupCodeInsert,
 		stBackupCodeDeleteByUser,
-		stEmailTokenInsert, stEmailTokenConsume, stEmailTokenRevokeByUser,
+		stEmailTokenInsert, stEmailTokenConsume, stEmailTokenRevokeByUser, stEmailTokenCleanup,
 		stSessionInsert, stSessionByTokenHash, stSessionRotate,
 		stSessionDeleteByUser,
 		stRefreshInsert, stRefreshByHashLock, stRefreshMarkReplaced,
 		stRefreshRevokeByHash, stRefreshRevokeFamily, stRefreshRevokeByUser,
 		stRefreshCleanup,
-		stClientByID, stSigningKeyActive, stSigningKeys, stSigningKeyInsert, stSigningKeyLock, stAuthCodeInsert, stAuthCodeConsume,
-		stStateInsert, stStateConsume,
+		stClientByID, stSigningKeyActive, stSigningKeys, stSigningKeyInsert,
+		stSigningKeyLock, stSigningKeyRetire, stSigningKeyRetireExpired,
+		stAuthCodeInsert, stAuthCodeConsume, stAuthCodeCleanup,
+		stStateInsert, stStateConsume, stStateCleanup,
+		stStateUpsert, stStateGet, stStateDelete, stStateDeleteBySubject,
+		stStateDeleteByFamily, stStateCleanupUpdated,
+		stFederatedLink, stFederatedUser,
+		stSessionTouch, stSessionRevokeByHash,
 	}
 	for _, id := range ids {
 		if _, err := conf.Statement(juice.StatementID(id)); err != nil {

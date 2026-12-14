@@ -130,10 +130,11 @@ func (db *DB) UpdatePasswordHash(ctx context.Context, userID int64, phc string) 
 
 // SoftDeleteUser помечает пользователя удалённым и в той же транзакции
 // отзывает его сессии, refresh-семьи и email-токены.
+// Идемпотентен: при отсутствующем или уже удалённом userID возвращает nil.
 func (db *DB) SoftDeleteUser(ctx context.Context, userID int64) error {
 	tx := db.engine.ContextTx(ctx, nil)
 	if err := tx.Begin(); err != nil {
-		return fmt.Errorf("postgres: begin soft delete: %w", err)
+		return fmt.Errorf("postgres: begin soft delete: %w", mapErr(err))
 	}
 	defer func() { _ = tx.Rollback() }() // после Commit ошибка rollback игнорируется
 
@@ -148,18 +149,69 @@ func (db *DB) SoftDeleteUser(ctx context.Context, userID int64) error {
 	}
 	for _, s := range steps {
 		// Шаги по определению меняют состояние; ноль строк допустим
-		// (сущностей может не быть), поэтому ErrNotFound здесь не ошибка.
-		ctx, cancel := withTimeout(ctx)
-		_, err := juice.ExecContext(ctx, tx, s.id, s.param)
+		// (сущностей или активного пользователя может не быть), поэтому ErrNotFound здесь не ошибка.
+		ctxStep, cancel := withTimeout(ctx)
+		_, err := juice.ExecContext(ctxStep, tx, s.id, s.param)
 		cancel()
 		if err != nil {
-			return fmt.Errorf("postgres: soft delete step %s: %w", s.id, err)
+			return fmt.Errorf("postgres: soft delete step %s: %w", s.id, mapErr(err))
 		}
 	}
 	if err := tx.Commit(); err != nil {
-		return fmt.Errorf("postgres: commit soft delete: %w", err)
+		return fmt.Errorf("postgres: commit soft delete: %w", mapErr(err))
 	}
 	return nil
+}
+
+// ResetPassword атомарно в одной транзакции гасит одноразовый токен сброса
+// пароля, обновляет password_hash, выставляет email_verified=true и отзывает
+// все сессии и refresh-токены пользователя.
+func (db *DB) ResetPassword(ctx context.Context, token, passwordHash string) (int64, error) {
+	tx := db.engine.ContextTx(ctx, nil)
+	if err := tx.Begin(); err != nil {
+		return 0, fmt.Errorf("postgres: begin reset password: %w", mapErr(err))
+	}
+	defer func() { _ = tx.Rollback() }() // после Commit ошибка rollback игнорируется
+
+	ctxConsume, cancel := withTimeout(ctx)
+	userID, err := juice.QueryContext[int64](ctxConsume, tx, stEmailTokenConsume, struct {
+		TokenHash []byte
+		Kind      store.EmailTokenKind
+	}{
+		TokenHash: store.HashToken(token),
+		Kind:      store.KindPasswordReset,
+	})
+	cancel()
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return 0, fmt.Errorf("postgres: reset password token: %w", store.ErrNotFound)
+		}
+		return 0, fmt.Errorf("postgres: reset password token: %w", mapErr(err))
+	}
+
+	if err := db.exec(ctx, tx, stUpdatePasswordHash, struct {
+		ID           int64
+		PasswordHash *string
+	}{userID, &passwordHash}); err != nil {
+		return 0, fmt.Errorf("postgres: reset password hash: %w", err)
+	}
+	if err := db.exec(ctx, tx, stSetEmailVerified, struct{ ID int64 }{userID}); err != nil {
+		return 0, fmt.Errorf("postgres: reset password verify email: %w", err)
+	}
+
+	for _, id := range []string{stSessionDeleteByUser, stRefreshRevokeByUser} {
+		ctxRev, cancel := withTimeout(ctx)
+		_, err := juice.ExecContext(ctxRev, tx, id, struct{ UserID int64 }{userID})
+		cancel()
+		if err != nil {
+			return 0, fmt.Errorf("postgres: reset password %s: %w", id, mapErr(err))
+		}
+	}
+
+	if err := tx.Commit(); err != nil {
+		return 0, fmt.Errorf("postgres: commit reset password: %w", mapErr(err))
+	}
+	return userID, nil
 }
 
 // --- ClientStore / KeyStore --------------------------------------------------
@@ -236,6 +288,15 @@ func (db *DB) EnsureActiveSigningKey(ctx context.Context, candidate store.NewSig
 		return store.SigningKey{}, fmt.Errorf("postgres: signing key advisory lock: %w", mapErr(err))
 	}
 
+	// Переводим просроченные active-ключи в retired, чтобы partial unique
+	// index uq_signing_keys_one_active не блокировал создание нового ключа.
+	ctxRetire, cancel := withTimeout(ctx)
+	_, err = juice.ExecContext(ctxRetire, tx, stSigningKeyRetireExpired, nil)
+	cancel()
+	if err != nil {
+		return store.SigningKey{}, fmt.Errorf("postgres: retire expired signing keys: %w", mapErr(err))
+	}
+
 	ctxSel, cancel := withTimeout(ctx)
 	existing, err := juice.QueryContext[store.SigningKey](ctxSel, tx, stSigningKeyActive, nil)
 	cancel()
@@ -260,6 +321,14 @@ func (db *DB) EnsureActiveSigningKey(ctx context.Context, candidate store.NewSig
 		return store.SigningKey{}, fmt.Errorf("postgres: commit ensure signing key: %w", err)
 	}
 	return created, nil
+}
+
+// RetireSigningKey переводит активный ключ с указанным kid в статус 'retired'.
+func (db *DB) RetireSigningKey(ctx context.Context, kid string) error {
+	if err := db.exec(ctx, db.engine, stSigningKeyRetire, struct{ KID string }{kid}); err != nil {
+		return fmt.Errorf("postgres: retire signing key: %w", err)
+	}
+	return nil
 }
 
 // --- SessionStore ------------------------------------------------------------
@@ -397,6 +466,16 @@ func (db *DB) Consume(ctx context.Context, kind store.EmailTokenKind, token stri
 		return 0, fmt.Errorf("postgres: consume email token: %w", err)
 	}
 	return userID, nil
+}
+
+// CleanupExpiredEmailTokens — ленивая чистка истёкших email_tokens батчами ≤1000.
+func (db *DB) CleanupExpiredEmailTokens(ctx context.Context) error {
+	ctx, cancel := withTimeout(ctx)
+	defer cancel()
+	if _, err := juice.ExecContext(ctx, db.engine, stEmailTokenCleanup, nil); err != nil {
+		return fmt.Errorf("postgres: cleanup expired email tokens: %w", mapErr(err))
+	}
+	return nil
 }
 
 // --- RefreshStore ------------------------------------------------------------
@@ -549,13 +628,17 @@ func (db *DB) RevokeRefreshFamily(ctx context.Context, familyID string) error {
 	return nil
 }
 
-// CleanupExpired — ленивая чистка истёкших refresh-токенов; отозванные
-// строки удаляются тоже только по expires_at (детект reuse).
+// CleanupExpired — ленивая чистка истёкших refresh-токенов, oauth_codes и
+// oauth_ephemeral_states; отозванные refresh-токены удаляются только по
+// expires_at (детект reuse).
 func (db *DB) CleanupExpired(ctx context.Context) error {
-	ctx, cancel := withTimeout(ctx)
-	defer cancel()
-	if _, err := juice.ExecContext(ctx, db.engine, stRefreshCleanup, nil); err != nil {
-		return fmt.Errorf("postgres: cleanup expired: %w", mapErr(err))
+	for _, id := range []string{stRefreshCleanup, stAuthCodeCleanup, stStateCleanup} {
+		ctxStep, cancel := withTimeout(ctx)
+		_, err := juice.ExecContext(ctxStep, db.engine, id, nil)
+		cancel()
+		if err != nil {
+			return fmt.Errorf("postgres: cleanup expired (%s): %w", id, mapErr(err))
+		}
 	}
 	return nil
 }
@@ -595,6 +678,8 @@ func (db *DB) ClearTOTPFailures(ctx context.Context, userID int64) error {
 }
 
 // UpdateTOTPLastTimestep продвигает шаг (anti-replay).
+// Единый атомарный UPDATE без лишнего SELECT: sql.ErrNoRows (как при replay,
+// так и при отсутствующем userID) маппится в store.ErrTOTPReplay.
 func (db *DB) UpdateTOTPLastTimestep(ctx context.Context, userID int64, timestep int64) error {
 	param := struct {
 		UserID   int64
