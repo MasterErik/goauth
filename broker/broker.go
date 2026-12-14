@@ -129,8 +129,9 @@ type Config struct {
 	// nil допустим — резервные коды тогда не принимаются.
 	BackupCodes totp.BackupCodeStore
 	// Federated необязателен для локальных флоу; OAuth-callback без него
-	// вернёт ErrFederatedStoreUnavailable (postgres-реализации на HEAD нет).
-	Federated FederatedIdentityStore
+	// вернёт ErrFederatedStoreUnavailable.
+	Federated        FederatedIdentityStore
+	PasswordResetter store.PasswordResetter // опционально: транзакционный сброс пароля; иначе определяется через EmailTokens/Users
 
 	Hasher  *crypto.PasswordHasher // nil => создаётся из DefaultPasswordParams + semaphore cap
 	Keyring *crypto.Keyring        // конверт: TOTP-секреты и state-cookie
@@ -151,7 +152,7 @@ type Config struct {
 	// JWKSCacheTTL — срок жизни закэшированных JWKS-ключей per-provider.
 	// 0 => defaultJWKSCacheTTL (15 мин); < 0 => ErrInvalidConfig.
 	JWKSCacheTTL time.Duration
-	HTTPClient   *http.Client // nil => внутренний upstreamHTTPClient (Timeout не задан, таймауты контекстные)
+	HTTPClient   *http.Client // nil => собственный &http.Client{} в AuthService (Timeout не задан, таймауты контекстные)
 	Now          func() time.Time
 }
 
@@ -181,8 +182,11 @@ type AuthService struct {
 	mu      sync.Mutex
 	pending map[string]pendingTOTP // ключ: string(store.HashToken(challenge))
 
-	jwksMu    sync.Mutex
-	jwksCache map[string]jwksEntry // ключ: JWKS-URL провайдера; ленивая инициализация
+	httpClient *http.Client
+
+	jwksMu       sync.Mutex
+	jwksCache    map[string]jwksEntry   // ключ: JWKS-URL провайдера; ленивая инициализация
+	jwksInFlight map[string]*jwksFlight // coalescing параллельных fetchJWKS per URL
 }
 
 // NewAuthService валидирует конфиг fail-fast и собирает сервис.
@@ -243,6 +247,11 @@ func NewAuthService(cfg Config) (*AuthService, error) {
 	if cfg.Keyring == nil {
 		return nil, fmt.Errorf("%w: keyring is required", ErrInvalidConfig)
 	}
+	for id, p := range cfg.Providers {
+		if p.OIDC && strings.TrimSpace(p.Issuer) == "" {
+			return nil, fmt.Errorf("%w: provider %q requires non-empty issuer when OIDC is enabled", ErrInvalidConfig, id)
+		}
+	}
 	hasher := cfg.Hasher
 	if hasher == nil {
 		h, err := crypto.NewPasswordHasher(crypto.DefaultPasswordParams(), cfg.PasswordSemaphoreCap)
@@ -259,12 +268,17 @@ func NewAuthService(cfg Config) (*AuthService, error) {
 	if now == nil {
 		now = time.Now
 	}
+	httpClient := cfg.HTTPClient
+	if httpClient == nil {
+		httpClient = &http.Client{}
+	}
 	return &AuthService{
-		cfg:     cfg,
-		hasher:  hasher,
-		totpSvc: totpSvc,
-		now:     now,
-		pending: make(map[string]pendingTOTP),
+		cfg:        cfg,
+		hasher:     hasher,
+		totpSvc:    totpSvc,
+		now:        now,
+		pending:    make(map[string]pendingTOTP),
+		httpClient: httpClient,
 	}, nil
 }
 
@@ -407,6 +421,10 @@ func (s *AuthService) VerifyPassword(ctx context.Context, email, password string
 		if cerr := ctxErr(err); cerr != nil {
 			return AuthenticatedUser{}, cerr
 		}
+		_, derr := s.hasher.VerifyDummy(ctx, password) // та же работа при повреждённом PHC
+		if cerr := ctxErr(derr); cerr != nil {
+			return AuthenticatedUser{}, cerr
+		}
 		return AuthenticatedUser{}, ErrInvalidCredentials
 	}
 	if !ok {
@@ -414,7 +432,7 @@ func (s *AuthService) VerifyPassword(ctx context.Context, email, password string
 	}
 	if newPHC != "" {
 		// Rehash — оптимизация, не условие входа.
-		_ = s.cfg.Users.UpdatePasswordHash(ctx, user.ID, newPHC)
+		_ = s.cfg.Users.UpdatePasswordHash(ctx, user.ID, newPHC) // best-effort rehash: старый хэш валиден, ошибку не возвращаем
 	}
 	return authUserFromStore(user), nil
 }

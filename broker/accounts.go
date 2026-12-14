@@ -33,6 +33,19 @@ func (s *AuthService) RequestPasswordReset(ctx context.Context, email string) er
 	return nil
 }
 
+func (s *AuthService) passwordResetter() (store.PasswordResetter, bool) {
+	if s.cfg.PasswordResetter != nil {
+		return s.cfg.PasswordResetter, true
+	}
+	if r, ok := s.cfg.EmailTokens.(store.PasswordResetter); ok {
+		return r, true
+	}
+	if r, ok := s.cfg.Users.(store.PasswordResetter); ok {
+		return r, true
+	}
+	return nil, false
+}
+
 // ResetPassword по одноразовому токену: новый пароль, email_verified=true
 // (контроль ящика доказан токеном), отзыв всех сессий/семей и pending-2FA.
 // Новый пароль хешируется ДО погашения токена: невалидный пароль токен не сжигает.
@@ -46,6 +59,20 @@ func (s *AuthService) ResetPassword(ctx context.Context, token, newPassword stri
 			return fmt.Errorf("broker: reset password: %w", err)
 		}
 		return fmt.Errorf("%w: %w", ErrInvalidPassword, err)
+	}
+	if resetter, ok := s.passwordResetter(); ok {
+		userID, err := resetter.ResetPassword(ctx, token, phc)
+		if err != nil {
+			if cerr := ctxErr(err); cerr != nil {
+				return fmt.Errorf("broker: reset password: %w", err)
+			}
+			if errors.Is(err, store.ErrNotFound) {
+				return fmt.Errorf("%w: %w", ErrInvalidToken, err)
+			}
+			return fmt.Errorf("broker: reset password: %w", err)
+		}
+		s.purgeUserPending(userID)
+		return nil
 	}
 	userID, err := s.cfg.EmailTokens.Consume(ctx, kindReset, token)
 	if err != nil {
@@ -154,11 +181,10 @@ func (s *AuthService) BeginTOTPEnrollment(ctx context.Context, sub string) (TOTP
 }
 
 // ConfirmTOTPEnrollment активирует pending-секрет подтверждающим кодом
-// (internal/totp: код одновременно продвигает last_timestep) и возвращает
-// открытые резервные коды один раз; в БД — только хэши (SetBackupCodeHashes).
-// Хэши пишутся ДО активации: если код неверен, TOTP не включён и коды
-// недостижимы (login гейт требует TotpEnabled); если активация упала после
-// записи хэшей, пользователь повторяет подтверждение тем же pending-секретом.
+// (internal/totp: код одновременно продвигает last_timestep), а затем
+// генерирует и сохраняет хэши резервных кодов (SetBackupCodeHashes),
+// возвращая открытые резервные коды один раз. Проверка кода выполняется
+// ДО записи хэшей, чтобы неверный код не перезаписывал резервные коды.
 func (s *AuthService) ConfirmTOTPEnrollment(ctx context.Context, sub, code string) ([]string, error) {
 	u, err := s.cfg.Users.UserBySub(ctx, sub)
 	if err != nil {
@@ -177,15 +203,15 @@ func (s *AuthService) ConfirmTOTPEnrollment(ctx context.Context, sub, code strin
 		}
 		return nil, fmt.Errorf("%w: %w", ErrTOTPInvalid, err)
 	}
+	if err := s.totpSvc.ConfirmEnrollmentAt(ctx, u, secret, code, s.now()); err != nil {
+		return nil, fmt.Errorf("%w: %w", ErrTOTPInvalid, err)
+	}
 	plain, hashes, err := totp.GenerateBackupCodes(totp.DefaultBackupCodeCount)
 	if err != nil {
 		return nil, fmt.Errorf("broker: confirm totp enrollment: %w", err)
 	}
 	if err := s.cfg.Totp.SetBackupCodeHashes(ctx, u.ID, hashes); err != nil {
 		return nil, fmt.Errorf("broker: confirm totp enrollment: %w", err)
-	}
-	if err := s.totpSvc.ConfirmEnrollmentAt(ctx, u, secret, code, s.now()); err != nil {
-		return nil, fmt.Errorf("%w: %w", ErrTOTPInvalid, err)
 	}
 	return plain, nil
 }

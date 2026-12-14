@@ -56,20 +56,8 @@ type OAuthProvider struct {
 	SubjectAsLocalSub bool
 }
 
-// FederatedIdentityStore — потребительский интерфейс линковки, объявлен
-// у потребителя (broker). Postgres-реализации на HEAD этапов 2-3 нет:
-// этап 6 (cmd/server wiring) должен поставить реализацию поверх
-// auth.federated_identities, иначе OAuth-callback вернёт
-// ErrFederatedStoreUnavailable.
-type FederatedIdentityStore interface {
-	// UserByFederatedIdentity возвращает локального пользователя,
-	// привязанного к (provider, subject); ErrNotFound, если привязки нет.
-	UserByFederatedIdentity(ctx context.Context, provider, subject string) (store.User, error)
-	// LinkFederatedIdentity привязывает (provider, subject) к userID.
-	// Повторная привязка той же пары к тому же пользователю — успех;
-	// к другому — ошибка хранилища.
-	LinkFederatedIdentity(ctx context.Context, userID int64, provider, subject string) error
-}
+// FederatedIdentityStore — алиас store.FederatedIdentityStore для обратной совместимости.
+type FederatedIdentityStore = store.FederatedIdentityStore
 
 func (s *AuthService) provider(id string) (OAuthProvider, error) {
 	p, ok := s.cfg.Providers[id]
@@ -78,6 +66,9 @@ func (s *AuthService) provider(id string) (OAuthProvider, error) {
 	}
 	if p.AuthURL == "" || p.TokenURL == "" || p.ClientID == "" {
 		return OAuthProvider{}, fmt.Errorf("%w: provider %q misconfigured", ErrOAuthFailed, id)
+	}
+	if p.OIDC && strings.TrimSpace(p.Issuer) == "" {
+		return OAuthProvider{}, fmt.Errorf("%w: %w: provider %q requires issuer for OIDC", ErrOAuthFailed, ErrInvalidConfig, id)
 	}
 	return p, nil
 }
@@ -250,6 +241,7 @@ func (a *audience) UnmarshalJSON(data []byte) error {
 type idTokenClaims struct {
 	Issuer        string       `json:"iss"`
 	Audience      audience     `json:"aud"`
+	AZP           string       `json:"azp"`
 	Subject       string       `json:"sub"`
 	Email         string       `json:"email"`
 	EmailVerified flexibleBool `json:"email_verified"`
@@ -272,24 +264,19 @@ func (c userInfoClaims) subject() string {
 	return c.ID
 }
 
-// upstreamHTTPClient — собственный клиент для upstream-вызовов при
-// cfg.HTTPClient == nil (http.DefaultClient глобально не мутируем и не
-// используем). Timeout НЕ задан: лимит каждого вызова — контекстный
-// (cfg.UpstreamTimeout).
-var upstreamHTTPClient = &http.Client{}
-
-// httpClient возвращает клиент для userinfo/JWKS: пользовательский из
-// конфига либо package-level upstreamHTTPClient.
-func (s *AuthService) httpClient(ctx context.Context) *http.Client {
-	if s.cfg.HTTPClient != nil {
-		return s.cfg.HTTPClient
+// upstreamClient возвращает клиент для userinfo/JWKS/token exchange:
+// экземпляр из AuthService.httpClient (или новый &http.Client{}, если
+// AuthService создан без NewAuthService).
+func (s *AuthService) upstreamClient() *http.Client {
+	if s.httpClient != nil {
+		return s.httpClient
 	}
-	return upstreamHTTPClient
+	return &http.Client{}
 }
 
 // exchangeCtx кладёт выбранный HTTP-клиент в ctx для oauth2 (token exchange).
 func (s *AuthService) exchangeCtx(ctx context.Context) context.Context {
-	return context.WithValue(ctx, oauth2.HTTPClient, s.httpClient(ctx))
+	return context.WithValue(ctx, oauth2.HTTPClient, s.upstreamClient())
 }
 
 // upstreamCtx ограничивает один upstream-сетевой вызов cfg.UpstreamTimeout.
@@ -414,7 +401,7 @@ func (s *AuthService) fetchUserInfo(ctx context.Context, p OAuthProvider, token 
 		return userInfoClaims{}, fmt.Errorf("%w: userinfo request: %w", ErrOAuthFailed, err)
 	}
 	token.SetAuthHeader(req)
-	resp, err := s.httpClient(uiCtx).Do(req)
+	resp, err := s.upstreamClient().Do(req)
 	if err != nil {
 		return userInfoClaims{}, fmt.Errorf("%w: userinfo: %w", ErrOAuthFailed, err)
 	}
@@ -491,7 +478,7 @@ func (s *AuthService) verifyIDToken(ctx context.Context, p OAuthProvider, raw st
 	if err := json.Unmarshal(claimsRaw, &claims); err != nil {
 		return fail("bad claims")
 	}
-	if p.Issuer != "" && claims.Issuer != p.Issuer {
+	if strings.TrimSpace(p.Issuer) == "" || claims.Issuer != p.Issuer {
 		return fail("iss mismatch")
 	}
 	audOK := false
@@ -502,6 +489,9 @@ func (s *AuthService) verifyIDToken(ctx context.Context, p OAuthProvider, raw st
 	}
 	if !audOK {
 		return fail("aud mismatch")
+	}
+	if len(claims.Audience) > 1 && claims.AZP != p.ClientID {
+		return fail("azp mismatch")
 	}
 	if claims.ExpiresAt <= s.now().Unix() {
 		return fail("expired")
@@ -522,6 +512,13 @@ func (s *AuthService) verifyIDToken(ctx context.Context, p OAuthProvider, raw st
 type jwksEntry struct {
 	keys      map[string]*rsa.PublicKey
 	fetchedAt time.Time
+}
+
+// jwksFlight — состояние активного fetchJWKS для coalescing параллельных запросов per URL.
+type jwksFlight struct {
+	done chan struct{}
+	keys map[string]*rsa.PublicKey
+	err  error
 }
 
 // jwksURLFor — JWKS-URL провайдера (JWKSURL или Issuer + well-known путь).
@@ -545,7 +542,7 @@ func (s *AuthService) fetchJWKS(ctx context.Context, jwksURL string) (map[string
 	if err != nil {
 		return nil, fmt.Errorf("%w: jwks request: %w", ErrOAuthFailed, err)
 	}
-	resp, err := s.httpClient(jwksCtx).Do(req)
+	resp, err := s.upstreamClient().Do(req)
 	if err != nil {
 		return nil, fmt.Errorf("%w: jwks: %w", ErrOAuthFailed, err)
 	}
@@ -577,7 +574,11 @@ func (s *AuthService) fetchJWKS(ctx context.Context, jwksURL string) (map[string
 		if e == 0 {
 			continue
 		}
-		keys[k.KID] = &rsa.PublicKey{N: new(big.Int).SetBytes(nBytes), E: e}
+		n := new(big.Int).SetBytes(nBytes)
+		if n.BitLen() < 2048 {
+			continue
+		}
+		keys[k.KID] = &rsa.PublicKey{N: n, E: e}
 	}
 	return keys, nil
 }
@@ -586,6 +587,7 @@ func (s *AuthService) fetchJWKS(ctx context.Context, jwksURL string) (map[string
 // (TTL cfg.JWKSCacheTTL, дефолт 15 мин) и kid-miss refetch: ротация ключей
 // покрывается refetch'ем при промахе, но не чаще jwksRefetchMinInterval
 // (анти-herd от молотилки unknown-kid; между окнами — сразу miss-ошибка).
+// Параллельные промахи по одному jwksURL объединяются (singleflight).
 // Из-за TTL выведенный из ротации ключ остаётся валидным до TTL (см. SECURITY.md).
 // Никаких тикеров: свежесть проверяется при доступе. Неудачный refetch
 // существующий entry не инвалилирует.
@@ -612,21 +614,48 @@ func (s *AuthService) publicKeyForKID(ctx context.Context, p OAuthProvider, kid 
 			return notFound()
 		}
 	}
+	if flight, inFlight := s.jwksInFlight[jwksURL]; inFlight {
+		s.jwksMu.Unlock()
+		select {
+		case <-flight.done:
+		case <-ctx.Done():
+			return nil, fmt.Errorf("%w: jwks: %w", ErrOAuthFailed, ctx.Err())
+		}
+		if flight.err != nil {
+			return nil, flight.err
+		}
+		if pub, hit := flight.keys[kid]; hit {
+			return pub, nil
+		}
+		return notFound()
+	}
+	if s.jwksInFlight == nil {
+		s.jwksInFlight = make(map[string]*jwksFlight)
+	}
+	flight := &jwksFlight{done: make(chan struct{})}
+	s.jwksInFlight[jwksURL] = flight
 	s.jwksMu.Unlock()
 
 	keys, err := s.fetchJWKS(ctx, jwksURL)
+
+	s.jwksMu.Lock()
+	delete(s.jwksInFlight, jwksURL)
+	if err == nil {
+		if s.jwksCache == nil {
+			s.jwksCache = make(map[string]jwksEntry)
+		}
+		s.jwksCache[jwksURL] = jwksEntry{keys: keys, fetchedAt: s.now()}
+	}
+	s.jwksMu.Unlock()
+
+	flight.keys = keys
+	flight.err = err
+	close(flight.done)
+
 	if err != nil {
 		// Существующий entry не инвалилируем; наружу — ошибка вызова.
 		return nil, err
 	}
-
-	s.jwksMu.Lock()
-	if s.jwksCache == nil {
-		s.jwksCache = make(map[string]jwksEntry)
-	}
-	s.jwksCache[jwksURL] = jwksEntry{keys: keys, fetchedAt: s.now()}
-	s.jwksMu.Unlock()
-
 	if pub, hit := keys[kid]; hit {
 		return pub, nil
 	}
