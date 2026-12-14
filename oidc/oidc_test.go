@@ -1232,3 +1232,328 @@ func TestRevokeTokenRawRefreshClientCheck(t *testing.T) {
 		t.Fatalf("refresh after rejected revoke failed: status %d", status)
 	}
 }
+
+func (e *testEnv) postRevoke(t *testing.T, token, tokenTypeHint, clientID string) int {
+	t.Helper()
+	form := url.Values{}
+	form.Set("token", token)
+	if tokenTypeHint != "" {
+		form.Set("token_type_hint", tokenTypeHint)
+	}
+	if clientID != "" {
+		form.Set("client_id", clientID)
+	}
+	resp, err := e.client.PostForm(e.srv.URL+e.endpoints["revocation_endpoint"], form)
+	if err != nil {
+		t.Fatalf("revoke post: %v", err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	return resp.StatusCode
+}
+
+func TestRevokeEndpointAndStorage(t *testing.T) {
+	t.Run("http-revoke-raw-refresh-token", func(t *testing.T) {
+		env := setupEnv(t, 0)
+		tr := env.fullFlow(t, defaultScopes)
+
+		if status := env.postRevoke(t, tr.RefreshToken, "refresh_token", testClientID); status != http.StatusOK {
+			t.Fatalf("POST /oauth/revoke status = %d, want 200", status)
+		}
+		if status, _ := env.refreshGrant(t, tr.RefreshToken); status == http.StatusOK {
+			t.Fatalf("refresh succeeded after /oauth/revoke")
+		}
+	})
+
+	t.Run("http-revoke-wrong-client-rejected", func(t *testing.T) {
+		env := setupEnv(t, 0)
+		env.fake.mu.Lock()
+		env.fake.clients["other-client"] = store.Client{
+			ClientID:     "other-client",
+			RedirectURIs: []string{testRedirect},
+		}
+		env.fake.mu.Unlock()
+
+		tr := env.fullFlow(t, defaultScopes)
+		if status := env.postRevoke(t, tr.RefreshToken, "refresh_token", "other-client"); status == http.StatusOK {
+			t.Fatalf("POST /oauth/revoke with wrong client_id returned 200")
+		}
+		if status, _ := env.refreshGrant(t, tr.RefreshToken); status != http.StatusOK {
+			t.Fatalf("refresh after rejected revoke failed: status %d", status)
+		}
+	})
+
+	t.Run("storage-revoke-refresh-id-and-wrong-client", func(t *testing.T) {
+		env := setupEnv(t, 0)
+		env.fake.mu.Lock()
+		env.fake.clients["other-client"] = store.Client{
+			ClientID:     "other-client",
+			RedirectURIs: []string{testRedirect},
+		}
+		env.fake.mu.Unlock()
+
+		tr := env.fullFlow(t, defaultScopes)
+		ctx := context.Background()
+		tokenID := "refresh:" + tokenHashHex(tr.RefreshToken)
+
+		if err := env.storage.RevokeToken(ctx, tokenID, "", "other-client"); err == nil {
+			t.Fatal("expected error revoking refresh:<hex> with wrong clientID")
+		}
+		if err := env.storage.RevokeToken(ctx, tokenID, "", testClientID); err != nil {
+			t.Fatalf("RevokeToken(refresh:<hex>): %v", err)
+		}
+		if status, _ := env.refreshGrant(t, tr.RefreshToken); status == http.StatusOK {
+			t.Fatalf("refresh succeeded after RevokeToken(refresh:<hex>)")
+		}
+	})
+
+	t.Run("storage-revoke-access-jti-and-unknown-token", func(t *testing.T) {
+		env := setupEnv(t, 0)
+		tr := env.fullFlow(t, defaultScopes)
+		ctx := context.Background()
+
+		at := parseJWT(t, tr.AccessToken)
+		jti := claimStr(at.Claims, "jti")
+		if jti == "" {
+			t.Fatal("access token missing jti")
+		}
+		if env.storage.getAccessMeta(ctx, jti) == nil {
+			t.Fatal("expected access meta before revoke")
+		}
+		if err := env.storage.RevokeToken(ctx, jti, "", testClientID); err != nil {
+			t.Fatalf("RevokeToken(jti): %v", err)
+		}
+		if env.storage.getAccessMeta(ctx, jti) != nil {
+			t.Fatal("expected access meta deleted after revoke")
+		}
+		// Отзыв access jti не отзывает refresh-семью.
+		if status, _ := env.refreshGrant(t, tr.RefreshToken); status != http.StatusOK {
+			t.Fatalf("refresh failed after access jti revoke: status %d", status)
+		}
+
+		// RFC 7009: неизвестный токен возвращает 200 OK / nil.
+		if status := env.postRevoke(t, "unknown-opaque-token", "", testClientID); status != http.StatusOK {
+			t.Fatalf("POST /oauth/revoke unknown token = %d, want 200", status)
+		}
+		if err := env.storage.RevokeToken(ctx, "unknown-opaque-token", "", testClientID); err != nil {
+			t.Fatalf("RevokeToken(unknown): %v", err)
+		}
+	})
+}
+
+func TestSigningKeyRotationJWKSAndNewKeySigns(t *testing.T) {
+	fake := newFakeStore()
+	fake.clients[testClientID] = store.Client{
+		ClientID:     testClientID,
+		RedirectURIs: []string{testRedirect},
+	}
+	kr := testKeyring(t)
+	hasher := testHasher(t)
+	phc, err := hasher.Hash(context.Background(), testPassword)
+	if err != nil {
+		t.Fatalf("hash pw: %v", err)
+	}
+	email := testEmail
+	user := fake.addUserDirect(store.User{
+		EmailNormalized: &email, EmailVerified: true, PasswordHash: &phc,
+	})
+
+	bcfg := broker.DefaultConfig()
+	bcfg.BaseURL = testIssuer
+	bcfg.Mailer = fakeMailer{}
+	bcfg.Users = fake
+	bcfg.Sessions = fake
+	bcfg.Refresh = fake
+	bcfg.EmailTokens = fake
+	bcfg.Totp = fake
+	bcfg.BackupCodes = fake
+	bcfg.Hasher = hasher
+	bcfg.Keyring = kr
+	svc, err := broker.NewAuthService(bcfg)
+	if err != nil {
+		t.Fatalf("broker: %v", err)
+	}
+
+	var mu sync.Mutex
+	// Стартуем на -65m от wall-clock: NewProvider создаст k1 с ExpiresAt = +55m.
+	// После сдвига к time.Now() (остаётся 55m <= 1h overlap) k1 ротируется в k2,
+	// оба ключа валидны по wall-clock в fakeStore.SigningKeys, и fullFlow работает.
+	now := time.Now().Add(-65 * time.Minute)
+	cfg := Config{
+		Issuer:         testIssuer,
+		Audience:       testAudience,
+		LoginURL:       "/login",
+		Broker:         svc,
+		Users:          fake,
+		Clients:        fake,
+		Keys:           fake,
+		Ephemeral:      fake,
+		Sessions:       fake,
+		Refresh:        fake,
+		Runtime:        fake,
+		Keyring:        kr,
+		SigningKeyTTL:  2 * time.Hour,
+		AccessTokenTTL: 15 * time.Minute,
+		IDTokenTTL:     15 * time.Minute,
+		Now: func() time.Time {
+			mu.Lock()
+			defer mu.Unlock()
+			return now
+		},
+	}
+	provider, storage, err := NewProvider(context.Background(), cfg)
+	if err != nil {
+		t.Fatalf("NewProvider: %v", err)
+	}
+	srv := httptest.NewServer(provider)
+	t.Cleanup(srv.Close)
+	env := &testEnv{
+		fake: fake, storage: storage, brokerSvc: svc, keyring: kr,
+		hasher: hasher, srv: srv, user: user, cfg: cfg,
+		client: &http.Client{CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			return http.ErrUseLastResponse
+		}},
+	}
+	env.endpoints = env.discovery(t)
+
+	k1, err := storage.SigningKey(context.Background())
+	if err != nil {
+		t.Fatalf("SigningKey 1: %v", err)
+	}
+	kid1 := k1.ID()
+	keys1 := env.jwks(t)
+	if len(keys1) != 1 || keys1[0]["kid"] != kid1 {
+		t.Fatalf("initial JWKS = %v, want single key %q", keys1, kid1)
+	}
+
+	// Сдвиг в окно overlap (остаётся 55m <= 1h): следующий токен подписывается новым ключом,
+	// а старый (retired) остаётся в JWKS.
+	mu.Lock()
+	now = now.Add(65 * time.Minute)
+	mu.Unlock()
+
+	tr2 := env.fullFlow(t, defaultScopes)
+	idt2 := parseJWT(t, tr2.IDToken)
+	kid2, _ := idt2.Header["kid"].(string)
+	if kid2 == "" || kid2 == kid1 {
+		t.Fatalf("expected rotated signing kid != %q, got %q", kid1, kid2)
+	}
+	keys2 := env.jwks(t)
+	if len(keys2) != 2 {
+		t.Fatalf("rotated JWKS len=%d, want 2 (retired + active)", len(keys2))
+	}
+	verifyJWTSignature(t, idt2, keys2)
+}
+
+func TestAuthReqAndCodeTTLExpirationViaNow(t *testing.T) {
+	t.Run("authReqTTL-expired", func(t *testing.T) {
+		env := setupEnv(t, 0)
+		var mu sync.Mutex
+		now := time.Date(2026, 12, 13, 10, 0, 0, 0, time.UTC)
+		env.cfg.Now = func() time.Time {
+			mu.Lock()
+			defer mu.Unlock()
+			return now
+		}
+		env.cfg.AuthRequestTTL = 5 * time.Minute
+		env = env.restart(t)
+
+		rid, resp := env.authorize(t, defaultScopes, s256(testVerifier), "S256")
+		if rid == "" {
+			t.Fatalf("authorize status %d", resp.StatusCode)
+		}
+		ctx := context.Background()
+		if _, err := env.storage.AuthRequestByID(ctx, rid); err != nil {
+			t.Fatalf("AuthRequestByID before expiry: %v", err)
+		}
+
+		mu.Lock()
+		now = now.Add(6 * time.Minute)
+		mu.Unlock()
+		if _, err := env.storage.AuthRequestByID(ctx, rid); err == nil {
+			t.Fatal("expected AuthRequestByID to fail after authReqTTL")
+		}
+	})
+
+	t.Run("codeTTL-expired", func(t *testing.T) {
+		env := setupEnv(t, 0)
+		var mu sync.Mutex
+		// SaveAuthCode вычисляет ExpiresAt = Config.Now() + CodeTTL.
+		// Ставим Config.Now() на 60s в прошлое при CodeTTL=30s — код истекает
+		// по виртуальным часам до обмена на /token.
+		now := time.Now().Add(-60 * time.Second)
+		env.cfg.Now = func() time.Time {
+			mu.Lock()
+			defer mu.Unlock()
+			return now
+		}
+		env.cfg.CodeTTL = 30 * time.Second
+		env = env.restart(t)
+
+		rid, resp := env.authorize(t, defaultScopes, s256(testVerifier), "S256")
+		if rid == "" {
+			t.Fatalf("authorize status %d", resp.StatusCode)
+		}
+		env.login(t, rid)
+		code := env.callbackCode(t, rid)
+
+		status, tr := env.exchangeCode(t, code, testVerifier)
+		if status == http.StatusOK || tr.Error != "invalid_grant" {
+			t.Fatalf("expired code exchange: status=%d err=%q, want invalid_grant", status, tr.Error)
+		}
+	})
+}
+
+func TestAMROTPDroppedOnRestart(t *testing.T) {
+	env := setupEnv(t, 0)
+	ctx := context.Background()
+	enr, err := env.brokerSvc.BeginTOTPEnrollment(ctx, env.user.Sub)
+	if err != nil {
+		t.Fatalf("begin enrollment: %v", err)
+	}
+	code1, err := totp.CodeAt(enr.Secret, totp.Timestep(time.Now()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := env.brokerSvc.ConfirmTOTPEnrollment(ctx, env.user.Sub, code1); err != nil {
+		t.Fatalf("confirm enrollment: %v", err)
+	}
+
+	rid, _ := env.authorize(t, defaultScopes, s256(testVerifier), "S256")
+	if rid == "" {
+		t.Fatal("authorize failed")
+	}
+	if _, err := env.storage.PasswordLogin(ctx, rid, testEmail, testPassword); err != nil {
+		t.Fatalf("password login: %v", err)
+	}
+	code2, err := totp.CodeAt(enr.Secret, totp.Timestep(time.Now())+1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	out2, err := env.storage.TOTPLogin(ctx, rid, code2)
+	if err != nil || !out2.Done {
+		t.Fatalf("totp login: out=%+v err=%v", out2, err)
+	}
+	code := env.callbackCode(t, rid)
+
+	// Рестарт до /token: stateFromAuthCode восстанавливает состояние из БД
+	// с дефолтным amr=[pwd] (otp теряется).
+	env2 := env.restart(t)
+	status, tr := env2.exchangeCode(t, code, testVerifier)
+	if status != http.StatusOK {
+		t.Fatalf("exchange after restart: %d %+v", status, tr)
+	}
+	idt := parseJWT(t, tr.IDToken)
+	amr := claimList(idt.Claims, "amr")
+	hasPWD, hasOTP := false, false
+	for _, v := range amr {
+		if v == "pwd" {
+			hasPWD = true
+		}
+		if v == "otp" {
+			hasOTP = true
+		}
+	}
+	if !hasPWD || hasOTP {
+		t.Errorf("id_token amr after restart = %v, want [pwd] without otp", amr)
+	}
+}
