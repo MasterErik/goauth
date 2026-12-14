@@ -3,7 +3,7 @@ ATLAS ?= atlas
 DATABASE_URL ?=
 ATLAS_DEV_URL ?=
 MIGRATION_NAME ?= change
-INSPECT_OUT ?= $(TMPDIR)/goauth-inspect.sql
+INSPECT_OUT ?= $(or $(TMPDIR),/tmp)/goauth-inspect.sql
 MIGCHECK_DIR ?= $(CURDIR)/.hermes/tmp/migcheck
 
 .PHONY: check fmt-check vet build test test-race db-diff db-apply db-schema-diff db-status db-clean-schema db-reset db-init db-inspect db-schema-sql db-schema-drift db-diff-dry db-validate db-verify

@@ -52,6 +52,9 @@ func TestLoadConfigDefaults(t *testing.T) {
 	if cfg.PasswordSemaphore != 2 {
 		t.Fatalf("semaphore = %d", cfg.PasswordSemaphore)
 	}
+	if cfg.HTTPAddr != ":8080" {
+		t.Fatalf("http addr = %q, want :8080", cfg.HTTPAddr)
+	}
 }
 
 func TestLoadConfigMissingRequired(t *testing.T) {
@@ -71,12 +74,18 @@ func TestLoadConfigInvalidValues(t *testing.T) {
 		set  func(map[string]string)
 		want string
 	}{
-		{"http issuer", func(e map[string]string) { e["ISSUER"] = "http://auth.example.com" }, "ISSUER"},
+		{"bad scheme issuer", func(e map[string]string) { e["ISSUER"] = "ftp://auth.example.com" }, "ISSUER"},
+		{"issuer without host", func(e map[string]string) { e["ISSUER"] = "https://" }, "ISSUER"},
+		{"relative issuer", func(e map[string]string) { e["ISSUER"] = "/auth" }, "ISSUER"},
 		{"relative base url", func(e map[string]string) { e["BASE_URL"] = "/auth" }, "BASE_URL"},
 		{"short master key", func(e map[string]string) { e["APP_MASTER_KEY"] = "abcd" }, "APP_MASTER_KEY"},
 		{"bad master key", func(e map[string]string) { e["APP_MASTER_KEY"] = "!!not-hex!!" }, "APP_MASTER_KEY"},
 		{"bad ttl", func(e map[string]string) { e["ACCESS_TTL"] = "notaduration" }, "ACCESS_TTL"},
 		{"negative argon", func(e map[string]string) { e["ARGON_ITERATIONS"] = "-3" }, "ARGON_ITERATIONS"},
+		{"argon parallelism overflow", func(e map[string]string) { e["ARGON_PARALLELISM"] = "256" }, "ARGON_PARALLELISM"},
+		{"argon memory above max", func(e map[string]string) { e["ARGON_MEMORY_KIB"] = "1048577" }, "ARGON_MEMORY_KIB"},
+		{"argon iterations above max", func(e map[string]string) { e["ARGON_ITERATIONS"] = "65" }, "ARGON_ITERATIONS"},
+		{"zero semaphore cap", func(e map[string]string) { e["PASSWORD_SEMAPHORE_CAP"] = "0" }, "PASSWORD_SEMAPHORE_CAP"},
 		{
 			"idle above absolute",
 			func(e map[string]string) {
@@ -103,10 +112,14 @@ func TestLoadConfigOverrides(t *testing.T) {
 	env["SESSION_ABSOLUTE_TTL"] = "2h"
 	env["TRUSTED_PROXIES"] = "10.0.0.1, 10.0.0.0/8"
 	env["ARGON_MEMORY_KIB"] = "131072"
+	env["HTTP_ADDR"] = "127.0.0.1:9090"
 	env["TELEGRAM_BOT_TOKEN"] = "123456:abc"
 	cfg, err := loadConfig(envMap(env))
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
+	}
+	if cfg.HTTPAddr != "127.0.0.1:9090" {
+		t.Fatalf("http addr = %q", cfg.HTTPAddr)
 	}
 	if cfg.MasterKeyID != "k2026" {
 		t.Fatalf("key id = %q", cfg.MasterKeyID)
@@ -331,6 +344,52 @@ func TestLoadConfigOAuthFailFast(t *testing.T) {
 		_, err := loadConfig(envMap(env))
 		if err == nil || !strings.Contains(err.Error(), tc.want) {
 			t.Fatalf("%s: err = %v", tc.name, err)
+		}
+	}
+}
+
+func TestLoadConfigHTTPIssuer(t *testing.T) {
+	env := validEnv()
+	env["ISSUER"] = "http://localhost:8080"
+	env["BASE_URL"] = "http://localhost:8080"
+	cfg, err := loadConfig(envMap(env))
+	if err != nil {
+		t.Fatalf("http issuer: %v", err)
+	}
+	if cfg.Issuer != "http://localhost:8080" {
+		t.Fatalf("issuer = %q", cfg.Issuer)
+	}
+}
+
+func TestLoadConfigArgonBounds(t *testing.T) {
+	cases := []struct {
+		name  string
+		key   string
+		val   string
+		valid bool
+	}{
+		{"memory min", "ARGON_MEMORY_KIB", "1", true},
+		{"memory max", "ARGON_MEMORY_KIB", "1048576", true},
+		{"memory zero", "ARGON_MEMORY_KIB", "0", false},
+		{"memory over", "ARGON_MEMORY_KIB", "1048577", false},
+		{"iter min", "ARGON_ITERATIONS", "1", true},
+		{"iter max", "ARGON_ITERATIONS", "64", true},
+		{"iter zero", "ARGON_ITERATIONS", "0", false},
+		{"iter over", "ARGON_ITERATIONS", "65", false},
+		{"par min", "ARGON_PARALLELISM", "1", true},
+		{"par max", "ARGON_PARALLELISM", "255", true},
+		{"par zero", "ARGON_PARALLELISM", "0", false},
+		{"par over", "ARGON_PARALLELISM", "256", false},
+	}
+	for _, tc := range cases {
+		env := validEnv()
+		env[tc.key] = tc.val
+		_, err := loadConfig(envMap(env))
+		if tc.valid && err != nil {
+			t.Fatalf("%s: unexpected err: %v", tc.name, err)
+		}
+		if !tc.valid && (err == nil || !strings.Contains(err.Error(), tc.key)) {
+			t.Fatalf("%s: err = %v, want %s error", tc.name, err, tc.key)
 		}
 	}
 }

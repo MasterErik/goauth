@@ -22,6 +22,7 @@ type Config struct {
 	DatabaseURL string
 	Issuer      string
 	BaseURL     string
+	HTTPAddr    string
 
 	MasterKey   []byte
 	MasterKeyID string
@@ -106,8 +107,8 @@ func loadConfig(getenv func(string) string) (Config, error) {
 	cfg.Issuer = strings.TrimSpace(getenv("ISSUER"))
 	if cfg.Issuer == "" {
 		ec.addf("ISSUER is required")
-	} else if !strings.HasPrefix(cfg.Issuer, "https://") {
-		ec.addf("ISSUER must be an absolute https URL (got %q)", cfg.Issuer)
+	} else if u, err := url.Parse(cfg.Issuer); err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		ec.addf("ISSUER must be an absolute http(s) URL (got %q)", cfg.Issuer)
 	}
 
 	cfg.BaseURL = strings.TrimSpace(getenv("BASE_URL"))
@@ -168,11 +169,15 @@ func loadConfig(getenv func(string) string) (Config, error) {
 		cfg.TOTPIssuer = "goauth"
 	}
 
-	intEnv(ec, getenv, "ARGON_MEMORY_KIB", func(v int) { cfg.Argon.Memory = uint32(v) })
-	intEnv(ec, getenv, "ARGON_ITERATIONS", func(v int) { cfg.Argon.Iterations = uint32(v) })
-	intEnv(ec, getenv, "ARGON_PARALLELISM", func(v int) { cfg.Argon.Parallelism = uint8(v) })
+	intRangeEnv(ec, getenv, "ARGON_MEMORY_KIB", 1, 1<<20, func(v int) { cfg.Argon.Memory = uint32(v) })
+	intRangeEnv(ec, getenv, "ARGON_ITERATIONS", 1, 64, func(v int) { cfg.Argon.Iterations = uint32(v) })
+	intRangeEnv(ec, getenv, "ARGON_PARALLELISM", 1, 255, func(v int) { cfg.Argon.Parallelism = uint8(v) })
 	intEnv(ec, getenv, "PASSWORD_SEMAPHORE_CAP", func(v int) { cfg.PasswordSemaphore = v })
 
+	cfg.HTTPAddr = strings.TrimSpace(getenv("HTTP_ADDR"))
+	if cfg.HTTPAddr == "" {
+		cfg.HTTPAddr = ":8080"
+	}
 	cfg.ReadHeaderTimeout = durationEnv(ec, getenv, "HTTP_READ_HEADER_TIMEOUT", 10*time.Second)
 	cfg.ReadTimeout = durationEnv(ec, getenv, "HTTP_READ_TIMEOUT", 30*time.Second)
 	cfg.WriteTimeout = durationEnv(ec, getenv, "HTTP_WRITE_TIMEOUT", 60*time.Second)
@@ -315,6 +320,24 @@ func durationEnv(ec *errConfig, getenv func(string) string, name string, def tim
 		return def
 	}
 	return d
+}
+
+// intRangeEnv читает опциональную int-переменную и проверяет [minVal, maxVal].
+func intRangeEnv(ec *errConfig, getenv func(string) string, name string, minVal, maxVal int, set func(int)) {
+	raw := strings.TrimSpace(getenv(name))
+	if raw == "" {
+		return
+	}
+	v, err := strconv.Atoi(raw)
+	if err != nil {
+		ec.addf("%s: %w", name, err)
+		return
+	}
+	if v < minVal || v > maxVal {
+		ec.addf("%s must be in [%d, %d] (got %d)", name, minVal, maxVal, v)
+		return
+	}
+	set(v)
 }
 
 // intEnv читает опциональную int-переменную.

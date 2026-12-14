@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
 
@@ -124,8 +125,10 @@ func run() error {
 
 	// OP (zitadel) поверх тех же хранилищ; Runtime — персистентное
 	// состояние OP (переживает рестарт процесса).
-	provider, storage, err := oidc.NewProvider(context.Background(), oidc.Config{
+	initCtx, initCancel := context.WithTimeout(context.Background(), 15*time.Second)
+	provider, storage, err := oidc.NewProvider(initCtx, oidc.Config{
 		Issuer:         cfg.Issuer,
+		AllowInsecure:  strings.HasPrefix(cfg.Issuer, "http://"),
 		Broker:         svc,
 		Users:          db,
 		Clients:        db,
@@ -139,6 +142,7 @@ func run() error {
 		RefreshTTL:     cfg.RefreshTTL,
 		RefreshGrace:   cfg.RefreshGrace,
 	})
+	initCancel()
 	if err != nil {
 		return fmt.Errorf("oidc provider: %w", err)
 	}
@@ -160,7 +164,7 @@ func run() error {
 	server.Mount(mux)
 
 	httpSrv := &http.Server{
-		Addr:              ":8080",
+		Addr:              cfg.HTTPAddr,
 		Handler:           mux,
 		ReadHeaderTimeout: cfg.ReadHeaderTimeout,
 		ReadTimeout:       cfg.ReadTimeout,
