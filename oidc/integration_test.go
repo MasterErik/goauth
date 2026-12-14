@@ -347,6 +347,7 @@ func TestPGRestartCodeReuseRevokesFamily(t *testing.T) {
 	}
 	code := env.callbackCode(t, rid)
 
+	env.cfg.AuthCodeGrace = time.Nanosecond
 	env2 := env.restart(t)
 	status, tr := env2.exchangeCode(t, code)
 	if status != http.StatusOK {

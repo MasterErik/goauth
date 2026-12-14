@@ -207,7 +207,9 @@ func buildE2EEnv(t *testing.T, ln net.Listener, baseURL string, providerFactory 
 	server, err := web.New(web.Config{
 		Broker: svc, Provider: provider, Storage: storage,
 		Sessions: db, Users: db, SessionToucher: db,
-		BaseURL: baseURL,
+		BaseURL:            baseURL,
+		LoginRatePerMinute: 120,
+		LoginRateBurst:     100,
 	})
 	if err != nil {
 		t.Fatalf("web server: %v", err)
