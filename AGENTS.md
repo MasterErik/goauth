@@ -12,7 +12,7 @@ grep только если CodeGraph вернул пусто.
 | `docs/ARCHITECTURE.md` | Фактическая структура, поток авторизации, токены/сессии, restart-семантика oidc |
 | `docs/SECURITY.md` | Модель угроз, инварианты безопасности, известные отклонения (typ=JWT, QR-fallback), политика раскрытия уязвимостей |
 | `docs/database.md` | Правила БД: `id BIGINT` у всех таблиц, именование, ограничения, индексы |
-| `docs/TESTING.md` | Гейты, интеграционные тесты (DSN из env, `-p 1`), Conformance Suite не запускался |
+| `docs/TESTING.md` | Гейты, интеграционные тесты (DSN из env, `-p 1`), результаты Conformance Suite v5.3.5 |
 | `README.md` | Что это, quickstart wiring, таблица env-конфига, ограничения |
 | `db/schema.hcl` / `db/atlas.hcl` | Desired schema (единственный источник истины; `db/schema.sql` — сгенерированный артефакт) / Atlas-конфиг; миграции генерируются `atlas migrate diff`, вручную не пишутся |
 | `Makefile` | `check` (единственный гейт этапов), `db-diff`, `db-apply`, `build` |
@@ -108,11 +108,11 @@ db/                # schema.sql + atlas.hcl (без docker-compose: локаль
 ## Тестирование
 
 - Гейт каждого этапа — один `make check` (на Windows без make: эквиваленты `gofmt -l` пуст, `go vet ./...`, `go build ./...`, `go test ./...`); `make check` включает `db-validate` (валидация журнала миграций Atlas без БД). Этап не принят при красном гейте.
-- Unit-тесты: table-driven для чистых функций, ручные fake-хранилища у интерфейсов; интеграционные — `//go:build integration`, DSN только из `GOAUTH_TEST_DATABASE_URL`, без него при теге — `t.Fatal` (не skip). Интеграцию гонять с `-p 1`: пакеты store и oidc пересоздают схему `auth` в одной БД.
+- Unit-тесты: table-driven для чистых функций, ручные fake-хранилища у интерфейсов; интеграционные — `//go:build integration`, DSN только из `GOAUTH_TEST_DATABASE_URL` (отдельные/fallback env: `GOAUTH_TEST_BROKER_DATABASE_URL` для `broker`, `GOAUTH_E2E_DATABASE_URL` для `e2e`), без него при теге — `t.Fatal` (не skip). Интеграцию гонять с `-p 1`: пакеты store и oidc пересоздают схему `auth` в одной БД.
 - Для тестов использовать отдельную одноразовую БД (например `goauth_test`) и удалять её после; пароль пользователя не писать в код, тесты и отчёты.
 - `-race` по ключевым пакетам (`web`, `oidc`, `broker`, `internal/...`) должен быть чист.
 - E2E (`go test -tags e2e ./...`) запускает только главный планировщик один раз за фазу.
-- OpenID Conformance Suite локально не запускался — не выдавать checklist-тесты за conformance.
+- OpenID Conformance Suite v5.3.5 прогнан локально (WSL2 Docker): Config OP и PKCE-модули пройдены; non-PKCE модули OIDC Basic отклоняются на `/authorize` (`PKCE S256 is required`), `client_secret` не поддерживается — полную сертификацию OIDC Basic не заявлять (детали в `docs/TESTING.md`).
 
 ## Известные ограничения (не обещать обратное)
 

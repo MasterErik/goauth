@@ -51,13 +51,12 @@ go test -count=1 ./...        # все unit-пакеты
   `TestRevokeTokenRawRefreshClientCheck`, валидация `EnvelopeKeyring`),
   `broker/oauth2_test.go` (JWKS RSA >= 2048 бит, `azp` при multi-`aud`,
   `iss` при `OIDC=true`, `HTTPClient`).
-- Базовый замер coverage (`go test -cover ./...`, без тегов, этап 6):
-  `internal/crypto` 96.2%, `internal/totp` 95.8%, `internal/ratelimit`
-  82.2%, `broker` 76.7%, `oidc` 68.5%, `web` 64.6%, `cmd/server` 50.6%;
-  `store` — 0.0% (только интерфейсы/модели), `store/postgres` — 3.1%
-  (реализация почти целиком под тегом `integration`). Долг против
-  порога 90% из AGENTS.md на `internal/` — известный, приоритет —
-  ветки безопасности покрыты.
+- Базовый замер coverage (`go test -cover -count=1 ./...`, без тегов):
+  `internal/crypto` 96.3%, `internal/totp` 95.8%, `internal/ratelimit`
+  94.3%, `broker` 81.9%, `oidc` 79.4%, `web` 88.8%, `cmd/server` 62.9%;
+  `store` — 0.0% (только интерфейсы/модели), `store/postgres` — 6.5%
+  (реализация почти целиком под тегом `integration`). Все пакеты
+  `internal/` превышают 94%.
 
 ## Интеграционные тесты (тег `integration`)
 
@@ -109,14 +108,24 @@ GOAUTH_E2E_DATABASE_URL='postgres://user@127.0.0.1:5432/goauth_test?sslmode=disa
 Запускает только главный планировщик один раз за фазу. Исполнители/
 суб-агенты E2E не запускают.
 
-## Conformance Suite (честная оговорка)
+## Conformance Suite
 
-OIDC Conformance Suite (openid.net) локально НЕ запускался на этапах
-5–6: стенда/окружения для него нет. Компенсация: собственные тесты
-discovery (issuer/endpoints/RS256/S256), JWKS (без приватных
-компонентов), authorization-code+PKCE флоу, refresh-ротация/reuse,
-introspection, TOTP amr. Запуск Suite остаётся TODO до появления
-публичного стенда.
+OpenID Conformance Suite v5.3.5 прогнан локально в WSL2 Docker против
+реального стека goauth + PostgreSQL 17 за HTTPS-прокси:
+
+1. `oidcc-config-certification-test-plan` (профиль Config OP):
+   - `oidcc-discovery-endpoint-verification`: PASSED (35 SUCCESS, 0 FAILURE, 0 WARNING).
+2. `oidcc-test-plan` (`client_registration=static_client`, `client_auth_type=none`, `response_type=code`, `response_mode=default`; 36 модулей):
+   - PASSED (3 модуля; 0 FAILURE, 0 WARNING): `oidcc-discovery-endpoint-verification` (35 SUCCESS), `oidcc-ensure-request-with-valid-pkce-succeeds` (45 SUCCESS — полный флоу `/authorize` с PKCE S256 → `/login` → `/oauth/token` → RS256 `id_token`/JWKS + `/userinfo`), `oidcc-response-type-missing` (30 SUCCESS).
+   - REVIEW (3 модуля с ожидаемой проверкой страницы ошибки `redirect_uri`; 0 FAILURE, 0 WARNING): `oidcc-ensure-registered-redirect-uri` (22 SUCCESS), `oidcc-ensure-request-object-with-redirect-uri` (24 SUCCESS), `oidcc-redirect-uri-query-added` (21 SUCCESS).
+   - SKIPPED (4 модуля; 0 FAILURE, 0 WARNING): `oidcc-scope-address`, `oidcc-scope-all`, `oidcc-scope-phone` (неподдерживаемые scopes не рекламируются в `scopes_supported`), `oidcc-unsigned-request-object-supported-correctly-or-rejected-as-unsupported` (параметр `request` не поддерживается и корректно отклоняется).
+   - Ожидаемый отказ политикой безопасности goauth (25 модулей): все 25 модулей без `code_challenge` (в т.ч. `oidcc-server`, `oidcc-refresh-token`, `oidcc-prompt-*`, `oidcc-userinfo-*`, `oidcc-codereuse*`) отклонены на `/authorize` с `invalid_request` (`PKCE S256 is required`), так как PKCE S256 обязателен для всех публичных клиентов.
+   - Инфраструктурно-зависимый fail (1 модуль): `oidcc-server-rotate-keys` (`VerifyNewJwksHasNewSigningKey`, ожидает ручную ротацию ключа в рантайме посреди теста; overlap-ротация покрыта тестами `oidc` и `e2e`).
+
+Честная оговорка: non-PKCE флоу в стандартных профилях OIDC Basic/Core
+остаются неприменимыми из-за обязательного PKCE S256 и `AuthMethodNone`
+(`client_secret`-флоу не реализованы); полная сертификация OIDC Basic
+не заявляется.
 
 ## Известные не-запуски
 
