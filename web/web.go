@@ -145,6 +145,9 @@ type Server struct {
 	cfg            normalizedConfig
 	tpl            *templates
 	perIP          *ratelimit.Registry
+	perConfirmIP   *ratelimit.Registry
+	perOAuthIP     *ratelimit.Registry
+	perProfileIP   *ratelimit.Registry
 	perIdentity    *ratelimit.Registry
 	perClientToken *ratelimit.Registry
 }
@@ -164,6 +167,9 @@ func New(cfg Config) (*Server, error) {
 		cfg:            nc,
 		tpl:            tpl,
 		perIP:          ratelimit.NewRegistry(float64(loginRate), nc.loginRateBurst),
+		perConfirmIP:   ratelimit.NewRegistry(float64(loginRate), nc.loginRateBurst),
+		perOAuthIP:     ratelimit.NewRegistry(float64(loginRate), nc.loginRateBurst),
+		perProfileIP:   ratelimit.NewRegistry(float64(loginRate), nc.loginRateBurst),
 		perIdentity:    ratelimit.NewRegistry(float64(loginRate), nc.loginRateBurst),
 		perClientToken: ratelimit.NewRegistry(float64(nc.tokenRatePerMin), nc.tokenRateBurst),
 	}, nil
@@ -228,6 +234,9 @@ func (s *Server) Mount(mux *http.ServeMux) {
 		return s.securityHeaders(s.wrap(h))
 	}
 	loginLimiter := s.rateLimitLogin
+	confirmLimiter := s.rateLimitWith(s.perConfirmIP)
+	oauthLimiter := s.rateLimitWith(s.perOAuthIP)
+	profileLimiter := s.rateLimitWith(s.perProfileIP)
 
 	mux.HandleFunc("GET /assets/style.css", s.assetStylesheet)
 	mux.HandleFunc("GET /healthz", s.health)
@@ -238,7 +247,8 @@ func (s *Server) Mount(mux *http.ServeMux) {
 	mux.Handle("POST /login/2fa", loginLimiter(sec(http.HandlerFunc(s.login2FA))))
 	mux.Handle("GET /register", loginLimiter(sec(http.HandlerFunc(s.registerPage))))
 	mux.Handle("POST /register", loginLimiter(sec(http.HandlerFunc(s.registerSubmit))))
-	mux.Handle("GET /confirm-email", sec(http.HandlerFunc(s.confirmEmailPage)))
+	mux.Handle("GET /confirm-email", confirmLimiter(sec(http.HandlerFunc(s.confirmEmailPage))))
+	mux.Handle("POST /confirm-email", confirmLimiter(sec(http.HandlerFunc(s.confirmEmailPage))))
 	mux.Handle("GET /password-reset", loginLimiter(sec(http.HandlerFunc(s.resetRequestPage))))
 	mux.Handle("POST /password-reset", loginLimiter(sec(http.HandlerFunc(s.resetRequestSubmit))))
 	mux.Handle("GET /password-reset/confirm", sec(http.HandlerFunc(s.resetConfirmPage)))
@@ -247,14 +257,14 @@ func (s *Server) Mount(mux *http.ServeMux) {
 	// Авторизованные (cookie-сессия).
 	mux.Handle("GET /{$}", sec(s.requireSession(s.homeRedirect)))
 	mux.Handle("GET /profile", sec(s.requireSession(s.profilePage)))
-	mux.Handle("POST /profile/change-password", sec(s.requireSession(s.changePasswordSubmit)))
-	mux.Handle("GET /profile/totp/setup", sec(s.requireSession(s.totpSetupPage)))
-	mux.Handle("POST /profile/totp/confirm", sec(s.requireSession(s.totpConfirmSubmit)))
-	mux.Handle("POST /logout", sec(s.requireSession(s.logoutSubmit)))
+	mux.Handle("POST /profile/change-password", profileLimiter(sec(s.requireSession(s.changePasswordSubmit))))
+	mux.Handle("GET /profile/totp/setup", profileLimiter(sec(s.requireSession(s.totpSetupPage))))
+	mux.Handle("POST /profile/totp/confirm", profileLimiter(sec(s.requireSession(s.totpConfirmSubmit))))
+	mux.Handle("POST /logout", profileLimiter(sec(s.requireSession(s.logoutSubmit))))
 
 	// Федеративный вход.
-	mux.Handle("GET /oauth/{provider}/begin", sec(http.HandlerFunc(s.oauthBegin)))
-	mux.Handle("GET /oauth/{provider}/callback", sec(http.HandlerFunc(s.oauthCallback)))
+	mux.Handle("GET /oauth/{provider}/begin", oauthLimiter(sec(http.HandlerFunc(s.oauthBegin))))
+	mux.Handle("GET /oauth/{provider}/callback", oauthLimiter(sec(http.HandlerFunc(s.oauthCallback))))
 
 	// OP-endpoints zitadel (mount отдельных путей: mux корня занят web).
 	opHandler := s.cfg.cfg.Provider
@@ -287,4 +297,17 @@ func (s *Server) wrap(next http.Handler) http.Handler {
 		}
 		next.ServeHTTP(w, r)
 	})
+}
+
+func (s *Server) rateLimitWith(reg *ratelimit.Registry) func(http.Handler) http.Handler {
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			ip := ratelimit.ClientIP(r, s.cfg.cfg.TrustedProxies)
+			if !reg.Allow("ip:" + ip) {
+				retryAfter(w)
+				return
+			}
+			next.ServeHTTP(w, r)
+		})
+	}
 }

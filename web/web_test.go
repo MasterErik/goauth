@@ -647,3 +647,220 @@ func TestTokenEndpointOversizedBody413(t *testing.T) {
 		t.Fatalf("token oversized cache-control = %q", resp.Header.Get("Cache-Control"))
 	}
 }
+
+func TestOIDCLoginFailedPreservesContextAndRetrySucceeds(t *testing.T) {
+	env := newWebEnvOpt(t, func(cfg *broker.Config) {
+		cfg.Providers = map[string]broker.OAuthProvider{
+			"testprov": {
+				ClientID:    "upstream-client",
+				AuthURL:     "https://upstream.example/auth",
+				TokenURL:    "https://upstream.example/token",
+				RedirectURL: "https://auth.example.com/oauth/testprov/callback",
+				Scopes:      []string{"openid", "email"},
+			},
+		}
+	})
+	env.registerAndConfirm(t)
+	rid := pendingRequestID(t, env)
+
+	// Неверный пароль: loginFailed должен сохранить request_id, ClientID, Scopes и OAuthProviders.
+	resp := env.postForm(t, "/login", url.Values{
+		"email": {wEmail}, "password": {"wrong-password"}, "request_id": {rid},
+	})
+	body := bodyOf(t, resp)
+	mustStatus(t, resp, http.StatusUnauthorized, "oidc login failed")
+	if !strings.Contains(body, `name="request_id" value="`+rid+`"`) {
+		t.Fatalf("failed login page lost request_id %q", rid)
+	}
+	if !strings.Contains(body, testClientID) {
+		t.Fatalf("failed login page lost ClientID %q", testClientID)
+	}
+	if !strings.Contains(body, "openid") {
+		t.Fatalf("failed login page lost Scopes")
+	}
+	if !strings.Contains(body, "/oauth/testprov/begin?request_id="+rid) {
+		t.Fatalf("failed login page lost OAuthProviders with request_id")
+	}
+
+	// Повторный вход с верным паролем завершает OIDC-флоу.
+	resp = env.postForm(t, "/login", url.Values{
+		"email": {wEmail}, "password": {wPassword}, "request_id": {rid},
+	})
+	bodyOf(t, resp)
+	mustStatus(t, resp, http.StatusSeeOther, "oidc login retry")
+	if loc := resp.Header.Get("Location"); !strings.HasPrefix(loc, "/authorize/callback?id="+rid) {
+		t.Fatalf("oidc retry location = %q, want /authorize/callback?id=%s", loc, rid)
+	}
+}
+
+func TestConfirmEmailPOSTAndBoundedToken(t *testing.T) {
+	env := newWebEnv(t)
+	resp := env.postForm(t, "/register", url.Values{
+		"email": {wEmail}, "password": {wPassword}, "password2": {wPassword},
+	})
+	bodyOf(t, resp)
+	mustStatus(t, resp, http.StatusOK, "register")
+	token := env.mailer.tokenFrom(env.mailer.confirmURL)
+	if token == "" {
+		t.Fatalf("no confirm token")
+	}
+
+	// Слишком длинный GET-токен (>512) аккуратно отклоняется, не подтверждая email.
+	resp = env.get(t, "/confirm-email?token="+strings.Repeat("a", 600))
+	body := bodyOf(t, resp)
+	mustStatus(t, resp, http.StatusOK, "confirm oversized GET")
+	if !strings.Contains(body, "Токен недействителен") {
+		t.Fatalf("oversized GET token did not fail cleanly: %q", body)
+	}
+
+	// Слишком длинный POST-токен (>512) также отклоняется.
+	resp = env.postForm(t, "/confirm-email", url.Values{"token": {strings.Repeat("b", 600)}})
+	body = bodyOf(t, resp)
+	mustStatus(t, resp, http.StatusOK, "confirm oversized POST")
+	if !strings.Contains(body, "Токен недействителен") {
+		t.Fatalf("oversized POST token did not fail cleanly: %q", body)
+	}
+
+	// Валидный POST /confirm-email подтверждает email.
+	resp = env.postForm(t, "/confirm-email", url.Values{"token": {token}})
+	body = bodyOf(t, resp)
+	mustStatus(t, resp, http.StatusOK, "confirm POST")
+	if !strings.Contains(body, "Email подтверждён") {
+		t.Fatalf("POST confirm did not succeed: %q", body)
+	}
+	if !env.userByEmail(t).EmailVerified {
+		t.Fatalf("email not marked verified after POST confirm")
+	}
+}
+
+func TestResetConfirmPageNoStore(t *testing.T) {
+	env := newWebEnv(t)
+	resp := env.get(t, "/password-reset/confirm?token=reset-tok-1")
+	bodyOf(t, resp)
+	mustStatus(t, resp, http.StatusOK, "reset confirm page")
+	if cc := resp.Header.Get("Cache-Control"); cc != "no-store" {
+		t.Fatalf("reset confirm Cache-Control = %q, want no-store", cc)
+	}
+}
+
+func TestLogin2FAIdentityRateLimit(t *testing.T) {
+	env := newWebEnvWebOpt(t, nil, func(cfg *Config) {
+		cfg.TrustedProxies = map[string]bool{"127.0.0.1": true}
+	})
+	env.registerAndConfirm(t)
+	env.loginDirect(t)
+
+	user := env.userByEmail(t)
+	enr, err := env.broker.BeginTOTPEnrollment(context.Background(), user.Sub)
+	if err != nil {
+		t.Fatalf("begin enrollment: %v", err)
+	}
+	code0, err := totp.CodeAt(enr.Secret, totp.Timestep(time.Now()))
+	if err != nil {
+		t.Fatalf("code: %v", err)
+	}
+	if _, err := env.broker.ConfirmTOTPEnrollment(context.Background(), user.Sub, code0); err != nil {
+		t.Fatalf("confirm enrollment: %v", err)
+	}
+
+	resp := env.postForm(t, "/login", url.Values{"email": {wEmail}, "password": {wPassword}})
+	bodyOf(t, resp)
+	mustStatus(t, resp, http.StatusOK, "login totp challenge")
+
+	// Ротация IP через X-Forwarded-For: IP-лимит не срабатывает, должен сработать identity-лимит.
+	for i := 1; i <= 5; i++ {
+		req, _ := http.NewRequest(http.MethodPost, env.srv.URL+"/login/2fa", strings.NewReader("code=000000"))
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		req.Header.Set("X-Forwarded-For", fmt.Sprintf("198.51.100.%d", i))
+		r2, err := env.client.Do(req)
+		if err != nil {
+			t.Fatalf("2fa %d: %v", i, err)
+		}
+		_ = r2.Body.Close()
+		if r2.StatusCode == http.StatusTooManyRequests {
+			t.Fatalf("2fa attempt %d hit 429 too early", i)
+		}
+	}
+
+	req, _ := http.NewRequest(http.MethodPost, env.srv.URL+"/login/2fa", strings.NewReader("code=000000"))
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	req.Header.Set("X-Forwarded-For", "198.51.100.6")
+	resp, err = env.client.Do(req)
+	if err != nil {
+		t.Fatalf("2fa 6: %v", err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusTooManyRequests {
+		t.Fatalf("6th 2fa attempt: status %d, want 429", resp.StatusCode)
+	}
+}
+
+func TestAdditionalEndpointsRateLimited(t *testing.T) {
+	cases := []struct {
+		name   string
+		method string
+		path   string
+		body   string
+		authed bool
+	}{
+		{"confirm-email GET", http.MethodGet, "/confirm-email?token=bad", "", false},
+		{"confirm-email POST", http.MethodPost, "/confirm-email", "token=bad", false},
+		{"oauth begin", http.MethodGet, "/oauth/testprov/begin", "", false},
+		{"oauth callback", http.MethodGet, "/oauth/testprov/callback?code=c&state=s", "", false},
+		{"totp setup", http.MethodGet, "/profile/totp/setup", "", true},
+		{"totp confirm", http.MethodPost, "/profile/totp/confirm", "code=000000", true},
+		{"change password", http.MethodPost, "/profile/change-password", "current=a&new=b", true},
+		{"logout", http.MethodPost, "/logout", "", true},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			env := newWebEnv(t)
+			var sessCookie *http.Cookie
+			if tc.authed {
+				env.registerAndConfirm(t)
+				user := env.userByEmail(t)
+				sess, err := env.fake.CreateSession(context.Background(), store.NewSession{
+					TokenHash: store.HashToken("rl-sess"), Sub: user.Sub,
+					AuthTime: time.Now(), ExpiresAt: time.Now().Add(time.Hour),
+				})
+				if err != nil {
+					t.Fatalf("session: %v", err)
+				}
+				sessCookie = newSessionCookie("rl-sess", sess.ExpiresAt)
+			}
+
+			doReq := func() *http.Response {
+				var bodyReader io.Reader
+				if tc.method == http.MethodPost {
+					bodyReader = strings.NewReader(tc.body)
+				}
+				req, _ := http.NewRequest(tc.method, env.srv.URL+tc.path, bodyReader)
+				if tc.method == http.MethodPost {
+					req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+				}
+				if sessCookie != nil {
+					req.AddCookie(sessCookie)
+				}
+				resp, err := env.client.Do(req)
+				if err != nil {
+					t.Fatalf("%s %s: %v", tc.method, tc.path, err)
+				}
+				return resp
+			}
+
+			for i := 0; i < 5; i++ {
+				resp := doReq()
+				_ = resp.Body.Close()
+				if resp.StatusCode == http.StatusTooManyRequests {
+					t.Fatalf("attempt %d hit 429 too early", i+1)
+				}
+			}
+			resp := doReq()
+			_ = resp.Body.Close()
+			if resp.StatusCode != http.StatusTooManyRequests {
+				t.Fatalf("6th attempt: status %d, want 429", resp.StatusCode)
+			}
+		})
+	}
+}

@@ -19,6 +19,8 @@ import (
 // ErrInvalidConfig — конфигурация Server невалидна.
 var ErrInvalidConfig = errors.New("web: invalid config")
 
+const maxTokenLen = 512
+
 func formString(r *http.Request, name string, maxLen int) string {
 	v := r.PostFormValue(name)
 	v = strings.TrimSpace(v)
@@ -102,7 +104,7 @@ func (s *Server) loginSubmit(w http.ResponseWriter, r *http.Request) {
 			})
 			return
 		case err != nil:
-			s.loginFailed(w, email)
+			s.loginFailed(w, r, requestID, email)
 			return
 		case out.TOTPRequired:
 			s.totpChallengePage(w, requestID, out.Result.TOTPChallenge)
@@ -117,7 +119,7 @@ func (s *Server) loginSubmit(w http.ResponseWriter, r *http.Request) {
 
 	res, err := s.cfg.cfg.Broker.Login(ctx, email, password)
 	if err != nil {
-		s.loginFailed(w, email)
+		s.loginFailed(w, r, "", email)
 		return
 	}
 	if res.Status == broker.LoginTOTPRequired {
@@ -135,12 +137,23 @@ func (s *Server) loginSubmit(w http.ResponseWriter, r *http.Request) {
 	redirectSeeOther(w, r, "/profile")
 }
 
-func (s *Server) loginFailed(w http.ResponseWriter, email string) {
+func (s *Server) loginFailed(w http.ResponseWriter, r *http.Request, requestID, email string) {
 	slog.Warn("login failed", "email_present", email != "")
+	data := pageData{
+		Title:          "Вход",
+		Flash:          "Неверный email или пароль.",
+		FlashClass:     "error",
+		OAuthProviders: s.cfg.cfg.OAuthProviders,
+	}
+	if requestID != "" {
+		data.RequestID = requestID
+		if p, err := s.cfg.cfg.Storage.PendingRequest(r.Context(), requestID); err == nil {
+			data.ClientID = p.ClientID
+			data.Scopes = strings.Join(p.Scopes, " ")
+		}
+	}
 	// Generic: не раскрываем, что именно неверно.
-	s.renderPage(w, http.StatusUnauthorized, "login.html", pageData{
-		Title: "Вход", Flash: "Неверный email или пароль.", FlashClass: "error",
-	})
+	s.renderPage(w, http.StatusUnauthorized, "login.html", data)
 }
 
 // login2FA — завершение логина кодом второго фактора: прямого (challenge
@@ -154,6 +167,14 @@ func (s *Server) login2FA(w http.ResponseWriter, r *http.Request) {
 	code := formString(r, "code", 16)
 	requestID := formString(r, "request_id", 256)
 	c, cookieErr := r.Cookie(totpChallengeCookieName)
+	idKey := requestID
+	if idKey == "" && cookieErr == nil {
+		idKey = c.Value
+	}
+	if idKey != "" && !s.allowIdentity("2fa:"+idKey) {
+		retryAfter(w)
+		return
+	}
 	// Федеративный путь: challenge в cookie, результат уже у брокера.
 	if requestID != "" && cookieErr == nil && c.Value != "" {
 		res, err := s.cfg.cfg.Broker.CompleteTOTPLoginForRequest(r.Context(), c.Value, code, requestID)
@@ -317,9 +338,17 @@ func (s *Server) registerSubmit(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) confirmEmailPage(w http.ResponseWriter, r *http.Request) {
-	token := formString(r, "token", 0)
+	if r.Method == http.MethodPost {
+		if !parsePost(w, r) {
+			return
+		}
+	}
+	token := formString(r, "token", maxTokenLen)
 	if token == "" {
 		token = strings.TrimSpace(r.URL.Query().Get("token"))
+		if len(token) > maxTokenLen {
+			token = token[:maxTokenLen]
+		}
 	}
 	data := pageData{Title: "Подтверждение email"}
 	if token == "" {
@@ -361,6 +390,7 @@ func (s *Server) resetRequestSubmit(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) resetConfirmPage(w http.ResponseWriter, r *http.Request) {
+	noStore(w)
 	token := strings.TrimSpace(r.URL.Query().Get("token"))
 	if token == "" {
 		s.renderPage(w, http.StatusBadRequest, "message.html", pageData{
@@ -375,7 +405,7 @@ func (s *Server) resetConfirmSubmit(w http.ResponseWriter, r *http.Request) {
 	if !parsePost(w, r) {
 		return
 	}
-	token := formString(r, "token", 512)
+	token := formString(r, "token", maxTokenLen)
 	password := formString(r, "password", 1024)
 	password2 := formString(r, "password2", 1024)
 	if password == "" || password != password2 {

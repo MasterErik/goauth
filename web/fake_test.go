@@ -278,6 +278,18 @@ func (f *fakeStore) EnsureActiveSigningKey(_ context.Context, candidate store.Ne
 	return key, nil
 }
 
+func (f *fakeStore) RetireSigningKey(_ context.Context, kid string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for i, k := range f.keys {
+		if k.KID == kid {
+			f.keys[i].Status = "retired"
+			return nil
+		}
+	}
+	return store.ErrNotFound
+}
+
 func (f *fakeStore) keyCreateCount() int {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -420,6 +432,8 @@ func (f *fakeStore) Consume(_ context.Context, kind store.EmailTokenKind, token 
 	delete(f.emailToks, h)
 	return id, nil
 }
+
+func (f *fakeStore) CleanupExpiredEmailTokens(_ context.Context) error { return nil }
 
 // --- refresh ---
 
