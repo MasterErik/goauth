@@ -279,6 +279,8 @@ func (f *fakeStore) RevokeRefreshFamily(_ context.Context, familyID string) erro
 
 func (f *fakeStore) CleanupExpired(_ context.Context) error { return nil }
 
+func (f *fakeStore) CleanupExpiredEmailTokens(_ context.Context) error { return nil }
+
 func (f *fakeStore) Issue(_ context.Context, userID int64, kind store.EmailTokenKind) (string, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -1177,5 +1179,176 @@ func TestRegisterMailerFailure(t *testing.T) {
 	}
 	if _, ok := e.fake.userByEmailDirect("mailfail@example.com"); !ok {
 		t.Fatal("user must exist (unverified) after mailer failure")
+	}
+}
+
+func TestResolveFederatedLoginConcurrent(t *testing.T) {
+	e := newTestEnv(t)
+	ctx := context.Background()
+	local := e.registerConfirmed(t, "fed-conc@example.com", "password-123")
+	p := OAuthProvider{TrustEmailForLinking: true}
+	claims := upstreamClaims{
+		Subject:       "upstream-conc-sub-1",
+		Email:         "fed-conc@example.com",
+		EmailVerified: true,
+	}
+
+	const n = 8
+	var wg sync.WaitGroup
+	errs := make(chan error, n)
+	results := make(chan LoginResult, n)
+	start := make(chan struct{})
+	for range n {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			res, err := e.svc.resolveFederatedLogin(ctx, "google", p, claims, "")
+			errs <- err
+			results <- res
+		}()
+	}
+	close(start)
+	wg.Wait()
+	close(errs)
+	close(results)
+
+	for err := range errs {
+		if err != nil {
+			t.Fatalf("concurrent resolveFederatedLogin: %v", err)
+		}
+	}
+	for res := range results {
+		if res.Status != LoginSuccess || res.User.UserID != local.ID {
+			t.Fatalf("unexpected result: %+v", res)
+		}
+	}
+
+	e.fake.mu.Lock()
+	linkCount := len(e.fake.links)
+	e.fake.mu.Unlock()
+	if linkCount != 1 {
+		t.Fatalf("links count = %d, want 1", linkCount)
+	}
+}
+
+func TestChangePasswordNegativeBranches(t *testing.T) {
+	e := newTestEnv(t)
+	ctx := context.Background()
+	u := e.registerConfirmed(t, "chg-neg@example.com", "current-password")
+	login, err := e.svc.Login(ctx, "chg-neg@example.com", "current-password")
+	if err != nil {
+		t.Fatalf("login: %v", err)
+	}
+
+	if _, err := e.svc.ChangePassword(ctx, "", "current-password", "new-password-1"); !errors.Is(err, ErrInvalidCredentials) {
+		t.Errorf("empty sub: %v, want ErrInvalidCredentials", err)
+	}
+	if _, err := e.svc.ChangePassword(ctx, u.Sub, "current-password", ""); !errors.Is(err, ErrInvalidPassword) {
+		t.Errorf("empty new password: %v, want ErrInvalidPassword", err)
+	}
+	if _, err := e.svc.ChangePassword(ctx, u.Sub, "current-password", strings.Repeat("a", 257)); !errors.Is(err, ErrInvalidPassword) {
+		t.Errorf("too long new password: %v, want ErrInvalidPassword", err)
+	}
+	if e.fake.sessionCount() != 1 {
+		t.Fatal("failed ChangePassword must not revoke existing session")
+	}
+	if _, err := e.svc.Refresh(ctx, login.RefreshToken); err != nil {
+		t.Fatalf("refresh after failed ChangePassword: %v", err)
+	}
+
+	// Federated-only user without PasswordHash.
+	noPass := e.registerConfirmed(t, "nopass@example.com", "temp-password-1")
+	e.fake.mu.Lock()
+	nu := e.fake.users[noPass.ID]
+	nu.PasswordHash = nil
+	e.fake.users[noPass.ID] = nu
+	e.fake.mu.Unlock()
+	if _, err := e.svc.ChangePassword(ctx, noPass.Sub, "temp-password-1", "new-password-2"); !errors.Is(err, ErrInvalidCredentials) {
+		t.Errorf("nil PasswordHash: %v, want ErrInvalidCredentials", err)
+	}
+}
+
+func TestResetPasswordNegativeBranches(t *testing.T) {
+	e := newTestEnv(t)
+	ctx := context.Background()
+	e.registerConfirmed(t, "rst-neg@example.com", "password-123")
+	if err := e.svc.RequestPasswordReset(ctx, "rst-neg@example.com"); err != nil {
+		t.Fatalf("request reset: %v", err)
+	}
+	token := tokenFromActionURL(t, e.mail.find("reset")[0].url)
+
+	if err := e.svc.ResetPassword(ctx, "   ", "new-password-1"); !errors.Is(err, ErrInvalidToken) {
+		t.Errorf("whitespace token: %v, want ErrInvalidToken", err)
+	}
+	if err := e.svc.ResetPassword(ctx, "tok-does-not-exist", "new-password-1"); !errors.Is(err, ErrInvalidToken) {
+		t.Errorf("unknown token: %v, want ErrInvalidToken", err)
+	}
+	if err := e.svc.ResetPassword(ctx, token, ""); !errors.Is(err, ErrInvalidPassword) {
+		t.Errorf("empty new password: %v, want ErrInvalidPassword", err)
+	}
+
+	cctx, cancel := context.WithCancel(ctx)
+	cancel()
+	if err := e.svc.ResetPassword(cctx, token, "new-password-1"); !errors.Is(err, context.Canceled) {
+		t.Errorf("canceled ctx: %v, want context.Canceled", err)
+	}
+
+	// Token survived all failed attempts.
+	if err := e.svc.ResetPassword(ctx, token, "new-password-1"); err != nil {
+		t.Fatalf("valid reset after negative attempts: %v", err)
+	}
+}
+
+func TestVerifyPasswordCorruptedPHCRunsVerifyDummy(t *testing.T) {
+	e := newTestEnv(t)
+	ctx := context.Background()
+	u := e.registerConfirmed(t, "corrupt-phc@example.com", "password-123")
+
+	for _, badPHC := range []string{"not-a-phc", "$argon2id$v=19$m=64,t=1,p=1$bad$bad"} {
+		if _, err := e.svc.Hasher().Verify(ctx, badPHC, "password-123"); !errors.Is(err, crypto.ErrInvalidPasswordHash) {
+			t.Fatalf("Hasher.Verify(%q) err=%v, want ErrInvalidPasswordHash", badPHC, err)
+		}
+		e.fake.mu.Lock()
+		stored := e.fake.users[u.ID]
+		phc := badPHC
+		stored.PasswordHash = &phc
+		e.fake.users[u.ID] = stored
+		e.fake.mu.Unlock()
+
+		if _, err := e.svc.VerifyPassword(ctx, "corrupt-phc@example.com", "password-123"); !errors.Is(err, ErrInvalidCredentials) {
+			t.Fatalf("VerifyPassword(%q) err=%v, want ErrInvalidCredentials", badPHC, err)
+		}
+		if _, err := e.svc.Login(ctx, "corrupt-phc@example.com", "password-123"); !errors.Is(err, ErrInvalidCredentials) {
+			t.Fatalf("Login(%q) err=%v, want ErrInvalidCredentials", badPHC, err)
+		}
+	}
+}
+
+func TestConfirmTOTPEnrollmentWrongCodePreservesBackupCodes(t *testing.T) {
+	e := newTestEnv(t)
+	ctx := context.Background()
+	u := e.registerConfirmed(t, "preserve-backup@example.com", "password-123")
+
+	oldHashes := [][]byte{
+		totp.BackupCodeHash("OLD-CODE-1"),
+		totp.BackupCodeHash("OLD-CODE-2"),
+	}
+	if err := e.fake.SetBackupCodeHashes(ctx, u.ID, oldHashes); err != nil {
+		t.Fatalf("seed backup codes: %v", err)
+	}
+
+	enr, err := e.svc.BeginTOTPEnrollment(ctx, u.Sub)
+	if err != nil {
+		t.Fatalf("begin enrollment: %v", err)
+	}
+	if _, err := e.svc.ConfirmTOTPEnrollment(ctx, u.Sub, wrongTOTCode(t, enr.Secret, e.clock.Now())); !errors.Is(err, ErrTOTPInvalid) {
+		t.Fatalf("wrong confirm code: %v, want ErrTOTPInvalid", err)
+	}
+	if got := e.fake.backupHashCount(u.ID); got != 2 {
+		t.Fatalf("backup hash count = %d, want 2 (preserved)", got)
+	}
+	if err := e.fake.ConsumeBackupCode(ctx, u.ID, oldHashes[0]); err != nil {
+		t.Fatalf("old backup code must remain intact: %v", err)
 	}
 }
