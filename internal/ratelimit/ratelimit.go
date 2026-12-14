@@ -24,9 +24,12 @@ type Registry struct {
 	calls int // ленивый счётчик для периодического вытеснения
 }
 
-// NewRegistry создаёт реестр: rate — средняя частота (событий/сек),
-// burst — размер ведра.
+// NewRegistry создаёт реестр: eventsPerMinute — средняя частота (событий/мин,
+// неположительные значения ограничиваются снизу 1), burst — размер ведра.
 func NewRegistry(eventsPerMinute float64, burst int) *Registry {
+	if !(eventsPerMinute > 0) {
+		eventsPerMinute = 1
+	}
 	if burst <= 0 {
 		burst = 1
 	}
@@ -42,6 +45,17 @@ func (g *Registry) Allow(key string) bool {
 	g.mu.Lock()
 	l, ok := g.ltrs[key]
 	if !ok {
+		if len(g.ltrs) >= maxLimiters {
+			g.evictRecoveredLocked()
+			if len(g.ltrs) >= maxLimiters {
+				for k := range g.ltrs {
+					delete(g.ltrs, k)
+					if len(g.ltrs) < maxLimiters {
+						break
+					}
+				}
+			}
+		}
 		l = rate.NewLimiter(g.limit, g.burst)
 		g.ltrs[key] = l
 	}
@@ -54,9 +68,15 @@ func (g *Registry) Allow(key string) bool {
 	return l.Allow()
 }
 
-// evictionCheckEvery — как часто Allow ищет восстановившиеся лимитеры
-// (полное ведро = токены вернулись к burst — ключ давно не активен).
-const evictionCheckEvery = 64
+const (
+	// evictionCheckEvery — как часто Allow ищет восстановившиеся лимитеры
+	// (полное ведро = токены вернулись к burst — ключ давно не активен).
+	evictionCheckEvery = 64
+
+	// maxLimiters — верхний предел числа ключей в реестре для защиты от OOM
+	// при флуде уникальными ключами.
+	maxLimiters = 10000
+)
 
 // evictRecoveredLocked удаляет записи, чьи ведра полны: «вытеснение
 // только восстановленных лимитеров» — активные и исчерпанные ключи
@@ -80,7 +100,10 @@ func (g *Registry) Len() int {
 
 // ClientIP — IP клиента с учётом доверенных прокси: X-Forwarded-For
 // учитывается только если удалённый адрес — доверенный прокси; иначе —
-// RemoteAddr. IPv6 агрегируется до /64 (anti-rotation по /128).
+// RemoteAddr. При наличии X-Forwarded-For цепочка просматривается справа налево:
+// выбирается крайний правый валидный IP, не входящий в trustedProxies
+// (безопасно при append-прокси; если все хопы доверенные — берётся крайний
+// левый валидный IP или RemoteAddr). IPv6 агрегируется до /64 (anti-rotation по /128).
 func ClientIP(r *http.Request, trustedProxies map[string]bool) string {
 	host, _, err := net.SplitHostPort(r.RemoteAddr)
 	if err != nil {
@@ -91,11 +114,30 @@ func ClientIP(r *http.Request, trustedProxies map[string]bool) string {
 		return host
 	}
 	if len(trustedProxies) > 0 && trustedProxy(ip, trustedProxies) {
-		if fwd := r.Header.Get("X-Forwarded-For"); fwd != "" {
-			// первый (самый левый) адрес цепочки — исходный клиент
-			first := strings.TrimSpace(strings.SplitN(fwd, ",", 2)[0])
-			if cip := net.ParseIP(first); cip != nil {
-				ip = cip
+		if values := r.Header.Values("X-Forwarded-For"); len(values) > 0 {
+			fwd := strings.Join(values, ",")
+			parts := strings.Split(fwd, ",")
+			var leftmostValid net.IP
+			var untrusted net.IP
+			for i := len(parts) - 1; i >= 0; i-- {
+				p := strings.TrimSpace(parts[i])
+				if p == "" {
+					continue
+				}
+				cip := net.ParseIP(p)
+				if cip == nil {
+					continue
+				}
+				leftmostValid = cip
+				if !trustedProxy(cip, trustedProxies) {
+					untrusted = cip
+					break
+				}
+			}
+			if untrusted != nil {
+				ip = untrusted
+			} else if leftmostValid != nil {
+				ip = leftmostValid
 			}
 		}
 	}

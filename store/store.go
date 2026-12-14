@@ -27,8 +27,11 @@ var (
 	// ErrNoActiveKey — нет активного ключа подписи.
 	ErrNoActiveKey = errors.New("store: no active signing key")
 	// ErrConflict — конфликт уникальности, не сводимый к дублю email
-	// (например, федеративная линковка пары к другому пользователю).
+	// (например, федеративная линковка пары к другому пользователю) или
+	// нарушение внешнего ключа.
 	ErrConflict = errors.New("store: conflicting state")
+	// ErrInvalidInput — нарушение CHECK-ограничения или некорректные входные данные.
+	ErrInvalidInput = errors.New("store: invalid input")
 	// ErrInternal — нераспознанная ошибка драйвера/БД; наружу отдаётся
 	// без деталей (код/констрейнт/текст PostgreSQL не утекают).
 	ErrInternal = errors.New("store: internal error")
@@ -191,7 +194,10 @@ type UserStore interface {
 	UserByID(ctx context.Context, userID int64) (User, error)
 	SetEmailVerified(ctx context.Context, userID int64) error
 	UpdatePasswordHash(ctx context.Context, userID int64, phc string) error
-	SoftDeleteUser(ctx context.Context, userID int64) error // + отзыв сессий/семей в одной tx
+	// SoftDeleteUser помечает пользователя удалённым и отзывает сессии/семьи/email-токены
+	// в одной транзакции. Идемпотентен: при отсутствующем или уже удалённом userID
+	// возвращает nil (ошибка — только при сбое БД/контекста).
+	SoftDeleteUser(ctx context.Context, userID int64) error
 }
 
 // ClientStore — публичные клиенты OIDC.
@@ -215,6 +221,9 @@ type EphemeralStore interface {
 	SaveEphemeralState(ctx context.Context, s NewEphemeralState) error
 	ConsumeEphemeralState(ctx context.Context, stateHash []byte) (EphemeralState, error) // ErrNotFound
 	ConsumeBackupCode(ctx context.Context, userID int64, codeHash []byte) error          // одноразово; ErrNotFound
+	// CleanupExpired — ленивая чистка истёкших oauth_codes и oauth_ephemeral_states
+	// (ограниченными батчами).
+	CleanupExpired(ctx context.Context) error
 }
 
 // KeyStore — ключи подписи JWT.
@@ -228,6 +237,9 @@ type KeyStore interface {
 	// candidate первым стартом: параллельные вызовы дают ровно один
 	// активный ключ. Candidate используется только если активного нет.
 	EnsureActiveSigningKey(ctx context.Context, candidate NewSigningKey) (SigningKey, error)
+	// RetireSigningKey переводит активный ключ с указанным kid в статус 'retired';
+	// ErrNotFound, если активный ключ с таким kid не найден.
+	RetireSigningKey(ctx context.Context, kid string) error
 }
 
 // EmailTokenKind — вид одноразового email-токена (совпадает с CHECK в БД).
@@ -242,6 +254,8 @@ const (
 type EmailTokenStore interface {
 	Issue(ctx context.Context, userID int64, kind EmailTokenKind) (token string, err error)
 	Consume(ctx context.Context, kind EmailTokenKind, token string) (userID int64, err error) // ErrNotFound
+	// CleanupExpiredEmailTokens — ленивая чистка истёкших email_tokens батчами.
+	CleanupExpiredEmailTokens(ctx context.Context) error
 }
 
 // RefreshStore — ротация refresh-токенов. Сырой токен известен только
@@ -337,7 +351,8 @@ type TotpStore interface {
 	RegisterTOTPFailure(ctx context.Context, userID int64, maxAttempts int, lockout time.Duration) (locked bool, err error)
 	ClearTOTPFailures(ctx context.Context, userID int64) error
 	// UpdateTOTPLastTimestep продвигает последний использованный шаг;
-	// ErrTOTPReplay, если timestep не больше текущего (anti-replay).
+	// ErrTOTPReplay, если timestep не больше текущего или userID не найден
+	// (единый атомарный UPDATE без лишнего SELECT).
 	UpdateTOTPLastTimestep(ctx context.Context, userID int64, timestep int64) error
 	SetTOTPSecret(ctx context.Context, userID int64, secretEnc []byte) error
 	EnableTOTP(ctx context.Context, userID int64) error
@@ -346,4 +361,33 @@ type TotpStore interface {
 	// (добавлено на этапе 4: вставки резервных кодов в этапах 2-3 не было —
 	// только ConsumeBackupCode в EphemeralStore).
 	SetBackupCodeHashes(ctx context.Context, userID int64, hashes [][]byte) error
+}
+
+// FederatedIdentityStore — привязка внешних (provider, subject) к локальным пользователям.
+type FederatedIdentityStore interface {
+	// UserByFederatedIdentity возвращает локального пользователя,
+	// привязанного к (provider, subject); ErrNotFound, если привязки нет.
+	UserByFederatedIdentity(ctx context.Context, provider, subject string) (User, error)
+	// LinkFederatedIdentity привязывает (provider, subject) к userID.
+	// Повторная привязка той же пары к тому же пользователю — успех;
+	// к другому — ErrConflict.
+	LinkFederatedIdentity(ctx context.Context, userID int64, provider, subject string) error
+}
+
+// SessionToucher — обновление last_seen_at (idle-таймаут) и одиночный отзыв сессии.
+type SessionToucher interface {
+	TouchSessionLastSeen(ctx context.Context, tokenHash []byte, now time.Time) error
+	RevokeSessionByTokenHash(ctx context.Context, tokenHash []byte) error
+}
+
+// RuntimeCleaner — ленивая чистка истёкших runtime-строк OP-адаптера.
+type RuntimeCleaner interface {
+	CleanupRuntimeStates(ctx context.Context) error
+}
+
+// PasswordResetter — транзакционный сброс пароля по одноразовому email-токену:
+// погашение токена, обновление password_hash, email_verified=true, отзыв сессий
+// и refresh-токенов пользователя в одной транзакции.
+type PasswordResetter interface {
+	ResetPassword(ctx context.Context, token, passwordHash string) (userID int64, err error)
 }

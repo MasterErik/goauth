@@ -11,7 +11,7 @@ import (
 	"database/sql/driver"
 	"errors"
 	"fmt"
-	"sync"
+	"iter"
 	"sync/atomic"
 	"time"
 
@@ -27,9 +27,6 @@ import (
 // Имя database/sql-драйвера, под которым регистрируется адаптер pgxpool.
 const poolDriverName = "goauthpgxpool"
 
-// Мьютекс здесь не нужен: адаптер под атомарным указателем, а регистрация
-// драйверов сериализуется sync.Once.
-
 // queryTimeout — таймаут одного запроса к БД (docs/database.md).
 const queryTimeout = 5 * time.Second
 
@@ -42,38 +39,63 @@ const (
 // tokenEntropy — байтов энтропии в сырых токенах/sub/family_id.
 const tokenEntropy = 32
 
-// poolAdapter транслирует Open(name) database/sql в Connect() pgxpool:
-// juice создаёт *sql.DB через sql.Open, соединения выделяются из pgxpool.
-type poolAdapter struct {
-	current atomic.Pointer[driver.Connector]
+var nextDriverID atomic.Uint64
+
+// instanceDriver привязывает конкретный *pgxpool.Pool к уникальному имени
+// драйвера в database/sql и juice/driver, чтобы повторные вызовы Open не
+// перезаписывали глобальный коннектор.
+type instanceDriver struct {
+	connector driver.Connector
 }
 
-func (a *poolAdapter) set(c driver.Connector) { a.current.Store(&c) }
-
-func (a *poolAdapter) Open(string) (driver.Conn, error) {
-	c := a.current.Load()
-	if c == nil {
-		return nil, errors.New("postgres: pgxpool adapter is not initialized")
-	}
+func (d *instanceDriver) Open(string) (driver.Conn, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
-	return (*c).Connect(ctx)
+	return d.connector.Connect(ctx)
 }
 
-var (
-	registerOnce sync.Once
-	adapter      = &poolAdapter{}
-)
+func (d *instanceDriver) OpenConnector(string) (driver.Connector, error) {
+	return d.connector, nil
+}
 
-// registerDrivers регистрирует адаптер в database/sql (однократно,
-// sql.Register паникует при повторной регистрации) и одноимённый
-// драйвер трансляции плейсхолдеров в juice/driver.
-func registerDrivers(c driver.Connector) {
-	registerOnce.Do(func() {
-		sql.Register(poolDriverName, adapter)
-		jdriver.Register(poolDriverName, &jdriver.PostgresDriver{})
-	})
-	adapter.set(c)
+// registerInstanceDriver регистрирует per-instance адаптер в database/sql
+// и одноимённый драйвер трансляции плейсхолдеров в juice/driver.
+func registerInstanceDriver(c driver.Connector) string {
+	name := fmt.Sprintf("%s-%d", poolDriverName, nextDriverID.Add(1))
+	sql.Register(name, &instanceDriver{connector: c})
+	jdriver.Register(name, &jdriver.PostgresDriver{})
+	return name
+}
+
+// instanceConfig подменяет Driver в источниках juice.Configuration на
+// уникальное имя драйвера текущего экземпляра DB.
+type instanceConfig struct {
+	juice.Configuration
+	driverName string
+}
+
+func withDriverName(base juice.Configuration, driverName string) juice.Configuration {
+	return &instanceConfig{Configuration: base, driverName: driverName}
+}
+
+func (c *instanceConfig) Source(name string) (juice.Source, bool) {
+	s, ok := c.Configuration.Source(name)
+	if !ok {
+		return juice.Source{}, false
+	}
+	s.Driver = c.driverName
+	return s, true
+}
+
+func (c *instanceConfig) Sources() iter.Seq2[string, juice.Source] {
+	return func(yield func(string, juice.Source) bool) {
+		for name, s := range c.Configuration.Sources() {
+			s.Driver = c.driverName
+			if !yield(name, s) {
+				return
+			}
+		}
+	}
 }
 
 // PoolConfig — параметры pgxpool (значения по умолчанию из плана:
@@ -109,14 +131,18 @@ type DB struct {
 }
 
 var (
-	_ store.UserStore       = (*DB)(nil)
-	_ store.ClientStore     = (*DB)(nil)
-	_ store.SessionStore    = (*DB)(nil)
-	_ store.EphemeralStore  = (*DB)(nil)
-	_ store.KeyStore        = (*DB)(nil)
-	_ store.EmailTokenStore = (*DB)(nil)
-	_ store.RefreshStore    = (*DB)(nil)
-	_ store.TotpStore       = (*DB)(nil)
+	_ store.UserStore              = (*DB)(nil)
+	_ store.ClientStore            = (*DB)(nil)
+	_ store.SessionStore           = (*DB)(nil)
+	_ store.EphemeralStore         = (*DB)(nil)
+	_ store.KeyStore               = (*DB)(nil)
+	_ store.EmailTokenStore        = (*DB)(nil)
+	_ store.RefreshStore           = (*DB)(nil)
+	_ store.TotpStore              = (*DB)(nil)
+	_ store.FederatedIdentityStore = (*DB)(nil)
+	_ store.SessionToucher         = (*DB)(nil)
+	_ store.RuntimeCleaner         = (*DB)(nil)
+	_ store.PasswordResetter       = (*DB)(nil)
 )
 
 // Open поднимает pgxpool по DSN и создаёт juice-движок с XML-мапперами.
@@ -140,14 +166,13 @@ func Open(ctx context.Context, dsn string, cfg PoolConfig) (*DB, error) {
 		return nil, fmt.Errorf("postgres: create pool: %w", err)
 	}
 
-	registerDrivers(stdlib.GetPoolConnector(pool))
-
 	conf, err := newMapperConfig()
 	if err != nil {
 		pool.Close() // соединений ещё нет, но освобождаем ресурсы пула
 		return nil, fmt.Errorf("postgres: load mappers: %w", err)
 	}
-	engine, err := juice.New(conf)
+	driverName := registerInstanceDriver(stdlib.GetPoolConnector(pool))
+	engine, err := juice.New(withDriverName(conf, driverName))
 	if err != nil {
 		pool.Close()
 		return nil, fmt.Errorf("postgres: create engine: %w", err)
@@ -184,11 +209,21 @@ func mapErr(err error) error {
 	if err == nil {
 		return nil
 	}
+	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+		return err
+	}
 	var pgErr *pgconn.PgError
-	if errors.As(err, &pgErr) && pgErr.Code == "23505" {
-		switch pgErr.ConstraintName {
-		case "uq_users_email_normalized_active":
-			return store.ErrEmailExists
+	if errors.As(err, &pgErr) {
+		switch pgErr.Code {
+		case "23505":
+			if pgErr.ConstraintName == "uq_users_email_normalized_active" {
+				return store.ErrEmailExists
+			}
+			return store.ErrConflict
+		case "23514":
+			return store.ErrInvalidInput
+		case "23503":
+			return store.ErrConflict
 		}
 	}
 	return fmt.Errorf("store: internal error: %w", store.ErrInternal)

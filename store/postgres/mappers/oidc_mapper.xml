@@ -43,6 +43,18 @@
         SELECT pg_advisory_xact_lock(918273645) IS NOT NULL AS locked
     </select>
 
+    <update id="signingKeyRetire">
+        UPDATE auth.signing_keys
+        SET status = 'retired', updated_at = now()
+        WHERE kid = #{KID} AND status = 'active'
+    </update>
+
+    <update id="signingKeyRetireExpired">
+        UPDATE auth.signing_keys
+        SET status = 'retired', updated_at = now()
+        WHERE status = 'active' AND expires_at &lt;= now()
+    </update>
+
     <insert id="authCodeInsert">
         INSERT INTO auth.oauth_codes (code_hash, client_id, sub, redirect_uri,
                                       code_challenge, code_challenge_method, nonce,
@@ -75,5 +87,23 @@
         WHERE state_hash = #{Hash} AND used_at IS NULL AND expires_at > now()
         RETURNING client_id, redirect_uri, code_challenge, nonce, scope, expires_at
     </update>
+
+    <delete id="authCodeCleanupExpired">
+        DELETE FROM auth.oauth_codes
+        WHERE id IN (
+            SELECT id FROM auth.oauth_codes
+            WHERE expires_at &lt;= now()
+            LIMIT 1000
+        )
+    </delete>
+
+    <delete id="ephemeralStateCleanupExpired">
+        DELETE FROM auth.oauth_ephemeral_states
+        WHERE id IN (
+            SELECT id FROM auth.oauth_ephemeral_states
+            WHERE expires_at &lt;= now()
+            LIMIT 1000
+        )
+    </delete>
 
 </mapper>

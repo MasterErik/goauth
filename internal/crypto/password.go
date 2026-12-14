@@ -26,6 +26,12 @@ const (
 	// maxPasswordLen — жёсткий лимит входа до хеширования: без него
 	// атакующий увеличивает стоимость argon2id размером входа.
 	maxPasswordLen = 256
+
+	// MaxArgonMemoryKiB — верхний предел памяти argon2id (1 GiB в KiB)
+	// для защиты от OOM-DoS через повреждённую PHC-строку.
+	MaxArgonMemoryKiB = 1 << 20
+	// MaxArgonIterations — верхний предел итераций argon2id.
+	MaxArgonIterations = 64
 )
 
 // Sentinel-ошибки хешера паролей.
@@ -78,16 +84,16 @@ func (p PasswordParams) validate() error {
 // validateCore проверяет только m/t/p (для PHC-парсинга, где длины соли/ключа
 // известны позже и проверяются по фактическим байтам).
 func (p PasswordParams) validateCore() error {
-	if p.Iterations < 1 {
-		return fmt.Errorf("%w: iterations must be >= 1", ErrInvalidPasswordParams)
+	if p.Iterations < 1 || p.Iterations > MaxArgonIterations {
+		return fmt.Errorf("%w: iterations must be in [1, %d]", ErrInvalidPasswordParams, MaxArgonIterations)
 	}
 	if p.Parallelism < 1 {
 		return fmt.Errorf("%w: parallelism must be >= 1", ErrInvalidPasswordParams)
 	}
 	// argon2 требует m >= 8*p (на каждый поток минимум 8 блоков по 1 KiB);
 	// проверка здесь даёт доменную ошибку вместо паники из x/crypto.
-	if p.Memory < 8*uint32(p.Parallelism) {
-		return fmt.Errorf("%w: memory must be at least 8*parallelism KiB", ErrInvalidPasswordParams)
+	if p.Memory < 8*uint32(p.Parallelism) || p.Memory > MaxArgonMemoryKiB {
+		return fmt.Errorf("%w: memory must be in [8*parallelism, %d] KiB", ErrInvalidPasswordParams, MaxArgonMemoryKiB)
 	}
 	return nil
 }
@@ -232,11 +238,17 @@ func parsePHCParams(field string) (PasswordParams, error) {
 		}
 		switch name {
 		case "m":
+			if n < 1 || n > MaxArgonMemoryKiB {
+				return PasswordParams{}, fmt.Errorf("%w: bad params", ErrInvalidPasswordHash)
+			}
 			p.Memory = uint32(n)
 		case "t":
+			if n < 1 || n > MaxArgonIterations {
+				return PasswordParams{}, fmt.Errorf("%w: bad params", ErrInvalidPasswordHash)
+			}
 			p.Iterations = uint32(n)
 		case "p":
-			if n > 255 {
+			if n < 1 || n > 255 {
 				return PasswordParams{}, fmt.Errorf("%w: bad params", ErrInvalidPasswordHash)
 			}
 			p.Parallelism = uint8(n)
