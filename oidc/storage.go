@@ -115,11 +115,11 @@ const runtimeCleanupInterval = 10 * time.Minute
 type usedCode struct {
 	familyID  string
 	subject   string
+	usedAt    time.Time
 	expiresAt time.Time
 }
 
 type refreshMeta struct {
-	rawToken  string // сырой токен нужен только для точного отзыва по /revoke
 	subject   string
 	clientID  string
 	familyID  string
@@ -170,14 +170,21 @@ type accessMetaPersist struct {
 }
 
 type usedCodePersist struct {
-	FamilyID string `json:"family_id"`
-	Subject  string `json:"subject"`
+	FamilyID string    `json:"family_id"`
+	Subject  string    `json:"subject"`
+	UsedAt   time.Time `json:"used_at"`
 }
 
 // runtimeCleaner — опциональная ленивая чистка истёкших строк БД
 // (реализует store/postgres.DB; собственных тикеров нет).
 type runtimeCleaner interface {
 	CleanupRuntimeStates(ctx context.Context) error
+}
+
+// emailTokenCleaner — опциональная ленивая чистка истёкших email_tokens
+// (реализует store/postgres.DB).
+type emailTokenCleaner interface {
+	CleanupExpiredEmailTokens(ctx context.Context) error
 }
 
 // --- authRequestState ---------------------------------------------------------
@@ -352,14 +359,6 @@ func (s *Storage) runtime() store.OIDCRuntimeStore { return s.cfg.cfg.Runtime }
 // atomic CAS по unix-времени (первый вызов проходит всегда, последний
 // зафиксированный интервал читается lock-free).
 func (s *Storage) maybeCleanupRuntime(ctx context.Context) {
-	rt := s.runtime()
-	if rt == nil {
-		return
-	}
-	c, ok := rt.(runtimeCleaner)
-	if !ok {
-		return
-	}
 	now := s.cfg.now().Unix()
 	last := s.cleanupLastUnix.Load()
 	if last != 0 && now-last < int64(runtimeCleanupInterval/time.Second) {
@@ -368,7 +367,23 @@ func (s *Storage) maybeCleanupRuntime(ctx context.Context) {
 	if !s.cleanupLastUnix.CompareAndSwap(last, now) {
 		return // параллельный вызов уже открыл окно чистки
 	}
-	_ = c.CleanupRuntimeStates(ctx) // best-effort: чистка не блокирует флоу
+	if rt := s.runtime(); rt != nil {
+		if c, ok := rt.(runtimeCleaner); ok {
+			_ = c.CleanupRuntimeStates(ctx) // best-effort: чистка не блокирует флоу
+		}
+	}
+	if s.cfg.cfg.Refresh != nil {
+		_ = s.cfg.cfg.Refresh.CleanupExpired(ctx)
+	}
+	if s.cfg.cfg.Ephemeral != nil {
+		_ = s.cfg.cfg.Ephemeral.CleanupExpired(ctx)
+	}
+	for _, candidate := range []any{s.cfg.cfg.Ephemeral, s.cfg.cfg.Refresh, s.cfg.cfg.Runtime, s.cfg.cfg.Users} {
+		if ec, ok := candidate.(emailTokenCleaner); ok {
+			_ = ec.CleanupExpiredEmailTokens(ctx)
+			break
+		}
+	}
 }
 
 // persistAuthRequest пишет снимок pending-авторизации (без результата
@@ -595,19 +610,20 @@ func (s *Storage) lookupUsedCode(ctx context.Context, h string) *usedCode {
 	if err := json.Unmarshal(rs.Payload, &p); err != nil {
 		return nil
 	}
-	u := usedCode{familyID: p.FamilyID, subject: p.Subject, expiresAt: rs.ExpiresAt}
+	u := usedCode{familyID: p.FamilyID, subject: p.Subject, usedAt: p.UsedAt, expiresAt: rs.ExpiresAt}
 	s.usedCodes.put(h, u)
 	return &u
 }
 
 func (s *Storage) saveUsedCode(ctx context.Context, h string, familyID, subject string, codeExpiresAt time.Time) error {
-	u := usedCode{familyID: familyID, subject: subject, expiresAt: codeExpiresAt.Add(usedCodeTombstoneTTL)}
+	now := s.cfg.now()
+	u := usedCode{familyID: familyID, subject: subject, usedAt: now, expiresAt: codeExpiresAt.Add(usedCodeTombstoneTTL)}
 	s.usedCodes.put(h, u)
 	rt := s.runtime()
 	if rt == nil {
 		return nil
 	}
-	raw, err := json.Marshal(usedCodePersist{FamilyID: familyID, Subject: subject})
+	raw, err := json.Marshal(usedCodePersist{FamilyID: familyID, Subject: subject, UsedAt: now})
 	if err != nil {
 		return fmt.Errorf("oidc: marshal used code: %w", err)
 	}
@@ -801,10 +817,13 @@ func (s *Storage) AuthRequestByCode(ctx context.Context, code string) (op.AuthRe
 	h := hex.EncodeToString(codeHash)
 
 	if used := s.lookupUsedCode(ctx, h); used != nil {
-		if err := s.revokeFamily(ctx, used.familyID); err != nil {
-			return nil, err
+		if !s.cfg.now().Before(used.usedAt.Add(s.cfg.authCodeGrace)) {
+			if err := s.revokeFamily(ctx, used.familyID); err != nil {
+				return nil, err
+			}
+			return nil, fmt.Errorf("oidc: auth code reuse detected")
 		}
-		return nil, fmt.Errorf("oidc: auth code reuse detected")
+		return nil, fmt.Errorf("oidc: auth code invalid or expired")
 	}
 	requestID, inPending := s.authReqs.codeRequestID(h)
 
@@ -813,8 +832,14 @@ func (s *Storage) AuthRequestByCode(ctx context.Context, code string) (op.AuthRe
 		if !errors.Is(err, store.ErrNotFound) {
 			return nil, fmt.Errorf("oidc: consume auth code: %w", err)
 		}
-		// Строки в БД нет: истёкший или неизвестный код (tombstone уже
-		// обработан выше — память и БД).
+		if used := s.lookupUsedCode(ctx, h); used != nil {
+			if !s.cfg.now().Before(used.usedAt.Add(s.cfg.authCodeGrace)) {
+				if err := s.revokeFamily(ctx, used.familyID); err != nil {
+					return nil, err
+				}
+				return nil, fmt.Errorf("oidc: auth code reuse detected")
+			}
+		}
 		return nil, fmt.Errorf("oidc: auth code invalid or expired")
 	}
 	// Код погашен в БД: tombstone с семьёй из строки (или pending).
@@ -861,6 +886,7 @@ func (s *Storage) DeleteAuthRequest(ctx context.Context, id string) error {
 // CreateAccessToken — stateless JWT (jti+exp в мета); для code flow без
 // offline_access refresh-семья логина не выдаётся клиенту и отзывается.
 func (s *Storage) CreateAccessToken(ctx context.Context, request op.TokenRequest) (string, time.Time, error) {
+	s.maybeCleanupRuntime(ctx)
 	if st, ok := request.(*authRequestState); ok {
 		st.mu.Lock()
 		var rawRefresh string
@@ -1040,6 +1066,7 @@ func (s *Storage) TokenRequestByRefreshToken(ctx context.Context, refreshToken s
 // пользователя. Привязки семья↔клиент в схеме нет — отзыв шире одного
 // клиента (безопасная сторона; зафиксировано в отчёте этапа 5).
 func (s *Storage) TerminateSession(ctx context.Context, userID string, clientID string) error {
+	s.maybeCleanupRuntime(ctx)
 	user, err := s.cfg.cfg.Users.UserBySub(ctx, userID)
 	if err != nil {
 		if errors.Is(err, store.ErrNotFound) {
@@ -1082,12 +1109,13 @@ func (s *Storage) GetRefreshTokenInfo(ctx context.Context, clientID string, toke
 // Для refresh из БД (после рестарта) сырой токен недоступен — отзыв идёт
 // по семье (fail-safe, шире одиночного токена).
 func (s *Storage) RevokeToken(ctx context.Context, tokenOrTokenID string, userID string, clientID string) *oidc.Error {
+	s.maybeCleanupRuntime(ctx)
 	// Прямой refresh-токен или наш tokenID "refresh:<hex>".
 	if strings.HasPrefix(tokenOrTokenID, "refresh:") {
 		h := strings.TrimPrefix(tokenOrTokenID, "refresh:")
 		meta := s.getRefreshMeta(ctx, h)
 		if meta != nil {
-			if clientID != "" && meta.clientID != clientID {
+			if meta.clientID != "" && clientID != "" && meta.clientID != clientID {
 				return oidc.ErrInvalidClient().WithDescription("token was not issued for this client")
 			}
 			if err := s.revokeRefreshMetaToken(ctx, h, meta); err != nil {
@@ -1097,6 +1125,9 @@ func (s *Storage) RevokeToken(ctx context.Context, tokenOrTokenID string, userID
 		return nil
 	}
 	if meta := s.getRefreshMeta(ctx, tokenHashHex(tokenOrTokenID)); meta != nil {
+		if meta.clientID != "" && clientID != "" && meta.clientID != clientID {
+			return oidc.ErrInvalidClient().WithDescription("token was not issued for this client")
+		}
 		if err := s.revokeRefreshMetaToken(ctx, tokenHashHex(tokenOrTokenID), meta); err != nil {
 			return oidc.ErrServerError().WithParent(err)
 		}
@@ -1107,16 +1138,8 @@ func (s *Storage) RevokeToken(ctx context.Context, tokenOrTokenID string, userID
 	return nil
 }
 
-// revokeRefreshMetaToken гасит токен: сырым токеном, если он ещё в памяти,
-// иначе отзывом всей семьи (персистентный путь после рестарта).
+// revokeRefreshMetaToken гасит токен отзывом семьи и чистит мету (память+БД).
 func (s *Storage) revokeRefreshMetaToken(ctx context.Context, h string, meta *refreshMeta) error {
-	if meta.rawToken != "" {
-		if err := s.cfg.cfg.Refresh.RevokeRefreshToken(ctx, meta.rawToken); err != nil {
-			return fmt.Errorf("oidc: revoke refresh token: %w", err)
-		}
-		s.deleteRefreshMeta(ctx, h)
-		return nil
-	}
 	if meta.familyID != "" {
 		if err := s.revokeFamily(ctx, meta.familyID); err != nil {
 			return err

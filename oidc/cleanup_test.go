@@ -110,3 +110,115 @@ func TestCreateAuthRequestTriggersCleanupOnce(t *testing.T) {
 
 // Compile-time: fakeStore остаётся валидным OIDCRuntimeStore для counter'а.
 var _ store.OIDCRuntimeStore = (*cleanupCounter)(nil)
+
+type allCleanersCounter struct {
+	*fakeStore
+	mu             sync.Mutex
+	runtimeCalls   int
+	refreshCalls   int
+	ephemeralCalls int
+	emailCalls     int
+}
+
+func (a *allCleanersCounter) CleanupRuntimeStates(context.Context) error {
+	a.mu.Lock()
+	a.runtimeCalls++
+	a.mu.Unlock()
+	return nil
+}
+
+func (a *allCleanersCounter) CleanupExpiredEmailTokens(context.Context) error {
+	a.mu.Lock()
+	a.emailCalls++
+	a.mu.Unlock()
+	return nil
+}
+
+type refreshCleanerStub struct {
+	*allCleanersCounter
+}
+
+func (r *refreshCleanerStub) CleanupExpired(context.Context) error {
+	r.mu.Lock()
+	r.refreshCalls++
+	r.mu.Unlock()
+	return nil
+}
+
+type ephemeralCleanerStub struct {
+	*allCleanersCounter
+}
+
+func (e *ephemeralCleanerStub) CleanupExpired(context.Context) error {
+	e.mu.Lock()
+	e.ephemeralCalls++
+	e.mu.Unlock()
+	return nil
+}
+
+func TestMaybeCleanupInvokesAllCleanersAndTriggers(t *testing.T) {
+	base := time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)
+	now := base
+	fake := newFakeStore()
+	c := &allCleanersCounter{fakeStore: fake}
+	ref := &refreshCleanerStub{allCleanersCounter: c}
+	eph := &ephemeralCleanerStub{allCleanersCounter: c}
+	s := newStorage(normalizedConfig{
+		cfg: Config{
+			Users:     c,
+			Runtime:   c,
+			Refresh:   ref,
+			Ephemeral: eph,
+		},
+		now:        func() time.Time { return now },
+		authReqTTL: 10 * time.Minute,
+		accessTTL:  15 * time.Minute,
+		audience:   "test-aud",
+	})
+	ctx := context.Background()
+
+	// 1. CreateAccessToken триггерит чистку всех четырёх таблиц.
+	if _, _, err := s.CreateAccessToken(ctx, &authRequestState{id: "r1", subject: "sub-1"}); err != nil {
+		t.Fatalf("CreateAccessToken: %v", err)
+	}
+	c.mu.Lock()
+	if c.runtimeCalls != 1 || c.refreshCalls != 1 || c.ephemeralCalls != 1 || c.emailCalls != 1 {
+		t.Fatalf("after CreateAccessToken: runtime=%d refresh=%d ephemeral=%d email=%d, want all 1",
+			c.runtimeCalls, c.refreshCalls, c.ephemeralCalls, c.emailCalls)
+	}
+	c.mu.Unlock()
+
+	// 2. TerminateSession сразу после — затроттлено.
+	if err := s.TerminateSession(ctx, "missing-sub", "c1"); err != nil {
+		t.Fatalf("TerminateSession: %v", err)
+	}
+	c.mu.Lock()
+	if c.runtimeCalls != 1 {
+		t.Fatalf("TerminateSession bypassed throttle: runtime=%d", c.runtimeCalls)
+	}
+	c.mu.Unlock()
+
+	// После истечения интервала TerminateSession триггерит чистку.
+	now = now.Add(runtimeCleanupInterval)
+	if err := s.TerminateSession(ctx, "missing-sub", "c1"); err != nil {
+		t.Fatalf("TerminateSession 2: %v", err)
+	}
+	c.mu.Lock()
+	if c.runtimeCalls != 2 || c.refreshCalls != 2 || c.ephemeralCalls != 2 || c.emailCalls != 2 {
+		t.Fatalf("after TerminateSession: runtime=%d refresh=%d ephemeral=%d email=%d, want all 2",
+			c.runtimeCalls, c.refreshCalls, c.ephemeralCalls, c.emailCalls)
+	}
+	c.mu.Unlock()
+
+	// 3. RevokeToken после истечения интервала триггерит чистку.
+	now = now.Add(runtimeCleanupInterval)
+	if err := s.RevokeToken(ctx, "unknown-jti", "", ""); err != nil {
+		t.Fatalf("RevokeToken: %v", err)
+	}
+	c.mu.Lock()
+	if c.runtimeCalls != 3 || c.refreshCalls != 3 || c.ephemeralCalls != 3 || c.emailCalls != 3 {
+		t.Fatalf("after RevokeToken: runtime=%d refresh=%d ephemeral=%d email=%d, want all 3",
+			c.runtimeCalls, c.refreshCalls, c.ephemeralCalls, c.emailCalls)
+	}
+	c.mu.Unlock()
+}

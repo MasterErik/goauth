@@ -600,6 +600,8 @@ func TestAuthorizeTokenFlow(t *testing.T) {
 
 func TestCodeReuseRevokesFamily(t *testing.T) {
 	env := setupEnv(t, 0)
+	env.cfg.AuthCodeGrace = time.Nanosecond
+	env = env.restart(t)
 	rid, resp := env.authorize(t, defaultScopes, s256(testVerifier), "S256")
 	if rid == "" {
 		t.Fatalf("authorize status %d", resp.StatusCode)
@@ -908,6 +910,7 @@ func TestConfigValidation(t *testing.T) {
 		"nil users":         func(c *Config) { c.Users = nil },
 		"nil keyring":       func(c *Config) { c.Keyring = nil },
 		"weak key":          func(c *Config) { c.SigningKeyBits = 1024 },
+		"auth code grace":   func(c *Config) { c.AuthCodeGrace = -time.Second },
 	}
 	for name, mutate := range cases {
 		cfg := base()
@@ -990,6 +993,8 @@ func TestRestartRefreshGrantSurvives(t *testing.T) {
 // повторное предъявление кода отзывает выданную семью.
 func TestRestartCodeExchangeAndReuseRevokesFamily(t *testing.T) {
 	env := setupEnv(t, 0)
+	env.cfg.AuthCodeGrace = time.Nanosecond
+	env = env.restart(t)
 	rid, resp := env.authorize(t, defaultScopes, s256(testVerifier), "S256")
 	if resp.StatusCode != http.StatusFound || rid == "" {
 		t.Fatalf("authorize status %d", resp.StatusCode)
@@ -1047,5 +1052,183 @@ func TestUserinfoEmailOnlyWithScope(t *testing.T) {
 	}
 	if _, ok := ui["email_verified"]; ok {
 		t.Errorf("userinfo email_verified present without email scope: %v", ui["email_verified"])
+	}
+}
+
+func TestAuthCodeGraceWindowAndConcurrentSubmit(t *testing.T) {
+	t.Run("within-grace-no-revoke-after-grace-revokes", func(t *testing.T) {
+		env := setupEnv(t, 0)
+		var mu sync.Mutex
+		now := time.Now()
+		env.cfg.Now = func() time.Time {
+			mu.Lock()
+			defer mu.Unlock()
+			return now
+		}
+		env.cfg.AuthCodeGrace = 10 * time.Second
+		env = env.restart(t)
+
+		rid, resp := env.authorize(t, defaultScopes, s256(testVerifier), "S256")
+		if rid == "" {
+			t.Fatalf("authorize status %d", resp.StatusCode)
+		}
+		env.login(t, rid)
+		code := env.callbackCode(t, rid)
+
+		status, tr := env.exchangeCode(t, code, testVerifier)
+		if status != http.StatusOK || tr.RefreshToken == "" {
+			t.Fatalf("first exchange: %d %+v", status, tr)
+		}
+		family := env.fake.familyOf(tr.RefreshToken)
+
+		// Повторный submit в пределах grace-окна (5s < 10s): ошибка invalid_grant,
+		// но семья НЕ отзывается.
+		mu.Lock()
+		now = now.Add(5 * time.Second)
+		mu.Unlock()
+		status2, tr2 := env.exchangeCode(t, code, testVerifier)
+		if status2 == http.StatusOK || tr2.Error != "invalid_grant" {
+			t.Fatalf("second exchange within grace: status=%d err=%q, want invalid_grant", status2, tr2.Error)
+		}
+		if env.fake.familyAllRevoked(family) {
+			t.Fatalf("family %q was revoked within auth code grace window", family)
+		}
+
+		// Повторный submit ПОСЛЕ grace-окна (11s >= 10s): ошибка invalid_grant
+		// И семья отзывается.
+		mu.Lock()
+		now = now.Add(6 * time.Second)
+		mu.Unlock()
+		status3, tr3 := env.exchangeCode(t, code, testVerifier)
+		if status3 == http.StatusOK || tr3.Error != "invalid_grant" {
+			t.Fatalf("third exchange after grace: status=%d err=%q, want invalid_grant", status3, tr3.Error)
+		}
+		if !env.fake.familyAllRevoked(family) {
+			t.Fatalf("family %q was NOT revoked after auth code grace window", family)
+		}
+	})
+
+	t.Run("concurrent-submit-within-grace", func(t *testing.T) {
+		env := setupEnv(t, 0)
+		rid, resp := env.authorize(t, defaultScopes, s256(testVerifier), "S256")
+		if rid == "" {
+			t.Fatalf("authorize status %d", resp.StatusCode)
+		}
+		env.login(t, rid)
+		code := env.callbackCode(t, rid)
+
+		const n = 8
+		statuses := make([]int, n)
+		tokens := make([]tokenResponse, n)
+		var wg sync.WaitGroup
+		for i := 0; i < n; i++ {
+			wg.Add(1)
+			go func(i int) {
+				defer wg.Done()
+				statuses[i], tokens[i] = env.exchangeCode(t, code, testVerifier)
+			}(i)
+		}
+		wg.Wait()
+
+		okCount := 0
+		var winnerRefresh string
+		for i := 0; i < n; i++ {
+			if statuses[i] == http.StatusOK {
+				okCount++
+				winnerRefresh = tokens[i].RefreshToken
+			} else if tokens[i].Error != "invalid_grant" {
+				t.Errorf("loser %d error=%q, want invalid_grant", i, tokens[i].Error)
+			}
+		}
+		if okCount != 1 {
+			t.Fatalf("concurrent exchange winners=%d, want 1", okCount)
+		}
+		status, tr := env.refreshGrant(t, winnerRefresh)
+		if status != http.StatusOK || tr.RefreshToken == "" {
+			t.Fatalf("winner refresh after concurrent double-submit failed: %d %+v", status, tr)
+		}
+	})
+}
+
+func TestSigningKeyRotationAndOverlap(t *testing.T) {
+	fake := newFakeStore()
+	kr := testKeyring(t)
+	now := time.Now().Add(-65 * time.Minute)
+	storage, err := NewStorage(Config{
+		Issuer:         testIssuer,
+		Users:          fake,
+		Clients:        fake,
+		Keys:           fake,
+		Ephemeral:      fake,
+		Refresh:        fake,
+		Keyring:        kr,
+		SigningKeyTTL:  2 * time.Hour,
+		AccessTokenTTL: 15 * time.Minute,
+		IDTokenTTL:     15 * time.Minute,
+		Now:            func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatalf("NewStorage: %v", err)
+	}
+	ctx := context.Background()
+	if err := storage.EnsureSigningKey(ctx); err != nil {
+		t.Fatalf("EnsureSigningKey: %v", err)
+	}
+	k1, err := storage.SigningKey(ctx)
+	if err != nil {
+		t.Fatalf("SigningKey 1: %v", err)
+	}
+	// Через 30 минут (остаётся 1h30m > overlap 1h) — ротации нет.
+	now = now.Add(30 * time.Minute)
+	k1Again, err := storage.SigningKey(ctx)
+	if err != nil {
+		t.Fatalf("SigningKey 1 again: %v", err)
+	}
+	if k1Again.ID() != k1.ID() {
+		t.Fatalf("rotated too early: got %q, want %q", k1Again.ID(), k1.ID())
+	}
+
+	// Через ещё 31 минуту (остаётся 59m <= overlap 1h) — ротация active -> retired.
+	now = now.Add(31 * time.Minute)
+	k2, err := storage.SigningKey(ctx)
+	if err != nil {
+		t.Fatalf("SigningKey 2: %v", err)
+	}
+	if k2.ID() == k1.ID() {
+		t.Fatal("expected new signing key after entering overlap window")
+	}
+	if got := fake.keyCreateCount(); got != 2 {
+		t.Fatalf("keyCreateCount=%d, want 2", got)
+	}
+
+	// KeySet (JWKS) должен содержать оба ключа: retired k1 и active k2.
+	keySet, err := storage.KeySet(ctx)
+	if err != nil {
+		t.Fatalf("KeySet: %v", err)
+	}
+	if len(keySet) != 2 {
+		t.Fatalf("KeySet len=%d, want 2 (retired + active)", len(keySet))
+	}
+}
+
+func TestRevokeTokenRawRefreshClientCheck(t *testing.T) {
+	env := setupEnv(t, 0)
+	env.fake.mu.Lock()
+	env.fake.clients["other-client"] = store.Client{
+		ClientID:     "other-client",
+		RedirectURIs: []string{testRedirect},
+	}
+	env.fake.mu.Unlock()
+
+	tr := env.fullFlow(t, defaultScopes)
+	ctx := context.Background()
+
+	// Попытка отзыва чужим clientID — ErrInvalidClient, токен остаётся живым.
+	if err := env.storage.RevokeToken(ctx, tr.RefreshToken, "", "other-client"); err == nil {
+		t.Fatal("expected error revoking token with wrong clientID")
+	}
+	status, _ := env.refreshGrant(t, tr.RefreshToken)
+	if status != http.StatusOK {
+		t.Fatalf("refresh after rejected revoke failed: status %d", status)
 	}
 }

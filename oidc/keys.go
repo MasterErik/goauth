@@ -63,12 +63,27 @@ func (s *Storage) EnsureSigningKey(ctx context.Context) error {
 	return err
 }
 
+func (s *Storage) signingKeyRotationOverlap() time.Duration {
+	overlap := max(s.cfg.accessTTL, s.cfg.idTokenTTL)
+	if overlap < 24*time.Hour {
+		overlap = 24 * time.Hour
+	}
+	if half := s.cfg.keyTTL / 2; overlap > half {
+		overlap = half
+	}
+	return overlap
+}
+
 func (s *Storage) ensureActiveSigningKey(ctx context.Context) (store.SigningKey, error) {
 	key, err := s.cfg.cfg.Keys.ActiveSigningKey(ctx)
 	if err == nil {
-		return key, nil
-	}
-	if !errors.Is(err, store.ErrNoActiveKey) {
+		if key.ExpiresAt.Sub(s.cfg.now()) > s.signingKeyRotationOverlap() {
+			return key, nil
+		}
+		if err := s.cfg.cfg.Keys.RetireSigningKey(ctx, key.KID); err != nil {
+			return store.SigningKey{}, fmt.Errorf("oidc: retire signing key: %w", err)
+		}
+	} else if !errors.Is(err, store.ErrNoActiveKey) {
 		return store.SigningKey{}, fmt.Errorf("oidc: active signing key: %w", err)
 	}
 	candidate, err := s.generateSigningKeyCandidate()

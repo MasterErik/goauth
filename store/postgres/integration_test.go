@@ -1089,3 +1089,247 @@ func TestSessionTouchAndRevoke(t *testing.T) {
 		t.Fatalf("revoke twice: %v", err)
 	}
 }
+
+// --- mapErr: UNIQUE sub, CHECK TTL, FK violation -----------------------------
+
+func TestMapErrConstraints(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("unique_sub", func(t *testing.T) {
+		const dupSub = "dup-sub-maperr-001"
+		if _, err := testDB.CreateUser(ctx, store.NewUser{
+			Sub:             dupSub,
+			EmailNormalized: uniqueEmail("dupsub1"),
+			PasswordHash:    "$argon2id$phc$stub",
+		}); err != nil {
+			t.Fatalf("create first user: %v", err)
+		}
+		_, err := testDB.CreateUser(ctx, store.NewUser{
+			Sub:             dupSub,
+			EmailNormalized: uniqueEmail("dupsub2"),
+			PasswordHash:    "$argon2id$phc$stub",
+		})
+		if !errors.Is(err, store.ErrConflict) {
+			t.Fatalf("duplicate sub: got %v, want ErrConflict", err)
+		}
+		if errors.Is(err, store.ErrEmailExists) {
+			t.Fatalf("duplicate sub must not map to ErrEmailExists: %v", err)
+		}
+	})
+
+	t.Run("check_ttl", func(t *testing.T) {
+		u := mustCreateUser(t, uniqueEmail("checkttl"))
+		now := time.Now()
+		_, err := testDB.CreateSession(ctx, store.NewSession{
+			TokenHash: store.HashToken("bad-ttl-sess-" + u.Sub),
+			Sub:       u.Sub,
+			AuthTime:  now,
+			ExpiresAt: now.Add(-time.Minute),
+		})
+		if !errors.Is(err, store.ErrInvalidInput) {
+			t.Fatalf("session negative TTL: got %v, want ErrInvalidInput", err)
+		}
+
+		if _, _, err := testDB.CreateRefreshFamily(ctx, u.ID, 0); !errors.Is(err, store.ErrInvalidInput) {
+			t.Fatalf("refresh zero TTL: got %v, want ErrInvalidInput", err)
+		}
+	})
+
+	t.Run("foreign_key", func(t *testing.T) {
+		if _, err := testDB.Issue(ctx, 999999999, store.KindConfirmEmail); !errors.Is(err, store.ErrConflict) {
+			t.Fatalf("email token missing user_id: got %v, want ErrConflict", err)
+		}
+		now := time.Now()
+		_, err := testDB.CreateSession(ctx, store.NewSession{
+			TokenHash: store.HashToken("fk-sess-missing-sub"),
+			Sub:       "non-existent-sub-fk",
+			AuthTime:  now,
+			ExpiresAt: now.Add(time.Hour),
+		})
+		if !errors.Is(err, store.ErrConflict) {
+			t.Fatalf("session missing sub: got %v, want ErrConflict", err)
+		}
+	})
+}
+
+// --- Откат транзакций: SetBackupCodeHashes и ResetPassword -------------------
+
+func TestTxRollbackResetPasswordAndBackupCodes(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("set_backup_codes_duplicate_hash_rollback", func(t *testing.T) {
+		u := mustCreateUser(t, uniqueEmail("tx-backup"))
+		origHash := store.HashToken("orig-backup-" + u.Sub)
+		if err := testDB.SetBackupCodeHashes(ctx, u.ID, [][]byte{origHash}); err != nil {
+			t.Fatalf("seed backup code: %v", err)
+		}
+		dupHash := store.HashToken("dup-backup-" + u.Sub)
+		err := testDB.SetBackupCodeHashes(ctx, u.ID, [][]byte{dupHash, dupHash})
+		if !errors.Is(err, store.ErrConflict) {
+			t.Fatalf("duplicate backup hash: got %v, want ErrConflict", err)
+		}
+		// Шаг удаления в начале транзакции должен быть откатан: origHash сохранился.
+		if err := testDB.ConsumeBackupCode(ctx, u.ID, origHash); err != nil {
+			t.Fatalf("original backup code after rollback: %v", err)
+		}
+	})
+
+	t.Run("reset_password_mid_tx_rollback", func(t *testing.T) {
+		u := mustCreateUser(t, uniqueEmail("tx-reset-rb"))
+		tok, err := testDB.Issue(ctx, u.ID, store.KindPasswordReset)
+		if err != nil {
+			t.Fatalf("issue reset token: %v", err)
+		}
+		// Имитируем конкурентный soft-delete без отзыва email-токена:
+		// Consume в транзакции проходит, UpdatePasswordHash видит 0 строк -> откат.
+		if _, err := testDB.pool.Exec(ctx,
+			`UPDATE auth.users SET deleted_at = now() WHERE id = $1`, u.ID); err != nil {
+			t.Fatalf("soft-delete user directly: %v", err)
+		}
+		if _, err := testDB.ResetPassword(ctx, tok, "$argon2id$new-hash"); !errors.Is(err, store.ErrNotFound) {
+			t.Fatalf("reset password on deleted user: got %v, want ErrNotFound", err)
+		}
+		var usedCount int
+		if err := testDB.pool.QueryRow(ctx,
+			`SELECT count(*) FROM auth.email_tokens WHERE token_hash = $1 AND used_at IS NULL`,
+			store.HashToken(tok)).Scan(&usedCount); err != nil {
+			t.Fatalf("query token state: %v", err)
+		}
+		if usedCount != 1 {
+			t.Fatalf("reset token must remain unconsumed after tx rollback, unconsumed count = %d", usedCount)
+		}
+	})
+
+	t.Run("reset_password_commit", func(t *testing.T) {
+		u := mustCreateUser(t, uniqueEmail("tx-reset-ok"))
+		sessHash := store.HashToken("sess-reset-" + u.Sub)
+		if _, err := testDB.CreateSession(ctx, store.NewSession{
+			TokenHash: sessHash, Sub: u.Sub,
+			AuthTime: time.Now(), ExpiresAt: time.Now().Add(time.Hour),
+		}); err != nil {
+			t.Fatalf("create session: %v", err)
+		}
+		_, refTok, err := testDB.CreateRefreshFamily(ctx, u.ID, time.Hour)
+		if err != nil {
+			t.Fatalf("create refresh family: %v", err)
+		}
+		tok, err := testDB.Issue(ctx, u.ID, store.KindPasswordReset)
+		if err != nil {
+			t.Fatalf("issue reset token: %v", err)
+		}
+		gotID, err := testDB.ResetPassword(ctx, tok, "$argon2id$updated")
+		if err != nil {
+			t.Fatalf("reset password: %v", err)
+		}
+		if gotID != u.ID {
+			t.Fatalf("reset user id = %d, want %d", gotID, u.ID)
+		}
+		gotUser, err := testDB.UserByID(ctx, u.ID)
+		if err != nil {
+			t.Fatalf("user by id: %v", err)
+		}
+		if !gotUser.EmailVerified || gotUser.PasswordHash == nil || *gotUser.PasswordHash != "$argon2id$updated" {
+			t.Fatalf("user state not updated: verified=%v hash=%v", gotUser.EmailVerified, gotUser.PasswordHash)
+		}
+		if _, err := testDB.SessionByTokenHash(ctx, sessHash); !errors.Is(err, store.ErrNotFound) {
+			t.Fatalf("session after reset: got %v, want ErrNotFound", err)
+		}
+		if _, _, err := testDB.RotateRefreshToken(ctx, refTok, time.Hour, 10*time.Second); !errors.Is(err, store.ErrTokenReuse) {
+			t.Fatalf("refresh after reset: got %v, want ErrTokenReuse", err)
+		}
+	})
+}
+
+// --- Просроченный active signing key: EnsureActiveSigningKey и RetireSigningKey
+
+func TestEnsureActiveSigningKeyRetiresExpired(t *testing.T) {
+	ctx := context.Background()
+	if _, err := testDB.pool.Exec(ctx, `DELETE FROM auth.signing_keys`); err != nil {
+		t.Fatalf("clean keys: %v", err)
+	}
+	const expiredKID = "expired-active-key-001"
+	if _, err := testDB.pool.Exec(ctx, `
+		INSERT INTO auth.signing_keys (kid, alg, status, not_before, expires_at, public_key, private_key_enc)
+		VALUES ($1, 'RS256', 'active', now() - interval '2 hours', now() - interval '1 hour', 'pub-old', $2)`,
+		expiredKID, []byte{1, 2, 3}); err != nil {
+		t.Fatalf("insert expired active key: %v", err)
+	}
+
+	cand := store.NewSigningKey{
+		KID:           fmt.Sprintf("fresh-active-%d", time.Now().UnixNano()),
+		Alg:           "RS256",
+		NotBefore:     time.Now().Add(-time.Minute),
+		ExpiresAt:     time.Now().Add(time.Hour),
+		PublicKey:     "pub-new",
+		PrivateKeyEnc: []byte{4, 5, 6},
+	}
+	got, err := testDB.EnsureActiveSigningKey(ctx, cand)
+	if err != nil {
+		t.Fatalf("ensure active signing key: %v", err)
+	}
+	if got.KID != cand.KID || got.Status != "active" {
+		t.Fatalf("got key = (%q, %q), want (%q, active)", got.KID, got.Status, cand.KID)
+	}
+
+	var oldStatus string
+	if err := testDB.pool.QueryRow(ctx,
+		`SELECT status FROM auth.signing_keys WHERE kid = $1`, expiredKID).Scan(&oldStatus); err != nil {
+		t.Fatalf("query old key status: %v", err)
+	}
+	if oldStatus != "retired" {
+		t.Fatalf("expired key status = %q, want retired", oldStatus)
+	}
+
+	active, err := testDB.ActiveSigningKey(ctx)
+	if err != nil || active.KID != cand.KID {
+		t.Fatalf("active signing key = (%q, %v), want (%q, nil)", active.KID, err, cand.KID)
+	}
+
+	if err := testDB.RetireSigningKey(ctx, cand.KID); err != nil {
+		t.Fatalf("retire signing key: %v", err)
+	}
+	if _, err := testDB.ActiveSigningKey(ctx); !errors.Is(err, store.ErrNoActiveKey) {
+		t.Fatalf("active key after retire: got %v, want ErrNoActiveKey", err)
+	}
+}
+
+// --- Ленивая чистка истёкших email_tokens ------------------------------------
+
+func TestCleanupExpiredEmailTokens(t *testing.T) {
+	ctx := context.Background()
+	u := mustCreateUser(t, uniqueEmail("cleanup-email-tok"))
+	expTok, err := testDB.Issue(ctx, u.ID, store.KindConfirmEmail)
+	if err != nil {
+		t.Fatalf("issue expired token: %v", err)
+	}
+	liveTok, err := testDB.Issue(ctx, u.ID, store.KindPasswordReset)
+	if err != nil {
+		t.Fatalf("issue live token: %v", err)
+	}
+	if _, err := testDB.pool.Exec(ctx,
+		`UPDATE auth.email_tokens SET expires_at = now() - interval '1 second', created_at = now() - interval '1 hour' WHERE token_hash = $1`,
+		store.HashToken(expTok)); err != nil {
+		t.Fatalf("expire email token: %v", err)
+	}
+
+	if err := testDB.CleanupExpiredEmailTokens(ctx); err != nil {
+		t.Fatalf("cleanup expired email tokens: %v", err)
+	}
+	var n int
+	if err := testDB.pool.QueryRow(ctx,
+		`SELECT count(*) FROM auth.email_tokens WHERE token_hash = $1`,
+		store.HashToken(expTok)).Scan(&n); err != nil {
+		t.Fatalf("count expired email token: %v", err)
+	}
+	if n != 0 {
+		t.Errorf("expired email token must be removed, rows = %d", n)
+	}
+	if err := testDB.pool.QueryRow(ctx,
+		`SELECT count(*) FROM auth.email_tokens WHERE token_hash = $1`,
+		store.HashToken(liveTok)).Scan(&n); err != nil {
+		t.Fatalf("count live email token: %v", err)
+	}
+	if n != 1 {
+		t.Errorf("live email token must survive cleanup, rows = %d", n)
+	}
+}
