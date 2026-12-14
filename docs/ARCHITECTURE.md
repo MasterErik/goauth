@@ -1,6 +1,6 @@
 # Архитектура goauth
 
-Статус: этап 6. Единый источник правды по потоку авторизации, провайдерам,
+Статус: пост-аудит (D1b завершён). Единый источник правды по потоку авторизации, провайдерам,
 токенам/сессиям и остановке процесса. Правила БД — `docs/database.md`,
 модель угроз — `docs/SECURITY.md`.
 
@@ -19,13 +19,15 @@ broker/              # AuthService: регистрация, логин, TOTP, re
 oidc/                # OP на zitadel/oidc v3: storage-адаптер поверх store/*,
                      #   login-seam (PasswordLogin/TOTPLogin/FinalizeLogin)
 web/                 # HTTP: страницы, cookie-сессии, headers, rate limits, Mount OP
-db/schema.sql        # схема auth (декларативная, atlas-совместимая)
+db/schema.hcl        # схема auth (декларативная, источник истины;
+                     #   db/schema.sql — сгенерированный артефакт)
 ```
 
 Зависимости — только вниз: `cmd/server → web/broker/oidc → store` →
 `internal/*`. Циклических импортов нет. Публичная поверхность:
 `broker`, `oidc`, `web`, `store`, `store/postgres`; `internal/*` —
-детали реализации.
+детали реализации (типы `internal/*` не утекают в экспортируемые
+сигнатуры публичных пакетов — критерий D1b выполнен).
 
 ## Поток локальной авторизации (password)
 
@@ -79,7 +81,7 @@ restart-семантика — `docs/SECURITY.md` §5.
   `CompleteLoginWithResult` и возвращает браузер в OP-callback
   (`authCallbackRedirect`), а не на `/profile`. Ветка федеративного
   TOTP: challenge в cookie `__Host-`-класса, `request_id` в форме —
-  завершение через `CompleteTOTPLogin` тем же механизмом. Env-конфиг
+  завершение через `CompleteTOTPLoginForRequest` тем же механизмом. Env-конфиг
   провайдеров, bootstrap-политика и сидирование — `docs/INTEGRATION.md`.
 
 ## OIDC OP (zitadel/oidc v3)
@@ -88,7 +90,13 @@ restart-семантика — `docs/SECURITY.md` §5.
 endpoints (`/authorize`, `/oauth/token`, discovery, JWKS, userinfo,
 introspection, revoke, end-session). Runtime-состояние OP
 (pending auth-requests, refresh-мета, tombstones кодов) — таблица
-`auth.oidc_runtime_states` (переживает рестарт). Журнал ревизий Atlas
+`auth.oidc_runtime_states` (переживает рестарт). При рестарте до
+обмена кода на `/oauth/token` auth-request восстанавливается из
+`auth.oauth_codes`, но `amr` фиксируется в `["pwd"]` (двухфакторность
+уже выпущенного кода не восстанавливается, см. `docs/SECURITY.md` §5).
+Повторное предъявление кода в пределах `AuthCodeGrace` (по умолчанию
+10 с) отклоняется без отзыва refresh-семьи (защита от double-submit),
+после `AuthCodeGrace` — отзывает всю семью. Журнал ревизий Atlas
 живёт в отдельной схеме `atlas_schema_revisions` (не часть `auth`,
 не public — учёт в rollback, см. `docs/database.md`). Ключи подписи RS256 —
 `auth.signing_keys`, приватный ключ в AES-GCM конверте; JWKS отдаёт
@@ -107,8 +115,12 @@ sha256(token), auth_time, last_seen_at, expires_at. Idle 12ч
 
 SIGINT/SIGTERM → `signal.NotifyContext` → `http.Server.Shutdown`
 (drain активных запросов, таймаут из конфига) → закрытие pgxpool.
-Собственных фоновых горутин и тикеров нет (чистка expired-токенов —
-ленивая, лимитеры — без тикеров; health-check pgxpool — библиотечный).
+Собственных фоновых горутин и тикеров нет: очистка истёкших записей
+(`email_tokens`, `oauth_codes`, `oauth_ephemeral_states`,
+`oidc_runtime_states`, `refresh_tokens`) выполняется лениво
+(`oidc.Storage.maybeCleanupRuntime` с троттлингом не чаще раза в 10 мин
+и вызовами `CleanupExpired*`), лимитеры — без тикеров; health-check
+pgxpool — библиотечный.
 
 ## Конфигурация
 

@@ -59,12 +59,14 @@ export OAUTH_GOOGLE_TRUST_EMAIL_FOR_LINKING=true
 
 Двухшаговая процедура через `scripts/seed-sso.sql` (psql-скрипт):
 
-1. Экспорт источников в CSV через `\copy ... TO STDOUT` (backslash-copy)
-   и загрузка во временную staging-таблицу.
-2. Вставка в `auth.federated_identities` одной транзакцией с
-   идемпотентностью: `ON CONFLICT (sub) DO NOTHING` и
-   `ON CONFLICT (provider, subject) DO NOTHING`; provider берётся из
-   psql-переменной (`:provider`), `password_hash` — `NULL`.
+1. Экспорт из БД-источника в локальный CSV `sso_user.csv` через `\copy`
+   (`(SELECT sub, email_normalized FROM auth.users WHERE deleted_at IS NULL AND sub IS NOT NULL) TO 'sso_user.csv' WITH (FORMAT csv)`)
+   и загрузка во временную таблицу `TEMP TABLE sso_user (subject text, email text)`.
+2. Вставка одной транзакцией в `auth.users` (`sub = subject`,
+   `email_verified = false`, `password_hash = NULL`, `ON CONFLICT (sub) DO NOTHING`)
+   и затем в `auth.federated_identities` (`(user_id, provider, subject)`
+   с `ON CONFLICT (provider, subject) DO NOTHING`; `provider` задаётся
+   psql-переменной `:provider`).
 
 Контроль результата — встречные запросы количества вставленных и
 пропущенных строк (inserted vs skipped) после каждой партии.

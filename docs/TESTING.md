@@ -1,6 +1,6 @@
 # Тестирование goauth
 
-Статус: этап 6. Гейты, интеграционный запуск и честные оговорки.
+Статус: пост-аудит (D1b завершён). Гейты, интеграционный запуск и честные оговорки.
 
 ## Гейты (pre-commit / CI)
 
@@ -47,7 +47,15 @@ go test -count=1 ./...        # все unit-пакеты
   отдают свои 400.
 - `cmd/server`: unit-тесты loadConfig (обязательные переменные,
   дефолты, hex/base64 master-key, невалидные значения, fail-fast).
-- Coverage (`go test -cover ./...`, без тегов, фактически измерено):
+- `store/postgres`: `TestMappersCompile` проверяет компиляцию всех
+  XML-мапперов и резолв 53 statement ID; `TestMapErr` /
+  `TestInstanceConfigUniqueDriver` покрывают маппинг ошибок PostgreSQL.
+- Пост-аудит unit-покрытие: `oidc/cleanup_test.go` (троттлинг ленивой
+  очистки `maybeCleanupRuntime`), `oidc/oidc_test.go` (`TestAuthCodeGraceWindowAndConcurrentSubmit`,
+  `TestRevokeTokenRawRefreshClientCheck`, валидация `EnvelopeKeyring`),
+  `broker/oauth2_test.go` (JWKS RSA >= 2048 бит, `azp` при multi-`aud`,
+  `iss` при `OIDC=true`, `HTTPClient`).
+- Базовый замер coverage (`go test -cover ./...`, без тегов, этап 6):
   `internal/crypto` 96.2%, `internal/totp` 95.8%, `internal/ratelimit`
   82.2%, `broker` 76.7%, `oidc` 68.5%, `web` 64.6%, `cmd/server` 50.6%;
   `store` — 0.0% (только интерфейсы/модели), `store/postgres` — 3.1%
@@ -79,19 +87,23 @@ GOAUTH_TEST_BROKER_DATABASE_URL='postgres://user@127.0.0.1:5432/goauth_test?sslm
   ломает друг друга.
 - Схема накатывается из `db/schema.sql` при старте каждого пакета.
 - Включают рестарт-тесты OIDC (персистентность runtime-состояния:
-  pending auth-request, refresh-мета, tombstone кода).
+  pending auth-request, refresh-мета, tombstone кода), а также тесты
+  `store/postgres/integration_test.go` (`TestTxRollbackResetPasswordAndBackupCodes`,
+  `TestEnsureActiveSigningKeyRetiresExpired`, `TestCleanupExpiredEmailTokens`,
+  `TestMapErrConstraints`) и `broker/integration_test.go`.
 - Throwaway-стенд: `initdb` scratch-кластера (trust, случайный порт),
   БД `goauth_test`, после прогона кластер останавливается и удаляется;
   пароли/DSN в файлы не пишутся.
 
 ## E2E (тег `e2e`)
 
-`cmd/server/e2e_test.go` (`//go:build e2e`, TestE2EFullFlow) поднимает
-полный стек: реальный PostgreSQL + broker + zitadel OP + web на
-эфемерном https-листенере — и проверяет end-to-end: login → token →
+`cmd/server/e2e_test.go` и `cmd/server/e2e_fidelity_test.go` (`//go:build e2e`)
+поднимают полный стек: реальный PostgreSQL + broker + zitadel OP + web на
+эфемерном https-листенере — и проверяют end-to-end: login → token →
 refresh → logout, `typ=JWT` access-токена, `no-store` на `/oauth/token`,
 `iss`/`aud` из конфига, непрозрачный `sub`, не совпадающий с числовым
-`users.id`. Нужен DSN:
+`users.id`, а также upstream UserInfo/plain OAuth2, ротацию JWKS,
+`access_denied` и рестарт OP при pending TOTP. Нужен DSN:
 
 ```bash
 GOAUTH_E2E_DATABASE_URL='postgres://user@127.0.0.1:5432/goauth_test?sslmode=disable' \

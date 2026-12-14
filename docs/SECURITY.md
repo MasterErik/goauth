@@ -1,6 +1,6 @@
 # goauth — модель угроз и политика безопасности
 
-Статус: этап 6. Документ отражает фактическое состояние кода; при
+Статус: пост-аудит (D1b завершён). Документ отражает фактическое состояние кода; при
 добавлении новой поверхности (endpoint, провайдер, способ входа) раздел
 обновляется до мержа.
 
@@ -41,9 +41,13 @@ SameSite=Lax, Path=/, без Domain); id сессии ротируется пр�
 
 ### Code reuse / refresh reuse
 Auth-коды: hash в `auth.oauth_codes`, TTL ≤ 60с, одноразовое погашение
-атомарным `DELETE ... RETURNING`; повторное использование кода отзывает
-refresh-семью. Refresh: в БД только hash; ротация с grace 10с; повторное
-использование после grace = отзыв всей семьи. Подмена/перебор
+атомарным `DELETE ... RETURNING`. Для защиты от случайного double-submit
+клиента предусмотрено короткое grace-окно (`oidc.Config.AuthCodeGrace`,
+по умолчанию 10с): повторное предъявление уже погашенного кода в пределах
+`AuthCodeGrace` отклоняется без отзыва выданной refresh-семьи; повторное
+использование кода после истечения `AuthCodeGrace` трактуется как reuse
+и отзывает всю refresh-семью. Refresh: в БД только hash; ротация с grace
+10с; повторное использование после grace = отзыв всей семьи. Подмена/перебор
 невозможны офлайн (256-бит энтропия).
 
 ### Credential stuffing / перебор
@@ -93,11 +97,20 @@ Rate limiting (см. ниже), dummy-verify при отсутствии пол�
 
 - `/login`, `/login/2fa`, `/register`, `/password-reset*` — 5/мин по IP
   (IPv6 агрегируется в /64) и 5/мин по аккаунт/email (нормализация
-  регистра/пробелов). X-Forwarded-For учитывается только от доверенных
-  прокси из конфига (TRUSTED_PROXIES).
+  регистра/пробелов). Политика `X-Forwarded-For` (edge-overwrite /
+  rightmost untrusted hop): заголовок учитывается только если `RemoteAddr`
+  принадлежит доверенным прокси из конфига (`TRUSTED_PROXIES`); цепочка
+  просматривается справа налево и берётся крайний правый валидный IP, не
+  входящий в `TRUSTED_PROXIES` (защита от спуфинга левого края
+  заголовка; если все хопы доверенные — крайний левый валидный IP).
 - `/oauth/token` — высокая квота по client_id (600/мин, burst 100), не
   по IP: клиенты — машины. Чужой токен чужому client_id не выдаётся
-  (introspection/revoke сверяют владельца).
+  (`introspection` и `RevokeToken` сверяют владельца `client_id` как для
+  `refresh:<hex>`, так и для сырого refresh-токена; при несовпадении
+  возвращается `invalid_client`). При отзыве refresh-токена отзывается
+  его семья и очищается мета (память + БД); для access JWT (stateless)
+  удаляется только мета `jti` (сам JWT истекает по `ACCESS_TTL` ≤15 мин);
+  неизвестный токен по RFC 7009 даёт успех.
 - Лимитеры in-memory, однопроцессные: масштабирование горизонтальное
   требует внешнего хранилища лимитов (известное ограничение, см. README).
 
@@ -153,7 +166,7 @@ rsc.io/qr (BSD-Go, не MIT, ~52 КиБ), tuotoo/qrcode (~3 МиБ) — ни о�
 
 - Plain-OAuth2 (без OIDC): идентичность берётся ИСКЛЮЧИТЕЛЬНО из userinfo
   (`fetchUserInfo`: subject, email, email_verified) — id_token нет, проверять
-  нечего (`broker/oauth2.go`, ветка `else` в `fetchUpstreamClaims`).
+  нечего (`broker/oauth2.go`, ветка `else` в `upstreamIdentity`).
 - OIDC: email берётся из id_token; если в id_token email ПУСТОЙ —
   выполняется fallback в userinfo (subject сверяется, email и его
   `email_verified` дозаполняются из userinfo). Fallback только при пустом
@@ -207,20 +220,19 @@ Begin/Complete (без тикеров).
 
 | Инвариант | Реализация (path:line) | Тест (name) |
 |---|---|---|
-| PHC argon2id + канальный семафор параллельных хэширований | `internal/crypto/password.go:122` (acquire), `:154` (Hash) | `internal/crypto/password_test.go`: TestPasswordSemaphoreLimit, TestPasswordSemaphoreContextCancel; PHC — TestPasswordRoundtrip, TestParsePasswordHashInvalid |
-| Конверт AES-256-GCM + HKDF-субключи по назначению | `internal/crypto/envelope.go:122` (DeriveKey), `:55` (NewRowAAD), `:64` (NewPurposeAAD) | `internal/crypto/password_test.go`: TestHKDFPurposeSeparation, TestEnvelopeAADSubstitutionFails, TestEnvelopeRoundtripAndKeyIDRotation |
-| Строгая линковка без Facebook | `broker/oauth2.go:539` (trustedForLinking) — нормализация `strings.ToLower(strings.TrimSpace(providerID))`: старое регистро-зависимое сравнение пропускало вариант «Facebook»; исправлено в этом прогоне | `broker/oauth2_test.go`: TestTrustedForLinkingFacebookNormalization, TestOAuthFacebookNotTrustedForLinking, TestOAuthPreHijackUnverifiedLocalDenied |
-| Upstream state-cookie (`__Host-goauth-oauth-state`, constant-time до обмена кода) | `broker/oauth2.go:33` (имя), `:276` (constant-time compare) | `broker/oauth2_test.go`: TestOAuthStateCookieCSRFAndTamper; `web/web_test.go`: TestOAuthBeginRedirectsAndSetsStateCookie |
-| Auth-коды / refresh-семьи (hash, TTL, grace, reuse-отзыв) | `store/postgres` (интеграционные) + `oidc/storage.go` | `store/postgres/integration_test.go`: TestAuthCodeConsumeAtomic, TestAuthCodeExpiredConsume, TestRefreshRotationGraceAndReuse, TestRefreshReuseOfRevokedRevokesSiblings, TestRuntimeStateLazyExpiryAndCleanup, TestCleanupAndLazyExpiryBoundaries; `oidc/integration_test.go`: TestPGRestartPendingAuthRequest (рестарт реального OP) |
+| PHC argon2id + канальный семафор параллельных хэширований | `internal/crypto/password.go:128` (acquire), `:161` (Hash) | `internal/crypto/password_test.go`: TestPasswordSemaphoreLimit, TestPasswordSemaphoreContextCancel; PHC — TestPasswordRoundtrip, TestParsePasswordHashInvalid |
+| Конверт AES-256-GCM + HKDF-субключи по назначению | `internal/crypto/envelope.go:121` (DeriveKey), `:54` (NewRowAAD), `:63` (NewPurposeAAD) | `internal/crypto/password_test.go`: TestHKDFPurposeSeparation, TestEnvelopeAADSubstitutionFails, TestEnvelopeRoundtripAndKeyIDRotation |
+| Строгая линковка без Facebook | `broker/oauth2.go:672` (trustedForLinking) — нормализация `strings.ToLower(strings.TrimSpace(providerID))` исключает обход через регистр/пробелы | `broker/oauth2_test.go`: TestTrustedForLinkingFacebookNormalization, TestOAuthFacebookNotTrustedForLinking, TestOAuthPreHijackUnverifiedLocalDenied |
+| Upstream state-cookie (`__Host-goauth-oauth-state`, constant-time до обмена кода) | `broker/oauth2.go:33` (`OAuthStateCookieName`), `:287` (`constantTimeStringEqual`), `:316` (сравнение до `cfg.Exchange` на `:322`) | `broker/oauth2_test.go`: TestOAuthStateCookieCSRFAndTamper; `web/web_test.go`: TestOAuthBeginRedirectsAndSetsStateCookie |
+| Auth-коды / refresh-семьи (hash, TTL, grace, double-submit, reuse-отзыв) | `store/postgres` (интеграционные) + `oidc/storage.go:815` (`AuthRequestByCode`, `authCodeGrace` `:820, :836`), `oidc/oidc.go:86` (`defaultAuthCodeGrace`) | `store/postgres/integration_test.go`: TestAuthCodeConsumeAtomic, TestAuthCodeExpiredConsume, TestRefreshRotationGraceAndReuse, TestRefreshReuseOfRevokedRevokesSiblings, TestRuntimeStateLazyExpiryAndCleanup, TestCleanupAndLazyExpiryBoundaries; `oidc/oidc_test.go`: TestAuthCodeGraceWindowAndConcurrentSubmit; `oidc/integration_test.go`: TestPGRestartPendingAuthRequest |
 | `typ=JWT` вместо RFC 9068 `at+jwt` — известное отклонение zitadel, не «чинится» | `oidc/client.go:75` (AccessTokenType), `oidc/oidc.go:12` | `oidc/oidc_test.go` (TestAuthorizeTokenFlow: assert typ=JWT), e2e `cmd/server/e2e_test.go` (TestE2EFullFlow: end-to-end) |
-| `Cache-Control: no-store` на `/oauth/token`, `/profile`, TOTP-setup | `web/middleware.go:95` (opEndpoints), `:138` (noStore) | `web` unit-тесты (no-store incl. oversized 413) + e2e TestE2EFullFlow |
-| Rate limit `/oauth/token` по client_id (600/мин); пустой/невалидный client_id не обходит лимитер — fallback-бакет `client:unknown|<IP>` | `web/web.go:41`, `web/middleware.go:113-118` | `web/web_ratelimit_token_test.go`: TestTokenRateLimitMissingClientID, TestTokenRateLimitIndependentBuckets, TestTokenRateLimitDistinctClients |
+| `Cache-Control: no-store` на `/oauth/token`, `/profile`, TOTP-setup | `web/middleware.go:100` (opEndpoints), `:149` (noStore) | `web` unit-тесты (no-store incl. oversized 413) + e2e TestE2EFullFlow |
+| Rate limit `/oauth/token` по client_id (600/мин); пустой/невалидный client_id не обходит лимитер — fallback-бакет `client:unknown\|<IP>` | `web/web.go:41`, `web/middleware.go:127-136` | `web/web_ratelimit_token_test.go`: TestTokenRateLimitMissingClientID, TestTokenRateLimitIndependentBuckets, TestTokenRateLimitDistinctClients |
 
 ## 9. Политика раскрытия уязвимостей
 
-- Контакт: **security@goauth.example** (ЗАГЛУШКА — заменить до
-  публикации), PGP-ключ будет опубликован там же (ЗАГЛУШКА — до
-  публикации).
+- Контакт: **erik.ivanov@gmail.com**. PGP-ключ/fingerprint: опционально
+  (TODO до публичного релиза).
 - Подтверждение получения: в течение 3 рабочих дней.
 - Модель: скоординированное раскрытие (coordinated disclosure) —
   публичное раскрытие после выпуска фикса и согласования даты с

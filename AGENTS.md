@@ -45,15 +45,14 @@ db/                # schema.sql + atlas.hcl (без docker-compose: локаль
 - Публичная поверхность минимальна: крипто/TOTP/ratelimit-примитивы живут в `internal/` без semver-обязательств; публично только сценарии (`broker`, `oidc`, `web`, `store`).
 - Зависимости только вниз: `web` → `broker`/`oidc` → интерфейсы `store` → `store/postgres`; `internal/*` не импортируется наружу; без циклических импортов.
 - Один пакет — одна ответственность. Интерфейсы объявляются у потребителя или в driver-free `store/`; pgx/juice импорты в `store/` запрещены.
-- Правило `internal/*`: за пределы модуля internal не утекает — это гарантирует
-  сам Go (импорт `internal/` из другого модуля невозможен). Внутри модуля
-  `broker`/`oidc`/`web` импортируют `internal/*` как shared-implementation.
-  НОВЫЕ internal-типы в публичных сигнатурах (экспортируемые функции/методы
-  `broker`/`oidc`/`web`/`store`) запрещены. Текущие исключения (импорты в
-  non-test коде): `broker` → `internal/crypto`, `internal/totp`;
-  `oidc` → `internal/crypto`; `web` → `internal/ratelimit`. Критерий
-  «интерфейсы потребителя вместо импортов internal» — обязательный перед
-  публикацией v1 (сейчас не применяется, отложен владельцем).
+- Правило `internal/*`: за пределы модуля `internal` не утекает — это
+  гарантирует сам Go (импорт `internal/` из другого модуля невозможен).
+  Внутри модуля `broker`/`oidc`/`web` используют `internal/*` как детали
+  реализации (или через потребительские интерфейсы `EnvelopeKeyring` /
+  `PasswordHasher`). Критерий D1b выполнен: в экспортируемых сигнатурах
+  (`broker`/`oidc`/`web`/`store`) нет типов `internal/*` — внешние
+  потребители подключаются без доступа к `internal/*`. Новые
+  `internal/*`-типы в публичных сигнатурах запрещены.
 
 ## Язык и стиль
 
@@ -99,7 +98,7 @@ db/                # schema.sql + atlas.hcl (без docker-compose: локаль
 
 ## База данных
 
-- Локальная PostgreSQL; все объекты — только в схеме `auth` (`CREATE SCHEMA IF NOT EXISTS auth`); docker-compose не используется.
+- Локальная PostgreSQL; все объекты — только в схеме `auth` (`CREATE SCHEMA "auth";`); docker-compose не используется.
 - У всех таблиц `id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY` (внутренний PK только для join'ов; наружу — `sub`/`client_id`/`kid`).
 - Источник истины по схеме — `db/schema.hcl`; `db/schema.sql` — сгенерированный артефакт (`make db-schema-sql`), вручную не редактируется (существует для интеграционных тестов и `psql -f` на одноразовой базе). Миграции генерируются `atlas migrate diff` против отдельной пустой dev-БД (`--dev-url`), к живой БД — `migrate apply`, применённые не редактируются; `updated_at` выставляется в SQL мапперов, триггеров нет.
 - Диагностика схемы — через `atlas schema inspect` (`make db-inspect`): `atlas migrate diff` не видит ручных изменений в живой БД. Перед коммитом — гейт `make db-verify` (db-inspect + db-schema-diff + db-status). `atlas schema apply` не используется (единственный деструктивный путь).
@@ -120,7 +119,7 @@ db/                # schema.sql + atlas.hcl (без docker-compose: локаль
 - QR-код для TOTP не вендорится: ни одна библиотека не прошла критерии MIT + ≤~25 КБ + без CDN; UI показывает секрет и `otpauth://` URI текстом (fallback). Свой QR-encoder не писать.
 - Клиенты только публичные (`AuthMethodNone`); `client_secret`-аутентификации, implicit/hybrid, device, token-exchange нет; discovery zitadel при этом рекламирует implicit response types — клиентские настройки ограничивают только `code`.
 - Модуль называется `github.com/mastererik/goauth` (нижний регистр обязателен; репозиторий — `MasterErik/goauth`); импорты внутри проекта идут полным путём модуля, относительных импортов в Go нет.
-- Контакт и PGP в политике раскрытия `docs/SECURITY.md` — заглушки TODO до публикации.
+- Контакт в политике раскрытия `docs/SECURITY.md` — `erik.ivanov@gmail.com`; PGP-ключ остаётся TODO/опциональным до публикации.
 
 ## Зависимости и Git
 
