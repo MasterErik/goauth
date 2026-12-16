@@ -5,8 +5,10 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"net/http"
 	"os"
@@ -133,8 +135,11 @@ func run() error {
 	bcfg.RefreshGrace = cfg.RefreshGrace
 	bcfg.TOTPIssuer = cfg.TOTPIssuer
 	bcfg.UpstreamTimeout = cfg.UpstreamTimeout
-	// Upstream OAuth-провайдеры из env: явные URL, без discovery.
-	// Пустой список сохраняет текущее поведение без провайдеров.
+	// Upstream OAuth-провайдеры: при пустом AuthURL или TokenURL у OIDC-провайдера
+	// дотягиваем метаданные из /.well-known/openid-configuration.
+	if err := resolveOIDCDiscovery(context.Background(), &cfg); err != nil {
+		return fmt.Errorf("oidc discovery: %w", err)
+	}
 	var oauthIDs []string
 	if len(cfg.OAuthProviders) > 0 {
 		bcfg.Providers = make(map[string]broker.OAuthProvider, len(cfg.OAuthProviders))
@@ -147,6 +152,7 @@ func run() error {
 				TokenURL:             p.TokenURL,
 				Issuer:               p.Issuer,
 				UserInfoURL:          p.UserInfoURL,
+				EmailsURL:            p.EmailsURL,
 				JWKSURL:              p.JWKSURL,
 				Scopes:               p.Scopes,
 				OIDC:                 p.OIDC,
@@ -237,5 +243,100 @@ func run() error {
 		slog.Error("http drain failed", "err", err)
 	}
 	slog.Info("server stopped")
+	return nil
+}
+
+type oidcDiscoveryDocument struct {
+	Issuer      string `json:"issuer"`
+	AuthURL     string `json:"authorization_endpoint"`
+	TokenURL    string `json:"token_endpoint"`
+	JWKSURL     string `json:"jwks_uri"`
+	UserInfoURL string `json:"userinfo_endpoint"`
+}
+
+// resolveOIDCDiscovery для OIDC-провайдеров с пустым AuthURL или TokenURL
+// запрашивает <ISSUER>/.well-known/openid-configuration (лимит 256 KiB),
+// проверяет doc.Issuer == p.Issuer и валидность http(s) URL, заполняя
+// пустые AuthURL, TokenURL, JWKSURL, UserInfoURL до вызова broker.NewAuthService.
+func resolveOIDCDiscovery(ctx context.Context, cfg *Config) error {
+	timeout := cfg.UpstreamTimeout
+	if timeout <= 0 {
+		timeout = defaultUpstreamTimeout
+	}
+	client := &http.Client{Timeout: timeout}
+	for i := range cfg.OAuthProviders {
+		p := &cfg.OAuthProviders[i]
+		if !p.OIDC || (p.AuthURL != "" && p.TokenURL != "") {
+			continue
+		}
+		if p.Issuer == "" {
+			return fmt.Errorf("provider %q: issuer is required for OIDC discovery", p.ID)
+		}
+		if err := fetchOIDCDiscovery(ctx, client, timeout, p); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func fetchOIDCDiscovery(ctx context.Context, client *http.Client, timeout time.Duration, p *OAuthProviderConfig) error {
+	reqCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
+	wellKnown := strings.TrimRight(p.Issuer, "/") + "/.well-known/openid-configuration"
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, wellKnown, nil)
+	if err != nil {
+		return fmt.Errorf("provider %q: build discovery request: %w", p.ID, err)
+	}
+	req.Header.Set("Accept", "application/json")
+
+	resp, err := client.Do(req)
+	if err != nil {
+		return fmt.Errorf("provider %q: discovery request: %w", p.ID, err)
+	}
+	defer func() { _ = resp.Body.Close() }() // закрытие тела для возврата соединения в пул
+
+	if resp.StatusCode != http.StatusOK {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096)) // дренируем ошибку без чтения больших тел
+		return fmt.Errorf("provider %q: discovery status %d", p.ID, resp.StatusCode)
+	}
+
+	var doc oidcDiscoveryDocument
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 256<<10)).Decode(&doc); err != nil {
+		return fmt.Errorf("provider %q: discovery decode: %w", p.ID, err)
+	}
+	if doc.Issuer != p.Issuer {
+		return fmt.Errorf("provider %q: discovery issuer mismatch: got %q, want %q", p.ID, doc.Issuer, p.Issuer)
+	}
+
+	authURL := p.AuthURL
+	if authURL == "" {
+		authURL = doc.AuthURL
+	}
+	tokenURL := p.TokenURL
+	if tokenURL == "" {
+		tokenURL = doc.TokenURL
+	}
+	if !isValidHTTPURL(authURL) {
+		return fmt.Errorf("provider %q: discovery invalid authorization_endpoint %q", p.ID, authURL)
+	}
+	if !isValidHTTPURL(tokenURL) {
+		return fmt.Errorf("provider %q: discovery invalid token_endpoint %q", p.ID, tokenURL)
+	}
+	if p.JWKSURL == "" && doc.JWKSURL != "" && !isValidHTTPURL(doc.JWKSURL) {
+		return fmt.Errorf("provider %q: discovery invalid jwks_uri %q", p.ID, doc.JWKSURL)
+	}
+	if p.UserInfoURL == "" && doc.UserInfoURL != "" && !isValidHTTPURL(doc.UserInfoURL) {
+		return fmt.Errorf("provider %q: discovery invalid userinfo_endpoint %q", p.ID, doc.UserInfoURL)
+	}
+
+	p.AuthURL = authURL
+	p.TokenURL = tokenURL
+	if p.JWKSURL == "" {
+		p.JWKSURL = doc.JWKSURL
+	}
+	if p.UserInfoURL == "" {
+		p.UserInfoURL = doc.UserInfoURL
+	}
 	return nil
 }

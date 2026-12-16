@@ -77,10 +77,38 @@ Rate limiting (см. ниже), dummy-verify при отсутствии пол�
   аутентифицированной state-cookie (`__Host-goauth-oauth-state`), не
   отдельной cookie и не query-параметром — защита login-CSRF
   сохраняется (state сверяется constant-time до обмена кода).
-- `SUBJECT_AS_SUB` (SubjectAsLocalSub) делает `sub` предсказуемым:
-  subject известен upstream-провайдеру. Это осознанный компромисс
-  интеграции (соответствие `account_identity('sso', sub)` на стороне
-  OMR); локальные аккаунты без флага сохраняют случайный `sub`.
+- `OAUTH_SUBJECT_AS_SUB_PROVIDER_IDS` (`SubjectAsLocalSub`) делает `sub`
+  предсказуемым для перечисленных провайдеров: subject известен
+  upstream-провайдеру. Это осознанный компромисс интеграции
+  (соответствие `account_identity('sso', sub)` на стороне OMR);
+  локальные аккаунты и провайдеры вне списка сохраняют случайный `sub`.
+- `OAUTH_TRUST_EMAIL_PROVIDER_IDS`: список доверенных для линковки
+  провайдеров централизован на уровне goauth и fail-fast валидируется
+  при старте против `OAUTH_PROVIDER_IDS` (опечатка или несуществующий
+  id блокирует запуск). Безусловная защита `facebook` в `broker`
+  сохраняется: даже при указании `facebook` (в любом регистре/с
+  пробелами) в `OAUTH_TRUST_EMAIL_PROVIDER_IDS` `trustedForLinking`
+  всегда возвращает `false` — email от Facebook для линковки не
+  доверяется никогда.
+- `EmailsURL` (`OAUTH_<ID>_EMAILS_URL`, например GitHub `/user/emails`):
+  вызывается в `broker`, только если после `id_token`/`userinfo` email
+  пуст или не подтверждён; запрос ограничен `UpstreamTimeout` (дефолт
+  10с), тело ответа `200 OK` ограничено `io.LimitReader(..., 64<<10)`
+  (64 КиБ; ошибки дренируются до 4 КиБ). Выбираются исключительно
+  записи с `verified: true` (предпочтительно `primary && verified`,
+  иначе первый `verified: true`); неподтверждённые адреса игнорируются.
+  Fallback-поле `default_email` в userinfo-ответе всегда маркируется
+  `EmailVerified=false` — без явного подтверждения авто-линковка
+  исключена.
+- OIDC Discovery (`resolveOIDCDiscovery` в `cmd/server/main.go`):
+  выполняется при старте для OIDC-провайдеров с пустым `AUTH_URL` или
+  `TOKEN_URL`. Запрос к `<ISSUER>/.well-known/openid-configuration`
+  ограничен `UPSTREAM_TIMEOUT` (дефолт 10с), тело ответа `200 OK`
+  ограничено `io.LimitReader(..., 256<<10)` (256 КиБ; ошибки дренируются
+  до 4 КиБ). Обязательны точное совпадение `doc.Issuer == p.Issuer`
+  (защита от подмены метаданных) и валидация абсолютного `http(s)` URL
+  для `authorization_endpoint`, `token_endpoint`, а также заполняемых
+  из discovery `jwks_uri` и `userinfo_endpoint`.
 - Создание аккаунта без email запрещено для всех провайдеров:
   `ErrOAuthEmailRequired`; Telegram/no-email идентичности только
   входят в существующие (линковка — оператор/seed, self-service
@@ -176,7 +204,7 @@ rsc.io/qr (BSD-Go, не MIT, ~52 КиБ), tuotoo/qrcode (~3 МиБ) — ни о�
   линковку. Линковка существующего локального аккаунта разрешена только при
   `local.EmailVerified && providerVerified && trustedForLinking(providerID, p)`;
   `trustedForLinking` = провайдер разрешён конфигом
-  (`OAUTH_<ID>_TRUST_EMAIL_FOR_LINKING`) И это не facebook (последний
+  (`OAUTH_TRUST_EMAIL_PROVIDER_IDS`) И это не facebook (последний
   исключается всегда, нормализация регистра/пробелов — «Facebook» не
   обходится). Несоответствие — `ErrOAuthLinkingDenied` (pre-hijacking).
 
@@ -211,10 +239,11 @@ Begin/Complete (без тикеров).
 
 ### Upstream-таймауты
 
-Каждый upstream-сетевой вызов (token exchange, userinfo, JWKS) ограничен
-`broker.Config.UpstreamTimeout`, по умолчанию 10 секунд; в cmd/server — env
-`UPSTREAM_TIMEOUT` (см. таблицу в README). Отсутствие таймаута в конфиге
-невозможно: значение 0 подменяется дефолтом, отрицательное — ошибка конфигурации.
+Каждый upstream-сетевой вызов (token exchange, userinfo, emails, JWKS и
+стартовый OIDC Discovery) ограничен `broker.Config.UpstreamTimeout`, по
+умолчанию 10 секунд; в cmd/server — env `UPSTREAM_TIMEOUT` (см. таблицу
+в README). Отсутствие таймаута в конфиге невозможно: значение 0
+подменяется дефолтом, отрицательное — ошибка конфигурации.
 
 ## 8. Инварианты: реализация и подтверждение тестами
 
@@ -222,8 +251,8 @@ Begin/Complete (без тикеров).
 |---|---|---|
 | PHC argon2id + канальный семафор параллельных хэширований | `internal/crypto/password.go:128` (acquire), `:161` (Hash) | `internal/crypto/password_test.go`: TestPasswordSemaphoreLimit, TestPasswordSemaphoreContextCancel; PHC — TestPasswordRoundtrip, TestParsePasswordHashInvalid |
 | Конверт AES-256-GCM + HKDF-субключи по назначению | `internal/crypto/envelope.go:121` (DeriveKey), `:54` (NewRowAAD), `:63` (NewPurposeAAD) | `internal/crypto/password_test.go`: TestHKDFPurposeSeparation, TestEnvelopeAADSubstitutionFails, TestEnvelopeRoundtripAndKeyIDRotation |
-| Строгая линковка без Facebook | `broker/oauth2.go:672` (trustedForLinking) — нормализация `strings.ToLower(strings.TrimSpace(providerID))` исключает обход через регистр/пробелы | `broker/oauth2_test.go`: TestTrustedForLinkingFacebookNormalization, TestOAuthFacebookNotTrustedForLinking, TestOAuthPreHijackUnverifiedLocalDenied |
-| Upstream state-cookie (`__Host-goauth-oauth-state`, constant-time до обмена кода) | `broker/oauth2.go:33` (`OAuthStateCookieName`), `:287` (`constantTimeStringEqual`), `:316` (сравнение до `cfg.Exchange` на `:322`) | `broker/oauth2_test.go`: TestOAuthStateCookieCSRFAndTamper; `web/web_test.go`: TestOAuthBeginRedirectsAndSetsStateCookie |
+| Строгая линковка без Facebook | `broker/oauth2.go:770` (trustedForLinking) — нормализация `strings.ToLower(strings.TrimSpace(providerID))` исключает обход через регистр/пробелы | `broker/oauth2_test.go`: TestTrustedForLinkingFacebookNormalization, TestOAuthFacebookNotTrustedForLinking, TestOAuthPreHijackUnverifiedLocalDenied |
+| Upstream state-cookie (`__Host-goauth-oauth-state`, constant-time до обмена кода) | `broker/oauth2.go:33` (`OAuthStateCookieName`), `:342` (`constantTimeStringEqual`), `:371` (сравнение до `cfg.Exchange` на `:377`) | `broker/oauth2_test.go`: TestOAuthStateCookieCSRFAndTamper; `web/web_test.go`: TestOAuthBeginRedirectsAndSetsStateCookie |
 | Auth-коды / refresh-семьи (hash, TTL, grace, double-submit, reuse-отзыв) | `store/postgres` (интеграционные) + `oidc/storage.go:815` (`AuthRequestByCode`, `authCodeGrace` `:820, :836`), `oidc/oidc.go:86` (`defaultAuthCodeGrace`) | `store/postgres/integration_test.go`: TestAuthCodeConsumeAtomic, TestAuthCodeExpiredConsume, TestRefreshRotationGraceAndReuse, TestRefreshReuseOfRevokedRevokesSiblings, TestRuntimeStateLazyExpiryAndCleanup, TestCleanupAndLazyExpiryBoundaries; `oidc/oidc_test.go`: TestAuthCodeGraceWindowAndConcurrentSubmit; `oidc/integration_test.go`: TestPGRestartPendingAuthRequest |
 | `typ=JWT` вместо RFC 9068 `at+jwt` — известное отклонение zitadel, не «чинится» | `oidc/client.go:75` (AccessTokenType), `oidc/oidc.go:12` | `oidc/oidc_test.go` (TestAuthorizeTokenFlow: assert typ=JWT), e2e `cmd/server/e2e_test.go` (TestE2EFullFlow: end-to-end) |
 | `Cache-Control: no-store` на `/oauth/token`, `/profile`, TOTP-setup | `web/middleware.go:100` (opEndpoints), `:149` (noStore) | `web` unit-тесты (no-store incl. oversized 413) + e2e TestE2EFullFlow |

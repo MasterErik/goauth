@@ -3,7 +3,11 @@
 package main
 
 import (
+	"context"
 	"encoding/base64"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"reflect"
 	"strings"
 	"testing"
@@ -258,12 +262,9 @@ func TestProviderIDPrefix(t *testing.T) {
 func TestLoadConfigOAuthProviders(t *testing.T) {
 	env := validEnv()
 	env["OAUTH_PROVIDER_IDS"] = "google, yandex-ru"
+	env["OAUTH_TRUST_EMAIL_PROVIDER_IDS"] = "google"
+	env["OAUTH_SUBJECT_AS_SUB_PROVIDER_IDS"] = "google"
 	env["OAUTH_GOOGLE_CLIENT_ID"] = "g-client"
-	env["OAUTH_GOOGLE_ISSUER"] = "https://accounts.google.com"
-	env["OAUTH_GOOGLE_AUTH_URL"] = "https://accounts.google.com/o/oauth2/v2/auth"
-	env["OAUTH_GOOGLE_TOKEN_URL"] = "https://oauth2.googleapis.com/token"
-	env["OAUTH_GOOGLE_TRUST_EMAIL_FOR_LINKING"] = "true"
-	env["OAUTH_GOOGLE_SUBJECT_AS_SUB"] = "true"
 	env["OAUTH_YANDEX_RU_CLIENT_ID"] = "y-client"
 	env["OAUTH_YANDEX_RU_CLIENT_SECRET"] = "y-secret"
 	env["OAUTH_YANDEX_RU_AUTH_URL"] = "https://oauth.yandex.ru/authorize"
@@ -271,7 +272,8 @@ func TestLoadConfigOAuthProviders(t *testing.T) {
 	env["OAUTH_YANDEX_RU_JWKS_URL"] = "https://oauth.yandex.ru/jwks"
 	env["OAUTH_YANDEX_RU_USERINFO_URL"] = "https://login.yandex.ru/info"
 	env["OAUTH_YANDEX_RU_SCOPES"] = "login:email,login:info"
-	env["OAUTH_YANDEX_RU_REDIRECT_URL"] = "https://auth.example.com/oauth/yandex-ru/cb"
+	// Устаревший OAUTH_<ID>_REDIRECT_URL игнорируется: callback всегда строится от BASE_URL.
+	env["OAUTH_YANDEX_RU_REDIRECT_URL"] = "https://evil.example.com/cb"
 	cfg, err := loadConfig(envMap(env))
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
@@ -280,11 +282,14 @@ func TestLoadConfigOAuthProviders(t *testing.T) {
 		t.Fatalf("providers = %d, want 2", len(cfg.OAuthProviders))
 	}
 	g := cfg.OAuthProviders[0]
-	if g.ID != "google" || g.ClientID != "g-client" || g.ClientSecret != "" {
+	if g.ID != "google" || g.Kind != "google" || g.ClientID != "g-client" || g.ClientSecret != "" {
 		t.Fatalf("google basic = %+v", g)
 	}
 	if g.Issuer != "https://accounts.google.com" || !g.OIDC {
 		t.Fatalf("google oidc = %+v", g)
+	}
+	if g.AuthURL != "https://accounts.google.com/o/oauth2/v2/auth" || g.TokenURL != "https://oauth2.googleapis.com/token" {
+		t.Fatalf("google preset endpoints = %q/%q", g.AuthURL, g.TokenURL)
 	}
 	if g.JWKSURL != "" || g.UserInfoURL != "" {
 		t.Fatalf("google urls = %q/%q", g.JWKSURL, g.UserInfoURL)
@@ -299,7 +304,7 @@ func TestLoadConfigOAuthProviders(t *testing.T) {
 		t.Fatalf("google flags = %+v", g)
 	}
 	y := cfg.OAuthProviders[1]
-	if y.ID != "yandex-ru" || y.ClientID != "y-client" || y.ClientSecret != "y-secret" {
+	if y.ID != "yandex-ru" || y.Kind != "oauth2" || y.ClientID != "y-client" || y.ClientSecret != "y-secret" {
 		t.Fatalf("yandex basic = %+v", y)
 	}
 	if y.OIDC {
@@ -308,11 +313,14 @@ func TestLoadConfigOAuthProviders(t *testing.T) {
 	if !reflect.DeepEqual(y.Scopes, []string{"login:email", "login:info"}) {
 		t.Fatalf("yandex scopes = %v", y.Scopes)
 	}
-	if y.RedirectURL != "https://auth.example.com/oauth/yandex-ru/cb" {
+	if y.RedirectURL != "https://auth.example.com/oauth/yandex-ru/callback" {
 		t.Fatalf("yandex redirect = %q", y.RedirectURL)
 	}
 	if y.JWKSURL != "https://oauth.yandex.ru/jwks" || y.UserInfoURL != "https://login.yandex.ru/info" {
 		t.Fatalf("yandex urls = %q/%q", y.JWKSURL, y.UserInfoURL)
+	}
+	if y.TrustEmailForLinking || y.SubjectAsSub {
+		t.Fatalf("yandex flags = %+v", y)
 	}
 }
 
@@ -323,16 +331,20 @@ func TestLoadConfigOAuthFailFast(t *testing.T) {
 		want string
 	}{
 		{"missing client id", func(e map[string]string) { delete(e, "OAUTH_GOOGLE_CLIENT_ID") }, "OAUTH_GOOGLE_CLIENT_ID"},
-		{"missing auth url", func(e map[string]string) { delete(e, "OAUTH_GOOGLE_AUTH_URL") }, "OAUTH_GOOGLE_AUTH_URL"},
-		{"missing token url", func(e map[string]string) { delete(e, "OAUTH_GOOGLE_TOKEN_URL") }, "OAUTH_GOOGLE_TOKEN_URL"},
-		{"broken bool", func(e map[string]string) { e["OAUTH_GOOGLE_TRUST_EMAIL_FOR_LINKING"] = "maybe" }, "OAUTH_GOOGLE_TRUST_EMAIL_FOR_LINKING"},
-		{"broken second provider", func(e map[string]string) { delete(e, "OAUTH_YANDEX_RU_TOKEN_URL") }, "OAUTH_YANDEX_RU_TOKEN_URL"},
+		{"missing auth url non-oidc", func(e map[string]string) { delete(e, "OAUTH_YANDEX_RU_AUTH_URL") }, "OAUTH_YANDEX_RU_AUTH_URL"},
+		{"missing token url non-oidc", func(e map[string]string) { delete(e, "OAUTH_YANDEX_RU_TOKEN_URL") }, "OAUTH_YANDEX_RU_TOKEN_URL"},
+		{"broken bool", func(e map[string]string) { e["OAUTH_GOOGLE_OIDC"] = "maybe" }, "OAUTH_GOOGLE_OIDC"},
+		{"bad kind", func(e map[string]string) { e["OAUTH_YANDEX_RU_KIND"] = "saml" }, "OAUTH_YANDEX_RU_KIND"},
+		{"oidc kind without issuer", func(e map[string]string) { e["OAUTH_YANDEX_RU_KIND"] = "oidc" }, "OAUTH_YANDEX_RU_ISSUER"},
+		{"invalid trust policy id", func(e map[string]string) { e["OAUTH_TRUST_EMAIL_PROVIDER_IDS"] = "google,typo" }, "OAUTH_TRUST_EMAIL_PROVIDER_IDS"},
+		{"empty trust policy item", func(e map[string]string) { e["OAUTH_TRUST_EMAIL_PROVIDER_IDS"] = "google,,yandex-ru" }, "OAUTH_TRUST_EMAIL_PROVIDER_IDS"},
+		{"invalid subject policy id", func(e map[string]string) { e["OAUTH_SUBJECT_AS_SUB_PROVIDER_IDS"] = "unknown" }, "OAUTH_SUBJECT_AS_SUB_PROVIDER_IDS"},
+		{"invalid emails url", func(e map[string]string) { e["OAUTH_YANDEX_RU_EMAILS_URL"] = "/relative" }, "OAUTH_YANDEX_RU_EMAILS_URL"},
+		{"invalid issuer url", func(e map[string]string) { e["OAUTH_YANDEX_RU_ISSUER"] = "ftp://bad" }, "OAUTH_YANDEX_RU_ISSUER"},
 	}
 	base := func(e map[string]string) {
 		e["OAUTH_PROVIDER_IDS"] = "google,yandex-ru"
 		e["OAUTH_GOOGLE_CLIENT_ID"] = "g"
-		e["OAUTH_GOOGLE_AUTH_URL"] = "https://g/auth"
-		e["OAUTH_GOOGLE_TOKEN_URL"] = "https://g/token"
 		e["OAUTH_YANDEX_RU_CLIENT_ID"] = "y"
 		e["OAUTH_YANDEX_RU_AUTH_URL"] = "https://y/auth"
 		e["OAUTH_YANDEX_RU_TOKEN_URL"] = "https://y/token"
@@ -345,6 +357,124 @@ func TestLoadConfigOAuthFailFast(t *testing.T) {
 		if err == nil || !strings.Contains(err.Error(), tc.want) {
 			t.Fatalf("%s: err = %v", tc.name, err)
 		}
+	}
+}
+
+func TestLoadConfigPolicyWithoutProviders(t *testing.T) {
+	for _, key := range []string{"OAUTH_TRUST_EMAIL_PROVIDER_IDS", "OAUTH_SUBJECT_AS_SUB_PROVIDER_IDS"} {
+		env := validEnv()
+		env[key] = "google"
+		_, err := loadConfig(envMap(env))
+		if err == nil || !strings.Contains(err.Error(), key) {
+			t.Fatalf("%s without OAUTH_PROVIDER_IDS: err = %v", key, err)
+		}
+	}
+}
+
+func TestLoadConfigPresetsAndFiveProviders(t *testing.T) {
+	env := validEnv()
+	env["BASE_URL"] = "https://auth.example.com/"
+	env["OAUTH_PROVIDER_IDS"] = "google,github,keycloak,gitlab,yandex"
+	env["OAUTH_TRUST_EMAIL_PROVIDER_IDS"] = "google, github, keycloak"
+	env["OAUTH_SUBJECT_AS_SUB_PROVIDER_IDS"] = "keycloak"
+
+	env["OAUTH_GOOGLE_CLIENT_ID"] = "g-id"
+	env["OAUTH_GOOGLE_CLIENT_SECRET"] = "g-sec"
+
+	env["OAUTH_GITHUB_CLIENT_ID"] = "gh-id"
+	env["OAUTH_GITHUB_CLIENT_SECRET"] = "gh-sec"
+
+	// OIDC с ISSUER без AUTH_URL/TOKEN_URL (заполняются discovery в main.go).
+	env["OAUTH_KEYCLOAK_ISSUER"] = "https://sso.corp.example/realms/main"
+	env["OAUTH_KEYCLOAK_CLIENT_ID"] = "kc-id"
+	env["OAUTH_KEYCLOAK_CLIENT_SECRET"] = "kc-sec"
+
+	// Явный KIND=oidc с кастомными scopes.
+	env["OAUTH_GITLAB_KIND"] = "oidc"
+	env["OAUTH_GITLAB_ISSUER"] = "https://gitlab.example.com"
+	env["OAUTH_GITLAB_CLIENT_ID"] = "gl-id"
+	env["OAUTH_GITLAB_SCOPES"] = "openid,read_user,email"
+
+	// Обычный OAuth2 с EMAILS_URL.
+	env["OAUTH_YANDEX_CLIENT_ID"] = "ya-id"
+	env["OAUTH_YANDEX_CLIENT_SECRET"] = "ya-sec"
+	env["OAUTH_YANDEX_AUTH_URL"] = "https://oauth.yandex.ru/authorize"
+	env["OAUTH_YANDEX_TOKEN_URL"] = "https://oauth.yandex.ru/token"
+	env["OAUTH_YANDEX_USERINFO_URL"] = "https://login.yandex.ru/info"
+	env["OAUTH_YANDEX_EMAILS_URL"] = "https://login.yandex.ru/emails"
+	env["OAUTH_YANDEX_SCOPES"] = "login:email,login:info"
+
+	cfg, err := loadConfig(envMap(env))
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if len(cfg.OAuthProviders) != 5 {
+		t.Fatalf("providers = %d, want 5", len(cfg.OAuthProviders))
+	}
+
+	gh := cfg.OAuthProviders[1]
+	if gh.ID != "github" || gh.Kind != "github" || gh.OIDC {
+		t.Fatalf("github = %+v", gh)
+	}
+	if gh.AuthURL != "https://github.com/login/oauth/authorize" ||
+		gh.TokenURL != "https://github.com/login/oauth/access_token" ||
+		gh.UserInfoURL != "https://api.github.com/user" ||
+		gh.EmailsURL != "https://api.github.com/user/emails" {
+		t.Fatalf("github urls = %+v", gh)
+	}
+	if !reflect.DeepEqual(gh.Scopes, []string{"read:user", "user:email"}) {
+		t.Fatalf("github scopes = %v", gh.Scopes)
+	}
+	if !gh.TrustEmailForLinking || gh.SubjectAsSub {
+		t.Fatalf("github policy = %+v", gh)
+	}
+	if gh.RedirectURL != "https://auth.example.com/oauth/github/callback" {
+		t.Fatalf("github redirect = %q", gh.RedirectURL)
+	}
+
+	kc := cfg.OAuthProviders[2]
+	if kc.Kind != "oidc" || !kc.OIDC || kc.AuthURL != "" || kc.TokenURL != "" {
+		t.Fatalf("keycloak = %+v", kc)
+	}
+	if !kc.TrustEmailForLinking || !kc.SubjectAsSub {
+		t.Fatalf("keycloak policy = %+v", kc)
+	}
+
+	gl := cfg.OAuthProviders[3]
+	if gl.Kind != "oidc" || !gl.OIDC || !reflect.DeepEqual(gl.Scopes, []string{"openid", "read_user", "email"}) {
+		t.Fatalf("gitlab = %+v", gl)
+	}
+	if gl.TrustEmailForLinking || gl.SubjectAsSub {
+		t.Fatalf("gitlab policy = %+v", gl)
+	}
+
+	ya := cfg.OAuthProviders[4]
+	if ya.Kind != "oauth2" || ya.OIDC || ya.EmailsURL != "https://login.yandex.ru/emails" {
+		t.Fatalf("yandex = %+v", ya)
+	}
+}
+
+func TestLoadConfigPresetKindOverride(t *testing.T) {
+	env := validEnv()
+	env["OAUTH_PROVIDER_IDS"] = "gh-ent"
+	env["OAUTH_GH_ENT_KIND"] = "github"
+	env["OAUTH_GH_ENT_CLIENT_ID"] = "ent-id"
+	env["OAUTH_GH_ENT_AUTH_URL"] = "https://ghe.corp/login/oauth/authorize"
+	env["OAUTH_GH_ENT_TOKEN_URL"] = "https://ghe.corp/login/oauth/access_token"
+	env["OAUTH_GH_ENT_USERINFO_URL"] = "https://ghe.corp/api/v3/user"
+	env["OAUTH_GH_ENT_EMAILS_URL"] = "https://ghe.corp/api/v3/user/emails"
+
+	cfg, err := loadConfig(envMap(env))
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	p := cfg.OAuthProviders[0]
+	if p.Kind != "github" || p.OIDC || p.AuthURL != "https://ghe.corp/login/oauth/authorize" ||
+		p.EmailsURL != "https://ghe.corp/api/v3/user/emails" {
+		t.Fatalf("gh-ent = %+v", p)
+	}
+	if !reflect.DeepEqual(p.Scopes, []string{"read:user", "user:email"}) {
+		t.Fatalf("gh-ent scopes = %v", p.Scopes)
 	}
 }
 
@@ -396,15 +526,183 @@ func TestLoadConfigArgonBounds(t *testing.T) {
 
 func TestLoadConfigOAuthAggregateErrors(t *testing.T) {
 	env := validEnv()
-	env["OAUTH_PROVIDER_IDS"] = "google"
-	env["OAUTH_GOOGLE_TRUST_EMAIL_FOR_LINKING"] = "notabool"
+	env["OAUTH_PROVIDER_IDS"] = "custom"
+	env["OAUTH_CUSTOM_OIDC"] = "notabool"
 	_, err := loadConfig(envMap(env))
 	if err == nil {
 		t.Fatalf("expected aggregated error")
 	}
-	for _, want := range []string{"OAUTH_GOOGLE_CLIENT_ID", "OAUTH_GOOGLE_AUTH_URL", "OAUTH_GOOGLE_TOKEN_URL", "OAUTH_GOOGLE_TRUST_EMAIL_FOR_LINKING"} {
+	for _, want := range []string{"OAUTH_CUSTOM_CLIENT_ID", "OAUTH_CUSTOM_AUTH_URL", "OAUTH_CUSTOM_TOKEN_URL", "OAUTH_CUSTOM_OIDC"} {
 		if !strings.Contains(err.Error(), want) {
 			t.Fatalf("error missing %s: %v", want, err)
 		}
+	}
+}
+
+func TestResolveOIDCDiscoverySuccessAndPreserveExisting(t *testing.T) {
+	var hits int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/realms/main/.well-known/openid-configuration" {
+			http.NotFound(w, r)
+			return
+		}
+		hits++
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]string{
+			"issuer":                 "http://" + r.Host + "/realms/main",
+			"authorization_endpoint": "https://idp.example.com/auth",
+			"token_endpoint":         "https://idp.example.com/token",
+			"jwks_uri":               "https://idp.example.com/jwks",
+			"userinfo_endpoint":      "https://idp.example.com/userinfo",
+		})
+	}))
+	defer srv.Close()
+
+	issuer := srv.URL + "/realms/main"
+	cfg := Config{
+		UpstreamTimeout: 2 * time.Second,
+		OAuthProviders: []OAuthProviderConfig{
+			{
+				ID:          "keycloak",
+				OIDC:        true,
+				Issuer:      issuer,
+				UserInfoURL: "https://override.example.com/userinfo", // уже задан — не перезаписывается
+			},
+			{
+				ID:       "google-explicit",
+				OIDC:     true,
+				Issuer:   "https://accounts.google.com",
+				AuthURL:  "https://accounts.google.com/o/oauth2/v2/auth",
+				TokenURL: "https://oauth2.googleapis.com/token",
+			},
+			{
+				ID:       "github",
+				OIDC:     false,
+				AuthURL:  "https://github.com/login/oauth/authorize",
+				TokenURL: "https://github.com/login/oauth/access_token",
+			},
+		},
+	}
+
+	if err := resolveOIDCDiscovery(context.Background(), &cfg); err != nil {
+		t.Fatalf("resolveOIDCDiscovery: %v", err)
+	}
+	if hits != 1 {
+		t.Fatalf("discovery hits = %d, want 1", hits)
+	}
+	kc := cfg.OAuthProviders[0]
+	if kc.AuthURL != "https://idp.example.com/auth" ||
+		kc.TokenURL != "https://idp.example.com/token" ||
+		kc.JWKSURL != "https://idp.example.com/jwks" ||
+		kc.UserInfoURL != "https://override.example.com/userinfo" {
+		t.Fatalf("discovered keycloak = %+v", kc)
+	}
+}
+
+func TestResolveOIDCDiscoveryErrors(t *testing.T) {
+	cases := []struct {
+		name    string
+		timeout time.Duration
+		handler func(srvURL string) http.HandlerFunc
+		want    string
+	}{
+		{
+			name:    "issuer mismatch",
+			timeout: 2 * time.Second,
+			handler: func(_ string) http.HandlerFunc {
+				return func(w http.ResponseWriter, _ *http.Request) {
+					_ = json.NewEncoder(w).Encode(map[string]string{
+						"issuer":                 "https://evil.example.com",
+						"authorization_endpoint": "https://idp.example.com/auth",
+						"token_endpoint":         "https://idp.example.com/token",
+					})
+				}
+			},
+			want: "issuer mismatch",
+		},
+		{
+			name:    "invalid authorization_endpoint",
+			timeout: 2 * time.Second,
+			handler: func(srvURL string) http.HandlerFunc {
+				return func(w http.ResponseWriter, _ *http.Request) {
+					_ = json.NewEncoder(w).Encode(map[string]string{
+						"issuer":                 srvURL,
+						"authorization_endpoint": "javascript:alert(1)",
+						"token_endpoint":         "https://idp.example.com/token",
+					})
+				}
+			},
+			want: "authorization_endpoint",
+		},
+		{
+			name:    "invalid jwks_uri",
+			timeout: 2 * time.Second,
+			handler: func(srvURL string) http.HandlerFunc {
+				return func(w http.ResponseWriter, _ *http.Request) {
+					_ = json.NewEncoder(w).Encode(map[string]string{
+						"issuer":                 srvURL,
+						"authorization_endpoint": "https://idp.example.com/auth",
+						"token_endpoint":         "https://idp.example.com/token",
+						"jwks_uri":               "/relative/jwks",
+					})
+				}
+			},
+			want: "jwks_uri",
+		},
+		{
+			name:    "non-200 status",
+			timeout: 2 * time.Second,
+			handler: func(_ string) http.HandlerFunc {
+				return func(w http.ResponseWriter, _ *http.Request) {
+					http.Error(w, "unavailable", http.StatusBadGateway)
+				}
+			},
+			want: "status 502",
+		},
+		{
+			name:    "oversized response",
+			timeout: 2 * time.Second,
+			handler: func(srvURL string) http.HandlerFunc {
+				return func(w http.ResponseWriter, _ *http.Request) {
+					_, _ = w.Write([]byte(`{"issuer":"` + srvURL + `","padding":"` + strings.Repeat("a", 260<<10) + `"}`))
+				}
+			},
+			want: "discovery decode",
+		},
+		{
+			name:    "timeout",
+			timeout: 50 * time.Millisecond,
+			handler: func(_ string) http.HandlerFunc {
+				return func(w http.ResponseWriter, r *http.Request) {
+					select {
+					case <-r.Context().Done():
+					case <-time.After(500 * time.Millisecond):
+					}
+				}
+			},
+			want: "discovery request",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var srvURL string
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				tc.handler(srvURL)(w, r)
+			}))
+			srvURL = srv.URL
+			defer srv.Close()
+
+			cfg := Config{
+				UpstreamTimeout: tc.timeout,
+				OAuthProviders: []OAuthProviderConfig{
+					{ID: "kc", OIDC: true, Issuer: srv.URL},
+				},
+			}
+			err := resolveOIDCDiscovery(context.Background(), &cfg)
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("err = %v, want %q", err, tc.want)
+			}
+		})
 	}
 }

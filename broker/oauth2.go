@@ -44,6 +44,7 @@ type OAuthProvider struct {
 	TokenURL     string
 	Issuer       string // ожидаемый iss id_token (OIDC)
 	UserInfoURL  string
+	EmailsURL    string // дополнительный endpoint списка email для plain OAuth2 (например GitHub /user/emails)
 	JWKSURL      string
 	Scopes       []string
 	OIDC         bool
@@ -250,18 +251,72 @@ type idTokenClaims struct {
 	IssuedAt      int64        `json:"iat"`
 }
 
+// flexibleID принимает JSON-строку и целое JSON-число (GitHub/Facebook
+// отдают числовой id), отклоняя пустые значения, null, булевы, объекты,
+// массивы и нецелые числа.
+type flexibleID string
+
+func (id *flexibleID) UnmarshalJSON(data []byte) error {
+	trimmed := strings.TrimSpace(string(data))
+	if trimmed == "" || trimmed == "null" {
+		return fmt.Errorf("empty id")
+	}
+	if trimmed[0] == '"' {
+		var s string
+		if err := json.Unmarshal(data, &s); err != nil {
+			return fmt.Errorf("bad string id: %w", err)
+		}
+		if strings.TrimSpace(s) == "" {
+			return fmt.Errorf("empty string id")
+		}
+		*id = flexibleID(s)
+		return nil
+	}
+	dec := json.NewDecoder(strings.NewReader(trimmed))
+	dec.UseNumber()
+	tok, err := dec.Token()
+	if err != nil {
+		return fmt.Errorf("bad id %q: %w", trimmed, err)
+	}
+	num, ok := tok.(json.Number)
+	if !ok {
+		return fmt.Errorf("bad id type %q", trimmed)
+	}
+	if _, err := dec.Token(); err != io.EOF {
+		return fmt.Errorf("trailing tokens in id %q", trimmed)
+	}
+	s := num.String()
+	if strings.ContainsAny(s, ".eE") {
+		return fmt.Errorf("non-integer id %q", s)
+	}
+	*id = flexibleID(s)
+	return nil
+}
+
 type userInfoClaims struct {
-	Subject       string       `json:"sub"`
-	ID            string       `json:"id"` // facebook-style subject
+	Subject       flexibleID   `json:"sub"`
+	ID            flexibleID   `json:"id"` // facebook/github-style subject
 	Email         string       `json:"email"`
+	DefaultEmail  string       `json:"default_email"` // fallback (например Yandex /info); никогда не считается verified
 	EmailVerified flexibleBool `json:"email_verified"`
 }
 
 func (c userInfoClaims) subject() string {
 	if c.Subject != "" {
-		return c.Subject
+		return string(c.Subject)
 	}
-	return c.ID
+	return string(c.ID)
+}
+
+func (c userInfoClaims) emailAndVerified() (string, bool) {
+	if strings.TrimSpace(c.Email) != "" {
+		return c.Email, bool(c.EmailVerified)
+	}
+	if strings.TrimSpace(c.DefaultEmail) != "" {
+		// Fallback без признака подтверждения: pre-hijacking защита запрещает авто-линковку.
+		return c.DefaultEmail, false
+	}
+	return "", false
 }
 
 // upstreamClient возвращает клиент для userinfo/JWKS/token exchange:
@@ -360,8 +415,7 @@ func (s *AuthService) upstreamIdentity(ctx context.Context, providerID string, p
 				return upstreamClaims{}, fmt.Errorf("%w: userinfo sub mismatch", ErrOAuthFailed)
 			}
 			if claims.Email == "" {
-				claims.Email = ui.Email
-				claims.EmailVerified = bool(ui.EmailVerified)
+				claims.Email, claims.EmailVerified = ui.emailAndVerified()
 			}
 		}
 	} else {
@@ -373,11 +427,20 @@ func (s *AuthService) upstreamIdentity(ctx context.Context, providerID string, p
 			return upstreamClaims{}, err
 		}
 		claims.Subject = ui.subject()
-		claims.Email = ui.Email
-		claims.EmailVerified = bool(ui.EmailVerified)
+		claims.Email, claims.EmailVerified = ui.emailAndVerified()
 	}
 	if claims.Subject == "" {
 		return upstreamClaims{}, fmt.Errorf("%w: empty subject", ErrOAuthFailed)
+	}
+	if p.EmailsURL != "" && (claims.Email == "" || !claims.EmailVerified) {
+		verifiedEmail, err := s.fetchVerifiedEmail(ctx, p, token)
+		if err != nil {
+			return upstreamClaims{}, err
+		}
+		if verifiedEmail != "" {
+			claims.Email = verifiedEmail
+			claims.EmailVerified = true
+		}
 	}
 	if claims.Email != "" {
 		normalized, err := NormalizeEmail(claims.Email)
@@ -393,28 +456,63 @@ func (s *AuthService) upstreamIdentity(ctx context.Context, providerID string, p
 	return claims, nil
 }
 
-func (s *AuthService) fetchUserInfo(ctx context.Context, p OAuthProvider, token *oauth2.Token) (userInfoClaims, error) {
-	uiCtx, cancel := s.upstreamCtx(ctx)
+func (s *AuthService) fetchJSONWithToken(ctx context.Context, label, rawURL string, token *oauth2.Token, dst any) error {
+	reqCtx, cancel := s.upstreamCtx(ctx)
 	defer cancel()
-	req, err := http.NewRequestWithContext(uiCtx, http.MethodGet, p.UserInfoURL, nil)
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, rawURL, nil)
 	if err != nil {
-		return userInfoClaims{}, fmt.Errorf("%w: userinfo request: %w", ErrOAuthFailed, err)
+		return fmt.Errorf("%w: %s request: %w", ErrOAuthFailed, label, err)
 	}
+	req.Header.Set("Accept", "application/json")
 	token.SetAuthHeader(req)
 	resp, err := s.upstreamClient().Do(req)
 	if err != nil {
-		return userInfoClaims{}, fmt.Errorf("%w: userinfo: %w", ErrOAuthFailed, err)
+		return fmt.Errorf("%w: %s: %w", ErrOAuthFailed, label, err)
 	}
 	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode != http.StatusOK {
 		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
-		return userInfoClaims{}, fmt.Errorf("%w: userinfo status %d", ErrOAuthFailed, resp.StatusCode)
+		return fmt.Errorf("%w: %s status %d", ErrOAuthFailed, label, resp.StatusCode)
 	}
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 64<<10)).Decode(dst); err != nil {
+		return fmt.Errorf("%w: %s decode: %w", ErrOAuthFailed, label, err)
+	}
+	return nil
+}
+
+func (s *AuthService) fetchUserInfo(ctx context.Context, p OAuthProvider, token *oauth2.Token) (userInfoClaims, error) {
 	var ui userInfoClaims
-	if err := json.NewDecoder(io.LimitReader(resp.Body, 64<<10)).Decode(&ui); err != nil {
-		return userInfoClaims{}, fmt.Errorf("%w: userinfo decode: %w", ErrOAuthFailed, err)
+	if err := s.fetchJSONWithToken(ctx, "userinfo", p.UserInfoURL, token, &ui); err != nil {
+		return userInfoClaims{}, err
 	}
 	return ui, nil
+}
+
+// fetchVerifiedEmail запрашивает дополнительный endpoint списка email (GitHub
+// /user/emails) и возвращает primary && verified адрес, либо первый verified;
+// неподтверждённые адреса игнорируются.
+func (s *AuthService) fetchVerifiedEmail(ctx context.Context, p OAuthProvider, token *oauth2.Token) (string, error) {
+	var entries []struct {
+		Email    string `json:"email"`
+		Primary  bool   `json:"primary"`
+		Verified bool   `json:"verified"`
+	}
+	if err := s.fetchJSONWithToken(ctx, "emails", p.EmailsURL, token, &entries); err != nil {
+		return "", err
+	}
+	var fallback string
+	for _, entry := range entries {
+		if !entry.Verified || strings.TrimSpace(entry.Email) == "" {
+			continue
+		}
+		if entry.Primary {
+			return entry.Email, nil
+		}
+		if fallback == "" {
+			fallback = entry.Email
+		}
+	}
+	return fallback, nil
 }
 
 // --- Проверка id_token (stdlib RSA/JWKS, без публичных крипто-примитивов

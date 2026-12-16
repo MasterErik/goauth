@@ -53,14 +53,16 @@ type Config struct {
 // префиксом OAUTH_<ID>_ (например OAUTH_GOOGLE_CLIENT_ID для id google).
 type OAuthProviderConfig struct {
 	ID                   string
+	Kind                 string // google, github, oidc, oauth2
 	ClientID             string
 	ClientSecret         string // опционально: публичный клиент, PKCE S256
 	Issuer               string // непустой => OIDC
 	AuthURL              string
 	TokenURL             string
-	JWKSURL              string // пусто => broker выводит из Issuer
+	JWKSURL              string // пусто => discovery или Issuer+"/.well-known/jwks.json"
 	UserInfoURL          string
-	RedirectURL          string // пусто => BaseURL + /oauth/<id>/callback
+	EmailsURL            string
+	RedirectURL          string // всегда вычисляется из BaseURL + /oauth/<id>/callback
 	Scopes               []string
 	OIDC                 bool
 	TrustEmailForLinking bool
@@ -204,56 +206,153 @@ func providerIDPrefix(id string) string {
 	}, id)
 }
 
-// oauthProvidersEnv читает OAUTH_PROVIDER_IDS и prefixed-переменные
-// OAUTH_<PREFIX>_<SUFFIX>; все ошибки собираются в errConfig.
+// oauthProvidersEnv читает OAUTH_PROVIDER_IDS, prefixed-переменные
+// OAUTH_<PREFIX>_<SUFFIX> и политики уровня goauth (OAUTH_TRUST_EMAIL_PROVIDER_IDS,
+// OAUTH_SUBJECT_AS_SUB_PROVIDER_IDS); все ошибки собираются в errConfig.
 func oauthProvidersEnv(ec *errConfig, getenv func(string) string, baseURL string) []OAuthProviderConfig {
 	raw := strings.TrimSpace(getenv("OAUTH_PROVIDER_IDS"))
-	if raw == "" {
-		return nil
-	}
 	var seenPrefix map[string]bool
+	knownIDs := map[string]bool{}
 	var providers []OAuthProviderConfig
-	for _, id := range strings.Split(raw, ",") {
-		id = strings.TrimSpace(id)
-		if id == "" {
-			ec.addf("OAUTH_PROVIDER_IDS: empty provider id in list")
-			continue
+	if raw != "" {
+		for _, id := range strings.Split(raw, ",") {
+			id = strings.TrimSpace(id)
+			if id == "" {
+				ec.addf("OAUTH_PROVIDER_IDS: empty provider id in list")
+				continue
+			}
+			// Коллизия по env-префиксу: разные id с одинаковым префиксом
+			// (Google+google) читали бы одни и те же переменные.
+			prefix := providerIDPrefix(id)
+			if seenPrefix[prefix] {
+				ec.addf("OAUTH_PROVIDER_IDS: duplicate provider prefix %q", prefix)
+				continue
+			}
+			if seenPrefix == nil {
+				seenPrefix = map[string]bool{}
+			}
+			seenPrefix[prefix] = true
+			knownIDs[id] = true
+			providers = append(providers, oauthProviderEnv(ec, getenv, baseURL, id))
 		}
-		// Коллизия по env-префиксу: разные id с одинаковым префиксом
-		// (Google+google) читали бы одни и те же переменные.
-		prefix := providerIDPrefix(id)
-		if seenPrefix[prefix] {
-			ec.addf("OAUTH_PROVIDER_IDS: duplicate provider prefix %q", prefix)
-			continue
-		}
-		if seenPrefix == nil {
-			seenPrefix = map[string]bool{}
-		}
-		seenPrefix[prefix] = true
-		providers = append(providers, oauthProviderEnv(ec, getenv, baseURL, id))
+	}
+
+	trustEmailIDs := parseProviderIDPolicy(ec, getenv, "OAUTH_TRUST_EMAIL_PROVIDER_IDS", knownIDs)
+	subjectAsSubIDs := parseProviderIDPolicy(ec, getenv, "OAUTH_SUBJECT_AS_SUB_PROVIDER_IDS", knownIDs)
+	for i := range providers {
+		providers[i].TrustEmailForLinking = trustEmailIDs[providers[i].ID]
+		providers[i].SubjectAsSub = subjectAsSubIDs[providers[i].ID]
 	}
 	return providers
 }
 
-// oauthProviderEnv читает переменные одного провайдера. CLIENT_ID,
-// AUTH_URL и TOKEN_URL обязательны; недостающие собираются в одну
-// агрегированную ошибку.
+// parseProviderIDPolicy читает список id провайдеров политики goauth и
+// проверяет fail-fast, что каждый id присутствует в OAUTH_PROVIDER_IDS.
+func parseProviderIDPolicy(ec *errConfig, getenv func(string) string, name string, knownIDs map[string]bool) map[string]bool {
+	raw := strings.TrimSpace(getenv(name))
+	if raw == "" {
+		return nil
+	}
+	set := map[string]bool{}
+	for _, id := range strings.Split(raw, ",") {
+		id = strings.TrimSpace(id)
+		if id == "" {
+			ec.addf("%s: empty provider id in list", name)
+			continue
+		}
+		if !knownIDs[id] {
+			ec.addf("%s: unknown provider id %q (not in OAUTH_PROVIDER_IDS)", name, id)
+			continue
+		}
+		set[id] = true
+	}
+	return set
+}
+
+// isValidHTTPURL проверяет, что строка является абсолютным http(s) URL.
+func isValidHTTPURL(raw string) bool {
+	u, err := url.Parse(raw)
+	return err == nil && (u.Scheme == "http" || u.Scheme == "https") && u.Host != ""
+}
+
+// oauthProviderEnv читает переменные одного провайдера с учётом пресета KIND.
+// Для OIDC с непустым ISSUER пустые AUTH_URL/TOKEN_URL допускаются (заполняются
+// через OIDC Discovery в main.go); для non-OIDC оба URL обязательны.
 func oauthProviderEnv(ec *errConfig, getenv func(string) string, baseURL, id string) OAuthProviderConfig {
 	prefix := "OAUTH_" + providerIDPrefix(id) + "_"
 	env := func(suffix string) string { return strings.TrimSpace(getenv(prefix + suffix)) }
 
-	p := OAuthProviderConfig{ID: id}
-	p.ClientID = env("CLIENT_ID")
-	p.ClientSecret = env("CLIENT_SECRET")
-	p.Issuer = env("ISSUER")
-	p.AuthURL = env("AUTH_URL")
-	p.TokenURL = env("TOKEN_URL")
-	p.JWKSURL = env("JWKS_URL")
-	p.UserInfoURL = env("USERINFO_URL")
-	p.RedirectURL = env("REDIRECT_URL")
-	if p.RedirectURL == "" {
-		p.RedirectURL = strings.TrimRight(baseURL, "/") + "/oauth/" + id + "/callback"
+	p := OAuthProviderConfig{
+		ID:           id,
+		ClientID:     env("CLIENT_ID"),
+		ClientSecret: env("CLIENT_SECRET"),
+		Issuer:       env("ISSUER"),
+		AuthURL:      env("AUTH_URL"),
+		TokenURL:     env("TOKEN_URL"),
+		JWKSURL:      env("JWKS_URL"),
+		UserInfoURL:  env("USERINFO_URL"),
+		EmailsURL:    env("EMAILS_URL"),
+		RedirectURL:  strings.TrimRight(baseURL, "/") + "/oauth/" + id + "/callback",
 	}
+
+	kind := strings.ToLower(env("KIND"))
+	if kind == "" {
+		switch id {
+		case "google", "github":
+			kind = id
+		default:
+			if p.Issuer != "" {
+				kind = "oidc"
+			} else {
+				kind = "oauth2"
+			}
+		}
+	}
+	switch kind {
+	case "google", "github", "oidc", "oauth2":
+		p.Kind = kind
+	default:
+		ec.addf("%sKIND: must be one of google, github, oidc, oauth2 (got %q)", prefix, kind)
+	}
+
+	var defaultScopes []string
+	var defaultOIDC bool
+	switch p.Kind {
+	case "google":
+		if p.Issuer == "" {
+			p.Issuer = "https://accounts.google.com"
+		}
+		if p.AuthURL == "" {
+			p.AuthURL = "https://accounts.google.com/o/oauth2/v2/auth"
+		}
+		if p.TokenURL == "" {
+			p.TokenURL = "https://oauth2.googleapis.com/token"
+		}
+		defaultScopes = []string{"openid", "profile", "email"}
+		defaultOIDC = true
+	case "github":
+		if p.AuthURL == "" {
+			p.AuthURL = "https://github.com/login/oauth/authorize"
+		}
+		if p.TokenURL == "" {
+			p.TokenURL = "https://github.com/login/oauth/access_token"
+		}
+		if p.UserInfoURL == "" {
+			p.UserInfoURL = "https://api.github.com/user"
+		}
+		if p.EmailsURL == "" {
+			p.EmailsURL = "https://api.github.com/user/emails"
+		}
+		defaultScopes = []string{"read:user", "user:email"}
+		defaultOIDC = false
+	case "oidc":
+		defaultScopes = []string{"openid", "profile", "email"}
+		defaultOIDC = true
+	default:
+		defaultScopes = []string{"openid", "profile", "email"}
+		defaultOIDC = p.Issuer != ""
+	}
+
 	if raw := env("SCOPES"); raw != "" {
 		for _, s := range strings.Split(raw, ",") {
 			if s = strings.TrimSpace(s); s != "" {
@@ -261,20 +360,37 @@ func oauthProviderEnv(ec *errConfig, getenv func(string) string, baseURL, id str
 			}
 		}
 	} else {
-		p.Scopes = []string{"openid", "profile", "email"}
+		p.Scopes = defaultScopes
 	}
-	p.OIDC = boolEnv(ec, getenv, prefix+"OIDC", p.Issuer != "")
-	p.TrustEmailForLinking = boolEnv(ec, getenv, prefix+"TRUST_EMAIL_FOR_LINKING", false)
-	p.SubjectAsSub = boolEnv(ec, getenv, prefix+"SUBJECT_AS_SUB", false)
+	p.OIDC = boolEnv(ec, getenv, prefix+"OIDC", defaultOIDC)
 
 	if p.ClientID == "" {
 		ec.addf("%sCLIENT_ID is required", prefix)
 	}
-	if p.AuthURL == "" {
-		ec.addf("%sAUTH_URL is required", prefix)
+	if p.Issuer != "" && !isValidHTTPURL(p.Issuer) {
+		ec.addf("%sISSUER must be an absolute http(s) URL (got %q)", prefix, p.Issuer)
 	}
-	if p.TokenURL == "" {
-		ec.addf("%sTOKEN_URL is required", prefix)
+	if p.OIDC && p.Issuer == "" {
+		ec.addf("%sISSUER is required when OIDC is enabled", prefix)
+	}
+	if !p.OIDC || p.Issuer == "" {
+		if p.AuthURL == "" {
+			ec.addf("%sAUTH_URL is required", prefix)
+		}
+		if p.TokenURL == "" {
+			ec.addf("%sTOKEN_URL is required", prefix)
+		}
+	}
+	for _, u := range []struct{ name, val string }{
+		{"AUTH_URL", p.AuthURL},
+		{"TOKEN_URL", p.TokenURL},
+		{"JWKS_URL", p.JWKSURL},
+		{"USERINFO_URL", p.UserInfoURL},
+		{"EMAILS_URL", p.EmailsURL},
+	} {
+		if u.val != "" && !isValidHTTPURL(u.val) {
+			ec.addf("%s%s must be an absolute http(s) URL (got %q)", prefix, u.name, u.val)
+		}
 	}
 	return p
 }

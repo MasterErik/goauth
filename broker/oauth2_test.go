@@ -59,13 +59,18 @@ type fakeProvider struct {
 	userinfoStatus int
 	userinfoBody   string
 	userinfoSub    string
+	emailsStatus   int
+	emailsBody     string
 
-	mu            sync.Mutex
-	tokenHits     int
-	userinfoHits  int
-	jwksHits      int
-	verifierSeen  string
-	expectedNonce string // выставляет тест после BeginOAuthFlow
+	mu             sync.Mutex
+	tokenHits      int
+	userinfoHits   int
+	emailsHits     int
+	jwksHits       int
+	userinfoAccept string
+	emailsAccept   string
+	verifierSeen   string
+	expectedNonce  string // выставляет тест после BeginOAuthFlow
 }
 
 func newFakeProvider(t *testing.T, key *rsa.PrivateKey, now func() time.Time) *fakeProvider {
@@ -83,6 +88,7 @@ func newFakeProvider(t *testing.T, key *rsa.PrivateKey, now func() time.Time) *f
 	mux.HandleFunc("/token", p.handleToken)
 	mux.HandleFunc("/jwks", p.handleJWKS)
 	mux.HandleFunc("/userinfo", p.handleUserInfo)
+	mux.HandleFunc("/user/emails", p.handleEmails)
 	p.srv = httptest.NewServer(mux)
 	t.Cleanup(p.srv.Close)
 	return p
@@ -231,6 +237,7 @@ func (p *fakeProvider) jwksFetches() int {
 func (p *fakeProvider) handleUserInfo(w http.ResponseWriter, r *http.Request) {
 	p.mu.Lock()
 	p.userinfoHits++
+	p.userinfoAccept = r.Header.Get("Accept")
 	status := p.userinfoStatus
 	body := p.userinfoBody
 	sub := p.subject
@@ -258,6 +265,41 @@ func (p *fakeProvider) handleUserInfo(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+func (p *fakeProvider) handleEmails(w http.ResponseWriter, r *http.Request) {
+	p.mu.Lock()
+	p.emailsHits++
+	p.emailsAccept = r.Header.Get("Accept")
+	status := p.emailsStatus
+	body := p.emailsBody
+	p.mu.Unlock()
+	if r.Header.Get("Authorization") == "" {
+		http.Error(w, "no token", http.StatusUnauthorized)
+		return
+	}
+	if status != 0 {
+		http.Error(w, "emails error", status)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	if body != "" {
+		_, _ = w.Write([]byte(body))
+		return
+	}
+	_, _ = w.Write([]byte("[]"))
+}
+
+func (p *fakeProvider) emailsFetches() int {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.emailsHits
+}
+
+func (p *fakeProvider) acceptHeaders() (userinfo, emails string) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.userinfoAccept, p.emailsAccept
+}
+
 // plain-провайдер (facebook-style): /token без id_token.
 func newPlainProvider(t *testing.T, now func() time.Time) *fakeProvider {
 	t.Helper()
@@ -277,6 +319,7 @@ func newPlainProvider(t *testing.T, now func() time.Time) *fakeProvider {
 		})
 	})
 	mux.HandleFunc("/userinfo", p.handleUserInfo)
+	mux.HandleFunc("/user/emails", p.handleEmails)
 	p.srv = httptest.NewServer(mux)
 	t.Cleanup(p.srv.Close)
 	return p
@@ -312,6 +355,14 @@ func oauthEnv(t *testing.T, prov *fakeProvider, clock *testClock, opts ...func(*
 			AuthURL:     prov.srv.URL + "/authorize", TokenURL: prov.srv.URL + "/token",
 			UserInfoURL: prov.srv.URL + "/userinfo",
 			Scopes:      []string{"email"}, OIDC: false, TrustEmailForLinking: true,
+		},
+		"github": {
+			ClientID: "gh-client", ClientSecret: "gh-secret",
+			RedirectURL: "https://auth.example.com/oauth/github/callback",
+			AuthURL:     prov.srv.URL + "/authorize", TokenURL: prov.srv.URL + "/token",
+			UserInfoURL: prov.srv.URL + "/userinfo",
+			EmailsURL:   prov.srv.URL + "/user/emails",
+			Scopes:      []string{"read:user", "user:email"}, OIDC: false, TrustEmailForLinking: true,
 		},
 	}
 	svc, err := NewAuthService(cfg)
@@ -349,6 +400,14 @@ func TestUpstreamTimeout(t *testing.T) {
 		e := oauthEnv(t, p, clock, cfgMut)
 		prov := e.svc.cfg.Providers["facebook"]
 		_, err := e.svc.fetchUserInfo(context.Background(), prov, &oauth2.Token{AccessToken: "x"})
+		if !errors.Is(err, ErrOAuthFailed) {
+			t.Fatalf("want ErrOAuthFailed, got %v", err)
+		}
+	})
+	t.Run("emails", func(t *testing.T) {
+		e := oauthEnv(t, p, clock, cfgMut)
+		prov := e.svc.cfg.Providers["github"]
+		_, err := e.svc.fetchVerifiedEmail(context.Background(), prov, &oauth2.Token{AccessToken: "x"})
 		if !errors.Is(err, ErrOAuthFailed) {
 			t.Fatalf("want ErrOAuthFailed, got %v", err)
 		}
@@ -1143,5 +1202,415 @@ func TestOAuthPKCECodeChallengeS256(t *testing.T) {
 	wantChallenge := base64.RawURLEncoding.EncodeToString(sum[:])
 	if got := q.Get("code_challenge"); got != wantChallenge {
 		t.Fatalf("code_challenge = %q, want %q", got, wantChallenge)
+	}
+}
+
+func TestFlexibleIDUnmarshal(t *testing.T) {
+	cases := []struct {
+		name    string
+		raw     string
+		want    string
+		wantErr bool
+	}{
+		{name: "string", raw: `"12345"`, want: "12345"},
+		{name: "opaque string", raw: `"user-abc"`, want: "user-abc"},
+		{name: "integer", raw: `12345`, want: "12345"},
+		{name: "zero", raw: `0`, want: "0"},
+		{name: "large int", raw: `9007199254740993`, want: "9007199254740993"},
+		{name: "float", raw: `12.34`, wantErr: true},
+		{name: "float zero frac", raw: `12.0`, wantErr: true},
+		{name: "exponent", raw: `1e5`, wantErr: true},
+		{name: "bool true", raw: `true`, wantErr: true},
+		{name: "bool false", raw: `false`, wantErr: true},
+		{name: "object", raw: `{"id":1}`, wantErr: true},
+		{name: "array", raw: `[1]`, wantErr: true},
+		{name: "empty string", raw: `""`, wantErr: true},
+		{name: "whitespace string", raw: `"   "`, wantErr: true},
+		{name: "null", raw: `null`, wantErr: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var got flexibleID
+			err := json.Unmarshal([]byte(tc.raw), &got)
+			if tc.wantErr {
+				if err == nil {
+					t.Fatalf("expected error for %s, got %q", tc.raw, got)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("unexpected error for %s: %v", tc.raw, err)
+			}
+			if string(got) != tc.want {
+				t.Fatalf("got %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestOAuthUserInfoNumericIDAndAcceptHeader(t *testing.T) {
+	cases := []struct {
+		name         string
+		userinfoBody string
+		wantSubject  string
+		wantEmail    string
+		wantErr      error
+	}{
+		{
+			name:         "numeric id",
+			userinfoBody: `{"id":987654321,"email":"num@example.com","email_verified":true}`,
+			wantSubject:  "987654321",
+			wantEmail:    "num@example.com",
+		},
+		{
+			name:         "numeric sub",
+			userinfoBody: `{"sub":424242,"email":"numsub@example.com","email_verified":true}`,
+			wantSubject:  "424242",
+			wantEmail:    "numsub@example.com",
+		},
+		{
+			name:         "non-integer id rejected",
+			userinfoBody: `{"id":12.34,"email":"bad@example.com","email_verified":true}`,
+			wantErr:      ErrOAuthFailed,
+		},
+		{
+			name:         "bool id rejected",
+			userinfoBody: `{"id":true,"email":"bad@example.com","email_verified":true}`,
+			wantErr:      ErrOAuthFailed,
+		},
+		{
+			name:         "empty id rejected",
+			userinfoBody: `{"id":"","email":"bad@example.com","email_verified":true}`,
+			wantErr:      ErrOAuthFailed,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			clock := &testClock{t: time.Unix(1_700_000_000, 0).UTC()}
+			prov := newPlainProvider(t, clock.Now)
+			prov.userinfoBody = tc.userinfoBody
+			e := oauthEnv(t, prov, clock)
+
+			res, _, _, err := beginAndCallback(t, e, prov, "github")
+			if tc.wantErr != nil {
+				if !errors.Is(err, tc.wantErr) {
+					t.Fatalf("err=%v, want %v", err, tc.wantErr)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("callback: %v", err)
+			}
+			if res.Status != LoginSuccess {
+				t.Fatalf("status=%v, want LoginSuccess", res.Status)
+			}
+			uiAccept, _ := prov.acceptHeaders()
+			if uiAccept != "application/json" {
+				t.Errorf("userinfo Accept = %q, want application/json", uiAccept)
+			}
+			wantLink := "github:" + tc.wantSubject
+			if len(e.fake.links) != 1 || e.fake.links[0] != wantLink {
+				t.Fatalf("links = %v, want [%s]", e.fake.links, wantLink)
+			}
+			stored, ok := e.fake.userByEmailDirect(tc.wantEmail)
+			if !ok || !stored.EmailVerified {
+				t.Fatalf("stored user missing or unverified: ok=%v user=%+v", ok, stored)
+			}
+			// Повторный вход с тем же числовым id находит того же пользователя.
+			res2, _, _, err := beginAndCallback(t, e, prov, "github")
+			if err != nil || res2.User.UserID != stored.ID {
+				t.Fatalf("returning login: res=%+v err=%v", res2, err)
+			}
+		})
+	}
+}
+
+func TestOAuthEmailsURL(t *testing.T) {
+	cases := []struct {
+		name             string
+		providerID       string
+		userinfoBody     string
+		emailsBody       string
+		emailsStatus     int
+		emailsDelay      time.Duration
+		preCreateLocal   string
+		localConfirmed   bool
+		wantEmail        string
+		wantVerified     bool
+		wantEmailsCalls  int
+		wantErr          error
+		expectLinkedOnly bool
+	}{
+		{
+			name:            "primary and verified preferred",
+			providerID:      "github",
+			userinfoBody:    `{"id":101,"email":null}`,
+			emailsBody:      `[{"email":"secondary@example.com","primary":false,"verified":true},{"email":"Primary@Example.com","primary":true,"verified":true}]`,
+			wantEmail:       "primary@example.com",
+			wantVerified:    true,
+			wantEmailsCalls: 1,
+		},
+		{
+			name:            "first verified fallback when primary unverified",
+			providerID:      "github",
+			userinfoBody:    `{"id":102}`,
+			emailsBody:      `[{"email":"unverified-primary@example.com","primary":true,"verified":false},{"email":"first-verified@example.com","primary":false,"verified":true},{"email":"second-verified@example.com","primary":false,"verified":true}]`,
+			wantEmail:       "first-verified@example.com",
+			wantVerified:    true,
+			wantEmailsCalls: 1,
+		},
+		{
+			name:            "only unverified ignored on new account",
+			providerID:      "github",
+			userinfoBody:    `{"id":103}`,
+			emailsBody:      `[{"email":"nope@example.com","primary":true,"verified":false}]`,
+			wantEmailsCalls: 1,
+			wantErr:         ErrOAuthEmailRequired,
+		},
+		{
+			name:            "empty emails list on new account",
+			providerID:      "github",
+			userinfoBody:    `{"id":104}`,
+			emailsBody:      `[]`,
+			wantEmailsCalls: 1,
+			wantErr:         ErrOAuthEmailRequired,
+		},
+		{
+			name:            "skipped when userinfo already verified",
+			providerID:      "github",
+			userinfoBody:    `{"id":105,"email":"direct@example.com","email_verified":true}`,
+			emailsBody:      `[{"email":"other@example.com","primary":true,"verified":true}]`,
+			wantEmail:       "direct@example.com",
+			wantVerified:    true,
+			wantEmailsCalls: 0,
+		},
+		{
+			name:            "emails http 500 fails",
+			providerID:      "github",
+			userinfoBody:    `{"id":106}`,
+			emailsStatus:    http.StatusInternalServerError,
+			wantEmailsCalls: 1,
+			wantErr:         ErrOAuthFailed,
+		},
+		{
+			name:            "emails bad json fails",
+			providerID:      "github",
+			userinfoBody:    `{"id":107}`,
+			emailsBody:      `{bad`,
+			wantEmailsCalls: 1,
+			wantErr:         ErrOAuthFailed,
+		},
+		{
+			name:            "emails timeout fails",
+			providerID:      "github",
+			userinfoBody:    `{"id":108}`,
+			emailsDelay:     120 * time.Millisecond,
+			wantEmailsCalls: 1,
+			wantErr:         ErrOAuthFailed,
+		},
+		{
+			name:             "github links confirmed local account via emails url",
+			providerID:       "github",
+			userinfoBody:     `{"id":109}`,
+			emailsBody:       `[{"email":"confirmed@example.com","primary":true,"verified":true}]`,
+			preCreateLocal:   "confirmed@example.com",
+			localConfirmed:   true,
+			wantEmail:        "confirmed@example.com",
+			wantVerified:     true,
+			wantEmailsCalls:  1,
+			expectLinkedOnly: true,
+		},
+		{
+			name:            "github refuses linking unconfirmed local account",
+			providerID:      "github",
+			userinfoBody:    `{"id":110}`,
+			emailsBody:      `[{"email":"unconfirmed@example.com","primary":true,"verified":true}]`,
+			preCreateLocal:  "unconfirmed@example.com",
+			localConfirmed:  false,
+			wantEmailsCalls: 1,
+			wantErr:         ErrOAuthLinkingDenied,
+		},
+		{
+			name:            "facebook guard denies linking even with emails url",
+			providerID:      "facebook",
+			userinfoBody:    `{"id":111}`,
+			emailsBody:      `[{"email":"fb-local@example.com","primary":true,"verified":true}]`,
+			preCreateLocal:  "fb-local@example.com",
+			localConfirmed:  true,
+			wantEmailsCalls: 1,
+			wantErr:         ErrOAuthLinkingDenied,
+		},
+		{
+			name:            "facebook new account via emails url stays unverified",
+			providerID:      "facebook",
+			userinfoBody:    `{"id":112}`,
+			emailsBody:      `[{"email":"fb-new@example.com","primary":true,"verified":true}]`,
+			wantEmail:       "fb-new@example.com",
+			wantVerified:    false,
+			wantEmailsCalls: 1,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			clock := &testClock{t: time.Unix(1_700_000_000, 0).UTC()}
+			prov := newPlainProvider(t, clock.Now)
+			prov.userinfoBody = tc.userinfoBody
+			prov.emailsStatus = tc.emailsStatus
+			prov.emailsBody = tc.emailsBody
+			if tc.emailsDelay > 0 {
+				block := make(chan struct{})
+				t.Cleanup(func() { close(block) })
+				mux := http.NewServeMux()
+				mux.HandleFunc("/token", func(w http.ResponseWriter, r *http.Request) {
+					w.Header().Set("Content-Type", "application/json")
+					_ = json.NewEncoder(w).Encode(map[string]any{
+						"access_token": "gh-access", "token_type": "Bearer", "expires_in": 3600,
+					})
+				})
+				mux.HandleFunc("/userinfo", prov.handleUserInfo)
+				mux.HandleFunc("/user/emails", func(w http.ResponseWriter, r *http.Request) {
+					prov.mu.Lock()
+					prov.emailsHits++
+					prov.mu.Unlock()
+					select {
+					case <-time.After(tc.emailsDelay):
+					case <-block:
+					}
+					_, _ = w.Write([]byte(`[]`))
+				})
+				prov.srv.Close()
+				prov.srv = httptest.NewServer(mux)
+				t.Cleanup(prov.srv.Close)
+			}
+
+			var opts []func(*Config)
+			if tc.emailsDelay > 0 {
+				opts = append(opts, func(c *Config) { c.UpstreamTimeout = 40 * time.Millisecond })
+			}
+			e := oauthEnv(t, prov, clock, opts...)
+			if tc.providerID == "facebook" {
+				fb := e.svc.cfg.Providers["facebook"]
+				fb.EmailsURL = prov.srv.URL + "/user/emails"
+				fb.TrustEmailForLinking = true
+				e.svc.cfg.Providers["facebook"] = fb
+			}
+			if tc.preCreateLocal != "" {
+				if tc.localConfirmed {
+					e.registerConfirmed(t, tc.preCreateLocal, "password-123")
+				} else if err := e.svc.Register(context.Background(), tc.preCreateLocal, "password-123"); err != nil {
+					t.Fatalf("register unconfirmed: %v", err)
+				}
+			}
+
+			res, _, _, err := beginAndCallback(t, e, prov, tc.providerID)
+			if got := prov.emailsFetches(); got != tc.wantEmailsCalls {
+				t.Errorf("emails hits = %d, want %d", got, tc.wantEmailsCalls)
+			}
+			if tc.wantErr != nil {
+				if !errors.Is(err, tc.wantErr) {
+					t.Fatalf("err=%v, want %v", err, tc.wantErr)
+				}
+				if e.fake.sessionCount() != 0 {
+					t.Fatal("no session may be created on error")
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("callback: %v", err)
+			}
+			if res.Status != LoginSuccess {
+				t.Fatalf("status=%v, want LoginSuccess", res.Status)
+			}
+			if tc.wantEmailsCalls > 0 {
+				_, emailsAccept := prov.acceptHeaders()
+				if emailsAccept != "application/json" {
+					t.Errorf("emails Accept = %q, want application/json", emailsAccept)
+				}
+			}
+			stored, ok := e.fake.userByEmailDirect(tc.wantEmail)
+			if !ok {
+				t.Fatalf("user %q not found", tc.wantEmail)
+			}
+			if !tc.expectLinkedOnly && stored.EmailVerified != tc.wantVerified {
+				t.Errorf("stored.EmailVerified = %v, want %v", stored.EmailVerified, tc.wantVerified)
+			}
+		})
+	}
+}
+
+func TestOAuthDefaultEmailNeverAutoVerified(t *testing.T) {
+	cases := []struct {
+		name           string
+		userinfoBody   string
+		preCreateLocal string
+		wantEmail      string
+		wantVerified   bool
+		wantErr        error
+	}{
+		{
+			name:         "default_email fallback stays unverified",
+			userinfoBody: `{"sub":"ya-1","default_email":"ya1@example.com"}`,
+			wantEmail:    "ya1@example.com",
+			wantVerified: false,
+		},
+		{
+			name:         "default_email ignores email_verified=true",
+			userinfoBody: `{"sub":"ya-2","default_email":"ya2@example.com","email_verified":true}`,
+			wantEmail:    "ya2@example.com",
+			wantVerified: false,
+		},
+		{
+			name:           "default_email cannot link confirmed local account",
+			userinfoBody:   `{"sub":"ya-3","default_email":"ya3@example.com","email_verified":true}`,
+			preCreateLocal: "ya3@example.com",
+			wantErr:        ErrOAuthLinkingDenied,
+		},
+		{
+			name:         "explicit email wins over default_email",
+			userinfoBody: `{"sub":"ya-4","email":"real@example.com","default_email":"fallback@example.com","email_verified":true}`,
+			wantEmail:    "real@example.com",
+			wantVerified: true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			clock := &testClock{t: time.Unix(1_700_000_000, 0).UTC()}
+			prov := newPlainProvider(t, clock.Now)
+			prov.userinfoBody = tc.userinfoBody
+			e := oauthEnv(t, prov, clock)
+			gh := e.svc.cfg.Providers["github"]
+			gh.EmailsURL = "" // проверяем поведение чистого /userinfo без /user/emails
+			e.svc.cfg.Providers["github"] = gh
+
+			if tc.preCreateLocal != "" {
+				e.registerConfirmed(t, tc.preCreateLocal, "password-123")
+			}
+
+			res, _, _, err := beginAndCallback(t, e, prov, "github")
+			if tc.wantErr != nil {
+				if !errors.Is(err, tc.wantErr) {
+					t.Fatalf("err=%v, want %v", err, tc.wantErr)
+				}
+				if len(e.fake.links) != 0 || e.fake.sessionCount() != 0 {
+					t.Fatal("denied linking must not create link or session")
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("callback: %v", err)
+			}
+			if res.Status != LoginSuccess {
+				t.Fatalf("status=%v, want LoginSuccess", res.Status)
+			}
+			stored, ok := e.fake.userByEmailDirect(tc.wantEmail)
+			if !ok {
+				t.Fatalf("user %q not found", tc.wantEmail)
+			}
+			if stored.EmailVerified != tc.wantVerified {
+				t.Errorf("stored.EmailVerified = %v, want %v", stored.EmailVerified, tc.wantVerified)
+			}
+		})
 	}
 }
