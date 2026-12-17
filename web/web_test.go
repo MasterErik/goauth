@@ -2605,3 +2605,37 @@ func TestCSPAllowsCrossOriginRedirectsAfterFormPost(t *testing.T) {
 		}
 	})
 }
+
+// Один провайдер: /login?request_id=... редиректит сразу на его begin
+// (страницы выбора нет); прямой /login без request_id остаётся страницей,
+// а с двумя провайдерами страница выбора сохраняется.
+func TestLoginSingleProviderAutoRedirects(t *testing.T) {
+	up := newFakeUpstream(t)
+	env := newMultiProvFedEnv(t, up, nil)
+	env.server.cfg.cfg.OAuthProviders = []string{"google"}
+
+	rid, resp := authorizeStartRequest(t, env, nil)
+	_ = bodyOf(t, resp)
+	if rid == "" {
+		t.Fatalf("expected request_id, got loc=%q", resp.Header.Get("Location"))
+	}
+	rLogin := env.get(t, "/login?request_id="+url.QueryEscape(rid))
+	_ = bodyOf(t, rLogin)
+	mustStatus(t, rLogin, http.StatusSeeOther, "single provider auto redirect")
+	if got, want := rLogin.Header.Get("Location"), "/oauth/google/begin?request_id="+url.QueryEscape(rid); got != want {
+		t.Fatalf("Location = %q, want %q", got, want)
+	}
+
+	// Прямой заход на /login (без request_id) по-прежнему рисует страницу.
+	rDirect := env.get(t, "/login")
+	_ = bodyOf(t, rDirect)
+	mustStatus(t, rDirect, http.StatusOK, "direct /login renders")
+
+	// С двумя провайдерами страница выбора сохраняется.
+	env.server.cfg.cfg.OAuthProviders = []string{"google", "github"}
+	rid2, resp2 := authorizeStartRequest(t, env, nil)
+	_ = bodyOf(t, resp2)
+	rLogin2 := env.get(t, "/login?request_id="+url.QueryEscape(rid2))
+	_ = bodyOf(t, rLogin2)
+	mustStatus(t, rLogin2, http.StatusOK, "two providers render choice page")
+}
