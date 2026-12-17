@@ -387,6 +387,93 @@ func TestPGRestartPendingAuthRequest(t *testing.T) {
 	}
 }
 
+func TestPGNativeClientCustomSchemeAndClaims(t *testing.T) {
+	const nativeID = "omr-ios-test"
+	const customRedir = "scoreomr://auth/callback"
+	ctx := context.Background()
+	pool, err := pgxpool.New(ctx, os.Getenv("GOAUTH_TEST_DATABASE_URL"))
+	if err != nil {
+		t.Fatalf("pgxpool.New: %v", err)
+	}
+	defer pool.Close()
+	if _, err := pool.Exec(ctx,
+		`INSERT INTO auth.clients (client_id, redirect_uris, application_type)
+		 VALUES ($1, $2, 'native') ON CONFLICT (client_id) DO NOTHING`,
+		nativeID, []string{customRedir}); err != nil {
+		t.Fatalf("insert native client: %v", err)
+	}
+
+	env := newPgEnv(t, 0)
+	sum := sha256.Sum256([]byte(testVerifier))
+	challenge := base64.RawURLEncoding.EncodeToString(sum[:])
+	q := url.Values{}
+	q.Set("client_id", nativeID)
+	q.Set("redirect_uri", customRedir)
+	q.Set("response_type", "code")
+	q.Set("scope", "openid profile email")
+	q.Set("state", testState)
+	q.Set("nonce", testNonce)
+	q.Set("code_challenge", challenge)
+	q.Set("code_challenge_method", "S256")
+	resp, err := env.client.Get(env.srv.URL + env.endp["authorization_endpoint"] + "?" + q.Encode())
+	if err != nil {
+		t.Fatalf("native authorize: %v", err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	loc := resp.Header.Get("Location")
+	if resp.StatusCode != http.StatusFound || !strings.HasPrefix(loc, "/login?request_id=") {
+		t.Fatalf("native authorize status=%d loc=%q, want 302 to /login", resp.StatusCode, loc)
+	}
+	u, err := url.Parse(loc)
+	if err != nil {
+		t.Fatalf("parse login url: %v", err)
+	}
+	rid := u.Query().Get("request_id")
+
+	email := pgEmailOf(t, env)
+	out, err := env.storage.PasswordLogin(ctx, rid, email, testPassword)
+	if err != nil || !out.Done {
+		t.Fatalf("login: done=%v err=%v", out.Done, err)
+	}
+	cbPath := env.endp["authorization_endpoint"] + "/callback"
+	cbResp, err := env.client.Get(env.srv.URL + cbPath + "?id=" + url.QueryEscape(rid))
+	if err != nil {
+		t.Fatalf("callback: %v", err)
+	}
+	defer func() { _ = cbResp.Body.Close() }()
+	cbLoc := cbResp.Header.Get("Location")
+	if cbResp.StatusCode != http.StatusFound || !strings.HasPrefix(cbLoc, customRedir+"?") {
+		t.Fatalf("callback status=%d loc=%q, want 302 to %s", cbResp.StatusCode, cbLoc, customRedir)
+	}
+	cbURL, err := url.Parse(cbLoc)
+	if err != nil {
+		t.Fatalf("parse callback loc: %v", err)
+	}
+	code := cbURL.Query().Get("code")
+	form := url.Values{
+		"grant_type":    {"authorization_code"},
+		"code":          {code},
+		"redirect_uri":  {customRedir},
+		"client_id":     {nativeID},
+		"code_verifier": {testVerifier},
+	}
+	status, tr := env.postToken(t, form)
+	if status != http.StatusOK {
+		t.Fatalf("token exchange: %d %+v", status, tr)
+	}
+	at := parseJWT(t, tr.AccessToken)
+	if claimStr(at.Claims, "scope") != "openid profile email" {
+		t.Errorf("access scope=%q, want %q", claimStr(at.Claims, "scope"), "openid profile email")
+	}
+	idt := parseJWT(t, tr.IDToken)
+	if claimStr(idt.Claims, "email") != email {
+		t.Errorf("id_token email=%q, want %q", claimStr(idt.Claims, "email"), email)
+	}
+	if ev, ok := idt.Claims["email_verified"].(bool); !ok || !ev {
+		t.Errorf("id_token email_verified=%v, want true", idt.Claims["email_verified"])
+	}
+}
+
 func pgEmailOf(t *testing.T, e *pgEnv) string {
 	t.Helper()
 	u, err := testDB.UserBySub(context.Background(), e.userSub)

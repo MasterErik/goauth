@@ -15,12 +15,14 @@ import (
 	"net/url"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"golang.org/x/oauth2"
 
 	"github.com/mastererik/goauth/internal/totp"
+	"github.com/mastererik/goauth/store"
 )
 
 // Fake upstream-провайдер: OIDC (token с id_token + JWKS + userinfo)
@@ -1613,4 +1615,688 @@ func TestOAuthDefaultEmailNeverAutoVerified(t *testing.T) {
 			}
 		})
 	}
+}
+
+func rsaJWK(kid string, pub *rsa.PublicKey) map[string]any {
+	return map[string]any{
+		"kty": "RSA",
+		"kid": kid,
+		"use": "sig",
+		"alg": "RS256",
+		"n":   b64url(pub.N.Bytes()),
+		"e":   b64url(big.NewInt(int64(pub.E)).Bytes()),
+	}
+}
+
+func TestOAuthGoogleJWKS(t *testing.T) {
+	keyOld := testRSAKey(t)
+	keyCurrent := testRSAKey(t)
+
+	cases := []struct {
+		name    string
+		signKey *rsa.PrivateKey
+		kid     string
+		wantErr error
+	}{
+		{
+			name:    "google certs multiple RSA keys uses current kid",
+			signKey: keyCurrent,
+			kid:     "google-kid-current",
+		},
+		{
+			name:    "google certs selects rotated previous kid",
+			signKey: keyOld,
+			kid:     "google-kid-old",
+		},
+		{
+			name:    "unknown kid rejected",
+			signKey: keyCurrent,
+			kid:     "google-kid-missing",
+			wantErr: ErrOAuthFailed,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			clock := &testClock{t: time.Unix(1_700_000_000, 0).UTC()}
+			prov := newFakeProvider(t, tc.signKey, clock.Now)
+			prov.kid = tc.kid
+			prov.email = "google-user@example.com"
+			prov.emailVerified = true
+
+			var wellKnownHits atomic.Int32
+			jwksPayload, err := json.Marshal(map[string]any{
+				"keys": []map[string]any{
+					rsaJWK("google-kid-old", keyOld.Public().(*rsa.PublicKey)),
+					rsaJWK("google-kid-current", keyCurrent.Public().(*rsa.PublicKey)),
+				},
+			})
+			if err != nil {
+				t.Fatalf("marshal jwks: %v", err)
+			}
+
+			mux := http.NewServeMux()
+			mux.HandleFunc("/token", prov.handleToken)
+			mux.HandleFunc("/v1/userinfo", prov.handleUserInfo)
+			mux.HandleFunc("/oauth2/v3/certs", func(w http.ResponseWriter, _ *http.Request) {
+				prov.mu.Lock()
+				prov.jwksHits++
+				prov.mu.Unlock()
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write(jwksPayload)
+			})
+			mux.HandleFunc("/.well-known/jwks.json", func(w http.ResponseWriter, _ *http.Request) {
+				wellKnownHits.Add(1)
+				http.NotFound(w, nil)
+			})
+			prov.srv.Close()
+			prov.srv = httptest.NewServer(mux)
+			t.Cleanup(prov.srv.Close)
+
+			e := oauthEnv(t, prov, clock)
+			g := e.svc.cfg.Providers["google"]
+			g.AuthURL = prov.srv.URL + "/o/oauth2/v2/auth"
+			g.TokenURL = prov.srv.URL + "/token"
+			g.Issuer = prov.srv.URL
+			g.JWKSURL = prov.srv.URL + "/oauth2/v3/certs"
+			g.UserInfoURL = prov.srv.URL + "/v1/userinfo"
+			e.svc.cfg.Providers["google"] = g
+
+			res, _, _, err := beginAndCallback(t, e, prov, "google")
+			if got := wellKnownHits.Load(); got != 0 {
+				t.Fatalf("/.well-known/jwks.json hits = %d, want 0 when JWKSURL is set", got)
+			}
+			if tc.wantErr != nil {
+				if !errors.Is(err, tc.wantErr) {
+					t.Fatalf("err = %v, want %v", err, tc.wantErr)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("callback: %v", err)
+			}
+			if res.Status != LoginSuccess {
+				t.Fatalf("status = %v, want LoginSuccess", res.Status)
+			}
+			if got := prov.jwksFetches(); got != 1 {
+				t.Fatalf("certs fetches = %d, want 1", got)
+			}
+			stored, ok := e.fake.userByEmailDirect("google-user@example.com")
+			if !ok || !stored.EmailVerified {
+				t.Fatalf("stored user = %+v (ok=%v), want verified user", stored, ok)
+			}
+		})
+	}
+}
+
+func TestOAuthGitHubEmailsPrimaryVerified(t *testing.T) {
+	cases := []struct {
+		name           string
+		userinfoBody   string
+		emailsBody     string
+		preCreateLocal string
+		wantEmail      string
+		wantVerified   bool
+		wantErr        error
+	}{
+		{
+			name:         "private email in /user resolves primary verified from /user/emails",
+			userinfoBody: `{"id":55001,"login":"octocat","email":null}`,
+			emailsBody: `[
+				{"email":"unverified@example.com","primary":false,"verified":false},
+				{"email":"secondary@example.com","primary":false,"verified":true},
+				{"email":"Octo@Example.COM","primary":true,"verified":true}
+			]`,
+			wantEmail:    "octo@example.com",
+			wantVerified: true,
+		},
+		{
+			name:         "unverified /user email without email_verified falls back to primary verified",
+			userinfoBody: `{"id":55002,"login":"octo2","email":"public-unverified@example.com"}`,
+			emailsBody: `[
+				{"email":"public-unverified@example.com","primary":false,"verified":false},
+				{"email":"Primary-Verified@Example.COM","primary":true,"verified":true},
+				{"email":"other-verified@example.com","primary":false,"verified":true}
+			]`,
+			preCreateLocal: "primary-verified@example.com",
+			wantEmail:      "primary-verified@example.com",
+			wantVerified:   true,
+		},
+		{
+			name:         "primary verified listed first wins over later verified entries",
+			userinfoBody: `{"id":55003,"email":""}`,
+			emailsBody: `[
+				{"email":"PrimaryFirst@Example.com","primary":true,"verified":true},
+				{"email":"later@example.com","primary":false,"verified":true}
+			]`,
+			wantEmail:    "primaryfirst@example.com",
+			wantVerified: true,
+		},
+		{
+			name:         "unverified primary in /user/emails cannot link confirmed account",
+			userinfoBody: `{"id":55004,"email":"public@example.com"}`,
+			emailsBody: `[
+				{"email":"public@example.com","primary":true,"verified":false}
+			]`,
+			preCreateLocal: "public@example.com",
+			wantErr:        ErrOAuthLinkingDenied,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			clock := &testClock{t: time.Unix(1_700_000_000, 0).UTC()}
+			prov := newPlainProvider(t, clock.Now)
+			prov.userinfoBody = tc.userinfoBody
+			prov.emailsBody = tc.emailsBody
+			e := oauthEnv(t, prov, clock)
+
+			if tc.preCreateLocal != "" {
+				e.registerConfirmed(t, tc.preCreateLocal, "password-123")
+			}
+
+			res, _, _, err := beginAndCallback(t, e, prov, "github")
+			if tc.wantErr != nil {
+				if !errors.Is(err, tc.wantErr) {
+					t.Fatalf("err = %v, want %v", err, tc.wantErr)
+				}
+				if e.fake.sessionCount() != 0 {
+					t.Fatal("no session may be created on linking denial")
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("callback: %v", err)
+			}
+			if res.Status != LoginSuccess {
+				t.Fatalf("status = %v, want LoginSuccess", res.Status)
+			}
+			stored, ok := e.fake.userByEmailDirect(tc.wantEmail)
+			if !ok || stored.EmailVerified != tc.wantVerified {
+				t.Fatalf("stored user = %+v (ok=%v), want email=%q verified=%v", stored, ok, tc.wantEmail, tc.wantVerified)
+			}
+		})
+	}
+}
+
+func TestFetchJWKSMixedKeyTypes(t *testing.T) {
+	rsaKey := testRSAKey(t)
+	rsaPub := rsaKey.Public().(*rsa.PublicKey)
+	weakKey, err := rsa.GenerateKey(rand.Reader, 1024)
+	if err != nil {
+		t.Fatalf("weak rsa key: %v", err)
+	}
+
+	cases := []struct {
+		name     string
+		keys     []map[string]any
+		wantKIDs []string
+	}{
+		{
+			name: "telegram mixed OKP + EC + RSA picks only RSA",
+			keys: []map[string]any{
+				{"kty": "OKP", "kid": "tg-eddsa", "use": "sig", "alg": "EdDSA", "crv": "Ed25519", "x": "11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo"},
+				{"kty": "EC", "kid": "tg-es256", "use": "sig", "alg": "ES256", "crv": "P-256", "x": "f83OJ3D2xF1Bg8vub9tLe1gHMzV76e8Tus9uPHvRVEU", "y": "x_FEzRu9m36HLN_tue659LNpXW6pCyStikYjKIWI5a0"},
+				rsaJWK("oidc-1", rsaPub),
+			},
+			wantKIDs: []string{"oidc-1"},
+		},
+		{
+			name: "skips EC, OKP, weak RSA, and invalid RSA fields",
+			keys: []map[string]any{
+				{"kty": "EC", "kid": "ec-1", "crv": "P-256", "x": "abc", "y": "def"},
+				{"kty": "OKP", "kid": "okp-1", "crv": "Ed25519", "x": "abc"},
+				rsaJWK("weak-1024", weakKey.Public().(*rsa.PublicKey)),
+				{"kty": "RSA", "kid": "bad-n", "n": "!!!", "e": "AQAB"},
+				{"kty": "RSA", "kid": "zero-e", "n": b64url(rsaPub.N.Bytes()), "e": "AA"},
+				rsaJWK("valid-rsa", rsaPub),
+			},
+			wantKIDs: []string{"valid-rsa"},
+		},
+		{
+			name: "only EC and OKP yields empty RSA map",
+			keys: []map[string]any{
+				{"kty": "OKP", "kid": "tg-eddsa", "crv": "Ed25519", "x": "11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo"},
+				{"kty": "EC", "kid": "tg-es256", "crv": "P-256", "x": "abc", "y": "def"},
+			},
+			wantKIDs: nil,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				_ = json.NewEncoder(w).Encode(map[string]any{"keys": tc.keys})
+			}))
+			defer srv.Close()
+
+			clock := &testClock{t: time.Unix(1_700_000_000, 0).UTC()}
+			prov := newFakeProvider(t, rsaKey, clock.Now)
+			e := oauthEnv(t, prov, clock)
+
+			got, err := e.svc.fetchJWKS(context.Background(), srv.URL)
+			if err != nil {
+				t.Fatalf("fetchJWKS: %v", err)
+			}
+			if len(got) != len(tc.wantKIDs) {
+				t.Fatalf("len(keys) = %d, want %d (keys=%v)", len(got), len(tc.wantKIDs), got)
+			}
+			for _, kid := range tc.wantKIDs {
+				pub, ok := got[kid]
+				if !ok || pub.N.Cmp(rsaPub.N) != 0 || pub.E != rsaPub.E {
+					t.Fatalf("key %q mismatch: ok=%v pub=%v", kid, ok, pub)
+				}
+			}
+		})
+	}
+}
+
+func TestOAuthTelegramOIDCMixedJWKS(t *testing.T) {
+	rsaKey := testRSAKey(t)
+	rsaPub := rsaKey.Public().(*rsa.PublicKey)
+	mixedJWKS, err := json.Marshal(map[string]any{
+		"keys": []map[string]any{
+			{"kty": "OKP", "kid": "tg-eddsa", "use": "sig", "alg": "EdDSA", "crv": "Ed25519", "x": "11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo"},
+			{"kty": "EC", "kid": "tg-es256", "use": "sig", "alg": "ES256", "crv": "P-256", "x": "f83OJ3D2xF1Bg8vub9tLe1gHMzV76e8Tus9uPHvRVEU", "y": "x_FEzRu9m36HLN_tue659LNpXW6pCyStikYjKIWI5a0"},
+			rsaJWK("oidc-1", rsaPub),
+		},
+	})
+	if err != nil {
+		t.Fatalf("marshal mixed jwks: %v", err)
+	}
+
+	cases := []struct {
+		name      string
+		preLinked bool
+		wantErr   error
+	}{
+		{
+			name:      "unlinked telegram without email returns ErrOAuthEmailRequired",
+			preLinked: false,
+			wantErr:   ErrOAuthEmailRequired,
+		},
+		{
+			name:      "pre-linked telegram signs in via RSA key from mixed JWKS",
+			preLinked: true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			clock := &testClock{t: time.Unix(1_700_000_000, 0).UTC()}
+			prov := newFakeProvider(t, rsaKey, clock.Now)
+			prov.kid = "oidc-1"
+			prov.subject = "99887766"
+			prov.jwksBody = string(mixedJWKS)
+
+			mux := http.NewServeMux()
+			mux.HandleFunc("/token", func(w http.ResponseWriter, r *http.Request) {
+				if err := r.ParseForm(); err != nil {
+					http.Error(w, "bad form", http.StatusBadRequest)
+					return
+				}
+				prov.mu.Lock()
+				prov.tokenHits++
+				nonce := prov.expectedNonce
+				prov.mu.Unlock()
+				now := clock.Now()
+				hb, _ := json.Marshal(map[string]any{"alg": "RS256", "typ": "JWT", "kid": "oidc-1"})
+				// Telegram id_token: openid+profile only, no email/email_verified.
+				cb, _ := json.Marshal(map[string]any{
+					"iss":                prov.srv.URL,
+					"aud":                "tg-bot-id",
+					"sub":                "99887766",
+					"name":               "Telegram User",
+					"preferred_username": "tguser",
+					"nonce":              nonce,
+					"exp":                now.Add(5 * time.Minute).Unix(),
+					"iat":                now.Unix(),
+				})
+				signing := b64url(hb) + "." + b64url(cb)
+				sum := sha256.Sum256([]byte(signing))
+				sig, signErr := rsa.SignPKCS1v15(rand.Reader, rsaKey, stdcrypto.SHA256, sum[:])
+				if signErr != nil {
+					http.Error(w, "sign", http.StatusInternalServerError)
+					return
+				}
+				w.Header().Set("Content-Type", "application/json")
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"access_token": "tg-access",
+					"token_type":   "Bearer",
+					"expires_in":   3600,
+					"id_token":     signing + "." + b64url(sig),
+				})
+			})
+			mux.HandleFunc("/.well-known/jwks.json", prov.handleJWKS)
+			prov.srv.Close()
+			prov.srv = httptest.NewServer(mux)
+			t.Cleanup(prov.srv.Close)
+
+			e := oauthEnv(t, prov, clock)
+			e.svc.cfg.Providers["telegram"] = OAuthProvider{
+				ClientID:    "tg-bot-id",
+				RedirectURL: "https://auth.example.com/oauth/telegram/callback",
+				AuthURL:     prov.srv.URL + "/auth",
+				TokenURL:    prov.srv.URL + "/token",
+				Issuer:      prov.srv.URL,
+				JWKSURL:     prov.srv.URL + "/.well-known/jwks.json",
+				Scopes:      []string{"openid", "profile"},
+				OIDC:        true,
+			}
+
+			var localUserID int64
+			if tc.preLinked {
+				local := e.registerConfirmed(t, "linked-tg@example.com", "password-123")
+				localUserID = local.ID
+				if err := e.fake.LinkFederatedIdentity(context.Background(), local.ID, "telegram", "99887766"); err != nil {
+					t.Fatalf("link telegram: %v", err)
+				}
+			}
+
+			res, _, _, err := beginAndCallback(t, e, prov, "telegram")
+			if tc.wantErr != nil {
+				if !errors.Is(err, tc.wantErr) {
+					t.Fatalf("err = %v, want %v", err, tc.wantErr)
+				}
+				if e.fake.sessionCount() != 0 {
+					t.Fatal("no session may be created for unlinked telegram")
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("callback: %v", err)
+			}
+			if res.Status != LoginSuccess || res.User.UserID != localUserID {
+				t.Fatalf("res = %+v, want LoginSuccess for user %d", res, localUserID)
+			}
+			if got := prov.jwksFetches(); got != 1 {
+				t.Fatalf("jwks fetches = %d, want 1", got)
+			}
+		})
+	}
+}
+
+func TestOAuthSelfServiceLinkFlow(t *testing.T) {
+	setupTelegram := func(t *testing.T, clock *testClock) (*fakeProvider, *testEnv, *rsa.PrivateKey) {
+		t.Helper()
+		rsaKey := testRSAKey(t)
+		prov := newFakeProvider(t, rsaKey, clock.Now)
+		prov.kid = "oidc-1"
+		prov.subject = "99887766"
+		mux := http.NewServeMux()
+		mux.HandleFunc("/token", func(w http.ResponseWriter, r *http.Request) {
+			if err := r.ParseForm(); err != nil {
+				http.Error(w, "bad form", http.StatusBadRequest)
+				return
+			}
+			prov.mu.Lock()
+			prov.tokenHits++
+			nonce := prov.expectedNonce
+			sub := prov.subject
+			prov.mu.Unlock()
+			now := clock.Now()
+			hb, _ := json.Marshal(map[string]any{"alg": "RS256", "typ": "JWT", "kid": "oidc-1"})
+			cb, _ := json.Marshal(map[string]any{
+				"iss":   prov.srv.URL,
+				"aud":   "tg-bot-id",
+				"sub":   sub,
+				"nonce": nonce,
+				"exp":   now.Add(5 * time.Minute).Unix(),
+				"iat":   now.Unix(),
+			})
+			signing := b64url(hb) + "." + b64url(cb)
+			sum := sha256.Sum256([]byte(signing))
+			sig, err := rsa.SignPKCS1v15(rand.Reader, rsaKey, stdcrypto.SHA256, sum[:])
+			if err != nil {
+				http.Error(w, "sign", http.StatusInternalServerError)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"access_token": "tg-access",
+				"token_type":   "Bearer",
+				"expires_in":   3600,
+				"id_token":     signing + "." + b64url(sig),
+			})
+		})
+		mux.HandleFunc("/.well-known/jwks.json", prov.handleJWKS)
+		prov.srv.Close()
+		prov.srv = httptest.NewServer(mux)
+		t.Cleanup(prov.srv.Close)
+
+		e := oauthEnv(t, prov, clock)
+		e.svc.cfg.Providers["telegram"] = OAuthProvider{
+			ClientID:    "tg-bot-id",
+			RedirectURL: "https://auth.example.com/oauth/telegram/callback",
+			AuthURL:     prov.srv.URL + "/auth",
+			TokenURL:    prov.srv.URL + "/token",
+			Issuer:      prov.srv.URL,
+			JWKSURL:     prov.srv.URL + "/.well-known/jwks.json",
+			Scopes:      []string{"openid", "profile"},
+			OIDC:        true,
+		}
+		return prov, e, rsaKey
+	}
+
+	t.Run("verified user links telegram without email and logs in afterwards", func(t *testing.T) {
+		clock := &testClock{t: time.Unix(1_700_000_000, 0).UTC()}
+		prov, e, _ := setupTelegram(t, clock)
+		ctx := context.Background()
+
+		local := e.registerConfirmed(t, "verified-tg@example.com", "password-123")
+		authURL, cookieVal, err := e.svc.BeginOAuthLinkFlow(ctx, "telegram", local.Sub)
+		if err != nil {
+			t.Fatalf("BeginOAuthLinkFlow: %v", err)
+		}
+		if authURL == "" || cookieVal == "" {
+			t.Fatal("expected authURL and cookieVal")
+		}
+		payload, err := e.svc.decryptState(cookieVal)
+		if err != nil {
+			t.Fatalf("decryptState: %v", err)
+		}
+		if payload.LinkSub != local.Sub {
+			t.Fatalf("LinkSub = %q, want %q", payload.LinkSub, local.Sub)
+		}
+		prov.setExpectedNonce(payload.Nonce)
+
+		if err := e.svc.HandleOAuthLinkCallback(ctx, "telegram", "good-code", payload.State, cookieVal, local.Sub); err != nil {
+			t.Fatalf("HandleOAuthLinkCallback: %v", err)
+		}
+		// Now Telegram login without email succeeds for the linked user.
+		res, _, _, err := beginAndCallback(t, e, prov, "telegram")
+		if err != nil {
+			t.Fatalf("subsequent telegram login: %v", err)
+		}
+		if res.Status != LoginSuccess || res.User.UserID != local.ID {
+			t.Fatalf("res = %+v, want LoginSuccess for user %d", res, local.ID)
+		}
+	})
+
+	t.Run("verified user links google OIDC", func(t *testing.T) {
+		clock := &testClock{t: time.Unix(1_700_000_000, 0).UTC()}
+		prov := newFakeProvider(t, testRSAKey(t), clock.Now)
+		prov.email = "different-upstream@example.com"
+		prov.subject = "g-link-sub-1"
+		e := oauthEnv(t, prov, clock)
+		ctx := context.Background()
+
+		local := e.registerConfirmed(t, "local-owner@example.com", "password-123")
+		_, cookieVal, err := e.svc.BeginOAuthLinkFlow(ctx, "google", local.Sub)
+		if err != nil {
+			t.Fatalf("BeginOAuthLinkFlow: %v", err)
+		}
+		payload, err := e.svc.decryptState(cookieVal)
+		if err != nil {
+			t.Fatalf("decryptState: %v", err)
+		}
+		prov.setExpectedNonce(payload.Nonce)
+		if err := e.svc.HandleOAuthLinkCallback(ctx, "google", "good-code", payload.State, cookieVal, local.Sub); err != nil {
+			t.Fatalf("HandleOAuthLinkCallback: %v", err)
+		}
+		u, err := e.fake.UserByFederatedIdentity(ctx, "google", "g-link-sub-1")
+		if err != nil || u.ID != local.ID {
+			t.Fatalf("UserByFederatedIdentity = (%d, %v), want %d", u.ID, err, local.ID)
+		}
+	})
+
+	t.Run("unverified user denied in begin and callback", func(t *testing.T) {
+		clock := &testClock{t: time.Unix(1_700_000_000, 0).UTC()}
+		prov, e, _ := setupTelegram(t, clock)
+		ctx := context.Background()
+
+		if err := e.svc.Register(ctx, "unverified@example.com", "password-123"); err != nil {
+			t.Fatalf("register: %v", err)
+		}
+		unverified, ok := e.fake.userByEmailDirect("unverified@example.com")
+		if !ok {
+			t.Fatal("unverified user not found")
+		}
+		if _, _, err := e.svc.BeginOAuthLinkFlow(ctx, "telegram", unverified.Sub); !errors.Is(err, ErrOAuthLinkingDenied) {
+			t.Fatalf("BeginOAuthLinkFlow unverified = %v, want ErrOAuthLinkingDenied", err)
+		}
+
+		// User verified at begin, then unverified before callback -> denied before token exchange.
+		verified := e.registerConfirmed(t, "downgraded@example.com", "password-123")
+		_, cookieVal, err := e.svc.BeginOAuthLinkFlow(ctx, "telegram", verified.Sub)
+		if err != nil {
+			t.Fatalf("BeginOAuthLinkFlow: %v", err)
+		}
+		payload, err := e.svc.decryptState(cookieVal)
+		if err != nil {
+			t.Fatalf("decryptState: %v", err)
+		}
+		e.fake.mu.Lock()
+		u := e.fake.users[verified.ID]
+		u.EmailVerified = false
+		e.fake.users[verified.ID] = u
+		e.fake.mu.Unlock()
+
+		if err := e.svc.HandleOAuthLinkCallback(ctx, "telegram", "good-code", payload.State, cookieVal, verified.Sub); !errors.Is(err, ErrOAuthLinkingDenied) {
+			t.Fatalf("HandleOAuthLinkCallback unverified = %v, want ErrOAuthLinkingDenied", err)
+		}
+		if tokenHits, _ := prov.hits(); tokenHits != 0 {
+			t.Fatalf("upstream tokenHits = %d, want 0", tokenHits)
+		}
+	})
+
+	t.Run("sub mismatch and cross-flow cookie misuse denied", func(t *testing.T) {
+		clock := &testClock{t: time.Unix(1_700_000_000, 0).UTC()}
+		prov, e, _ := setupTelegram(t, clock)
+		ctx := context.Background()
+
+		userA := e.registerConfirmed(t, "user-a@example.com", "password-123")
+		userB := e.registerConfirmed(t, "user-b@example.com", "password-123")
+
+		_, linkCookie, err := e.svc.BeginOAuthLinkFlow(ctx, "telegram", userA.Sub)
+		if err != nil {
+			t.Fatalf("BeginOAuthLinkFlow: %v", err)
+		}
+		linkPayload, err := e.svc.decryptState(linkCookie)
+		if err != nil {
+			t.Fatalf("decryptState: %v", err)
+		}
+
+		// Wrong currentUserSub -> ErrOAuthLinkingDenied before upstream exchange.
+		if err := e.svc.HandleOAuthLinkCallback(ctx, "telegram", "good-code", linkPayload.State, linkCookie, userB.Sub); !errors.Is(err, ErrOAuthLinkingDenied) {
+			t.Fatalf("sub mismatch = %v, want ErrOAuthLinkingDenied", err)
+		}
+		if err := e.svc.HandleOAuthLinkCallback(ctx, "telegram", "good-code", linkPayload.State, linkCookie, ""); !errors.Is(err, ErrOAuthLinkingDenied) {
+			t.Fatalf("empty sub = %v, want ErrOAuthLinkingDenied", err)
+		}
+		// Link cookie passed to HandleOAuthCallback -> ErrOAuthFailed.
+		if _, err := e.svc.HandleOAuthCallback(ctx, "telegram", "good-code", linkPayload.State, linkCookie); !errors.Is(err, ErrOAuthFailed) {
+			t.Fatalf("link cookie on login callback = %v, want ErrOAuthFailed", err)
+		}
+		// Login cookie passed to HandleOAuthLinkCallback -> ErrOAuthStateInvalid.
+		_, loginCookie, err := e.svc.BeginOAuthFlow(ctx, "telegram")
+		if err != nil {
+			t.Fatalf("BeginOAuthFlow: %v", err)
+		}
+		loginPayload, err := e.svc.decryptState(loginCookie)
+		if err != nil {
+			t.Fatalf("decryptState: %v", err)
+		}
+		if err := e.svc.HandleOAuthLinkCallback(ctx, "telegram", "good-code", loginPayload.State, loginCookie, userA.Sub); !errors.Is(err, ErrOAuthStateInvalid) {
+			t.Fatalf("login cookie on link callback = %v, want ErrOAuthStateInvalid", err)
+		}
+		if tokenHits, _ := prov.hits(); tokenHits != 0 {
+			t.Fatalf("upstream tokenHits = %d, want 0", tokenHits)
+		}
+	})
+
+	t.Run("conflict when external account already linked to another user", func(t *testing.T) {
+		clock := &testClock{t: time.Unix(1_700_000_000, 0).UTC()}
+		prov, e, _ := setupTelegram(t, clock)
+		ctx := context.Background()
+
+		userA := e.registerConfirmed(t, "owner-a@example.com", "password-123")
+		userB := e.registerConfirmed(t, "owner-b@example.com", "password-123")
+
+		// User A links Telegram subject 99887766.
+		_, cookieA, err := e.svc.BeginOAuthLinkFlow(ctx, "telegram", userA.Sub)
+		if err != nil {
+			t.Fatalf("BeginOAuthLinkFlow A: %v", err)
+		}
+		plA, _ := e.svc.decryptState(cookieA)
+		prov.setExpectedNonce(plA.Nonce)
+		if err := e.svc.HandleOAuthLinkCallback(ctx, "telegram", "good-code", plA.State, cookieA, userA.Sub); err != nil {
+			t.Fatalf("link A: %v", err)
+		}
+
+		// User B attempts to link the same Telegram subject -> ErrConflict.
+		_, cookieB, err := e.svc.BeginOAuthLinkFlow(ctx, "telegram", userB.Sub)
+		if err != nil {
+			t.Fatalf("BeginOAuthLinkFlow B: %v", err)
+		}
+		plB, _ := e.svc.decryptState(cookieB)
+		prov.setExpectedNonce(plB.Nonce)
+		if err := e.svc.HandleOAuthLinkCallback(ctx, "telegram", "good-code", plB.State, cookieB, userB.Sub); !errors.Is(err, store.ErrConflict) {
+			t.Fatalf("conflict link B = %v, want store.ErrConflict", err)
+		}
+	})
+
+	t.Run("deleted user denied in begin and callback", func(t *testing.T) {
+		clock := &testClock{t: time.Unix(1_700_000_000, 0).UTC()}
+		prov, e, _ := setupTelegram(t, clock)
+		ctx := context.Background()
+
+		user := e.registerConfirmed(t, "del-link@example.com", "password-123")
+		_, cookieVal, err := e.svc.BeginOAuthLinkFlow(ctx, "telegram", user.Sub)
+		if err != nil {
+			t.Fatalf("BeginOAuthLinkFlow: %v", err)
+		}
+		pl, _ := e.svc.decryptState(cookieVal)
+
+		if err := e.fake.SoftDeleteUser(ctx, user.ID); err != nil {
+			t.Fatalf("SoftDeleteUser: %v", err)
+		}
+		if _, _, err := e.svc.BeginOAuthLinkFlow(ctx, "telegram", user.Sub); !errors.Is(err, ErrOAuthLinkingDenied) {
+			t.Fatalf("BeginOAuthLinkFlow deleted = %v, want ErrOAuthLinkingDenied", err)
+		}
+		if err := e.svc.HandleOAuthLinkCallback(ctx, "telegram", "good-code", pl.State, cookieVal, user.Sub); !errors.Is(err, ErrOAuthLinkingDenied) {
+			t.Fatalf("HandleOAuthLinkCallback deleted = %v, want ErrOAuthLinkingDenied", err)
+		}
+		if tokenHits, _ := prov.hits(); tokenHits != 0 {
+			t.Fatalf("upstream tokenHits = %d, want 0", tokenHits)
+		}
+	})
+
+	t.Run("missing federated store or unknown user denied", func(t *testing.T) {
+		clock := &testClock{t: time.Unix(1_700_000_000, 0).UTC()}
+		_, e, _ := setupTelegram(t, clock)
+		ctx := context.Background()
+
+		if _, _, err := e.svc.BeginOAuthLinkFlow(ctx, "telegram", "no-such-sub"); !errors.Is(err, ErrOAuthLinkingDenied) {
+			t.Fatalf("unknown user = %v, want ErrOAuthLinkingDenied", err)
+		}
+		e.svc.cfg.Federated = nil
+		if _, _, err := e.svc.BeginOAuthLinkFlow(ctx, "telegram", "any"); !errors.Is(err, ErrFederatedStoreUnavailable) {
+			t.Fatalf("nil federated begin = %v, want ErrFederatedStoreUnavailable", err)
+		}
+		if err := e.svc.HandleOAuthLinkCallback(ctx, "telegram", "c", "s", "ck", "sub"); !errors.Is(err, ErrFederatedStoreUnavailable) {
+			t.Fatalf("nil federated callback = %v, want ErrFederatedStoreUnavailable", err)
+		}
+	})
 }

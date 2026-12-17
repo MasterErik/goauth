@@ -23,6 +23,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/zitadel/oidc/v3/pkg/op"
+
 	"github.com/mastererik/goauth/broker"
 	icrypto "github.com/mastererik/goauth/internal/crypto"
 	"github.com/mastererik/goauth/internal/totp"
@@ -580,6 +582,9 @@ func TestAuthorizeTokenFlow(t *testing.T) {
 	if claimStr(at.Claims, "client_id") != testClientID {
 		t.Errorf("access client_id=%q", claimStr(at.Claims, "client_id"))
 	}
+	if claimStr(at.Claims, "scope") != defaultScopes {
+		t.Errorf("access scope=%q, want %q", claimStr(at.Claims, "scope"), defaultScopes)
+	}
 
 	idt := parseJWT(t, tr.IDToken)
 	verifyJWTSignature(t, idt, keys)
@@ -588,6 +593,15 @@ func TestAuthorizeTokenFlow(t *testing.T) {
 	}
 	if claimStr(idt.Claims, "nonce") != testNonce {
 		t.Errorf("id nonce=%q, want %q", claimStr(idt.Claims, "nonce"), testNonce)
+	}
+	if claimStr(idt.Claims, "email") != testEmail {
+		t.Errorf("id email=%q, want %q", claimStr(idt.Claims, "email"), testEmail)
+	}
+	if ev, ok := idt.Claims["email_verified"].(bool); !ok || !ev {
+		t.Errorf("id email_verified=%v, want true", idt.Claims["email_verified"])
+	}
+	if _, hasScope := idt.Claims["scope"]; hasScope {
+		t.Errorf("id_token unexpectedly has scope claim: %v", idt.Claims["scope"])
 	}
 	amr := claimList(idt.Claims, "amr")
 	if len(amr) != 1 || amr[0] != "pwd" {
@@ -1661,5 +1675,178 @@ func TestPublicInterfacesEnvelopeCompatibility(t *testing.T) {
 	})
 	if !errors.Is(err, ErrInvalidConfig) {
 		t.Fatalf("short derived key err = %v, want ErrInvalidConfig", err)
+	}
+}
+
+func (e *testEnv) authorizeClient(t *testing.T, clientID, redirectURI, scopes string) (string, *http.Response) {
+	t.Helper()
+	q := url.Values{}
+	q.Set("client_id", clientID)
+	q.Set("redirect_uri", redirectURI)
+	q.Set("response_type", "code")
+	q.Set("scope", scopes)
+	q.Set("state", testState)
+	q.Set("nonce", testNonce)
+	q.Set("code_challenge", s256(testVerifier))
+	q.Set("code_challenge_method", "S256")
+	resp, err := e.client.Get(e.srv.URL + e.endpoints["authorization_endpoint"] + "?" + q.Encode())
+	if err != nil {
+		t.Fatalf("authorize: %v", err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	loc := resp.Header.Get("Location")
+	if !strings.HasPrefix(loc, "/login?request_id=") {
+		return "", resp
+	}
+	u, err := url.Parse(loc)
+	if err != nil {
+		t.Fatalf("login url parse: %v", err)
+	}
+	return u.Query().Get("request_id"), resp
+}
+
+func (e *testEnv) callbackRedirect(t *testing.T, requestID string) string {
+	t.Helper()
+	cbPath := e.endpoints["authorization_endpoint"] + "/callback"
+	resp, err := e.client.Get(e.srv.URL + cbPath + "?id=" + url.QueryEscape(requestID))
+	if err != nil {
+		t.Fatalf("callback: %v", err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode != http.StatusFound {
+		body, _ := io.ReadAll(resp.Body)
+		t.Fatalf("callback status %d: %s", resp.StatusCode, body)
+	}
+	return resp.Header.Get("Location")
+}
+
+func TestIDTokenEmailScopeFilteringAndAccessTokenScope(t *testing.T) {
+	t.Run("openid-without-email-omits-email-from-id-token", func(t *testing.T) {
+		env := setupEnv(t, 0)
+		tr := env.fullFlow(t, "openid")
+		idt := parseJWT(t, tr.IDToken)
+		if _, ok := idt.Claims["email"]; ok {
+			t.Errorf("id_token email present without email scope: %v", idt.Claims["email"])
+		}
+		if _, ok := idt.Claims["email_verified"]; ok {
+			t.Errorf("id_token email_verified present without email scope: %v", idt.Claims["email_verified"])
+		}
+		at := parseJWT(t, tr.AccessToken)
+		if got := claimStr(at.Claims, "scope"); got != "openid" {
+			t.Errorf("access scope = %q, want %q", got, "openid")
+		}
+	})
+
+	t.Run("refresh-preserves-access-token-scope", func(t *testing.T) {
+		env := setupEnv(t, 0)
+		const scopes = "openid profile email offline_access"
+		tr := env.fullFlow(t, scopes)
+		status, tr2 := env.refreshGrant(t, tr.RefreshToken)
+		if status != http.StatusOK {
+			t.Fatalf("refresh: %d %+v", status, tr2)
+		}
+		at2 := parseJWT(t, tr2.AccessToken)
+		if got := claimStr(at2.Claims, "scope"); got != scopes {
+			t.Errorf("refreshed access scope = %q, want %q", got, scopes)
+		}
+		idt2 := parseJWT(t, tr2.IDToken)
+		if _, hasScope := idt2.Claims["scope"]; hasScope {
+			t.Errorf("refreshed id_token unexpectedly has scope: %v", idt2.Claims["scope"])
+		}
+		if claimStr(idt2.Claims, "email") != testEmail {
+			t.Errorf("refreshed id_token email = %q, want %q", claimStr(idt2.Claims, "email"), testEmail)
+		}
+	})
+
+	t.Run("GetPrivateClaimsFromRequest-unit", func(t *testing.T) {
+		env := setupEnv(t, 0)
+		ctx := context.Background()
+		got, err := env.storage.GetPrivateClaimsFromRequest(ctx, nil, nil)
+		if err != nil || got != nil {
+			t.Fatalf("nil request: got=%v err=%v, want nil, nil", got, err)
+		}
+		emptyReq := &refreshTokenRequest{}
+		got, err = env.storage.GetPrivateClaimsFromRequest(ctx, emptyReq, nil)
+		if err != nil || got != nil {
+			t.Fatalf("empty scopes: got=%v err=%v, want nil, nil", got, err)
+		}
+		req := &refreshTokenRequest{scopes: []string{"openid", "profile", "email"}}
+		got, err = env.storage.GetPrivateClaimsFromRequest(ctx, req, nil)
+		if err != nil {
+			t.Fatalf("GetPrivateClaimsFromRequest: %v", err)
+		}
+		if got["scope"] != "openid profile email" {
+			t.Fatalf("scope claim = %v, want %q", got["scope"], "openid profile email")
+		}
+	})
+}
+
+func TestClientApplicationTypeAndNativeRedirects(t *testing.T) {
+	if got := newOPClient(store.Client{ApplicationType: "native"}, "/login", time.Minute, nil).ApplicationType(); got != op.ApplicationTypeNative {
+		t.Errorf("native ApplicationType = %v, want ApplicationTypeNative", got)
+	}
+	if got := newOPClient(store.Client{ApplicationType: "web"}, "/login", time.Minute, nil).ApplicationType(); got != op.ApplicationTypeWeb {
+		t.Errorf("web ApplicationType = %v, want ApplicationTypeWeb", got)
+	}
+	if got := newOPClient(store.Client{}, "/login", time.Minute, nil).ApplicationType(); got != op.ApplicationTypeWeb {
+		t.Errorf("empty ApplicationType = %v, want ApplicationTypeWeb", got)
+	}
+
+	env := setupEnv(t, 0)
+	env.fake.mu.Lock()
+	env.fake.clients["native-client"] = store.Client{
+		ClientID:        "native-client",
+		RedirectURIs:    []string{"scoreomr://auth/callback", "http://127.0.0.1/cb"},
+		ApplicationType: "native",
+	}
+	env.fake.clients["web-custom-scheme"] = store.Client{
+		ClientID:        "web-custom-scheme",
+		RedirectURIs:    []string{"scoreomr://auth/callback"},
+		ApplicationType: "web",
+	}
+	env.fake.mu.Unlock()
+
+	for _, redir := range []string{"scoreomr://auth/callback", "http://127.0.0.1:54321/cb"} {
+		rid, resp := env.authorizeClient(t, "native-client", redir, "openid profile email")
+		if resp.StatusCode != http.StatusFound || rid == "" {
+			t.Fatalf("native authorize (%s): status=%d loc=%q", redir, resp.StatusCode, resp.Header.Get("Location"))
+		}
+		env.login(t, rid)
+		loc := env.callbackRedirect(t, rid)
+		if !strings.HasPrefix(loc, redir+"?") {
+			t.Fatalf("native callback loc=%q, want prefix %q", loc, redir+"?")
+		}
+		u, err := url.Parse(loc)
+		if err != nil {
+			t.Fatalf("parse callback loc: %v", err)
+		}
+		code := u.Query().Get("code")
+		if code == "" {
+			t.Fatalf("native callback missing code: %q", loc)
+		}
+		form := url.Values{
+			"grant_type":    {"authorization_code"},
+			"code":          {code},
+			"redirect_uri":  {redir},
+			"client_id":     {"native-client"},
+			"code_verifier": {testVerifier},
+		}
+		status, tr := env.postToken(t, form)
+		if status != http.StatusOK {
+			t.Fatalf("native token exchange (%s): %d %+v", redir, status, tr)
+		}
+		at := parseJWT(t, tr.AccessToken)
+		if claimStr(at.Claims, "scope") != "openid profile email" {
+			t.Errorf("native access scope=%q, want %q", claimStr(at.Claims, "scope"), "openid profile email")
+		}
+		idt := parseJWT(t, tr.IDToken)
+		if claimStr(idt.Claims, "email") != testEmail {
+			t.Errorf("native id_token email=%q, want %q", claimStr(idt.Claims, "email"), testEmail)
+		}
+	}
+
+	rid, resp := env.authorizeClient(t, "web-custom-scheme", "scoreomr://auth/callback", "openid")
+	if rid != "" || (resp.StatusCode == http.StatusFound && strings.Contains(resp.Header.Get("Location"), "/login")) {
+		t.Errorf("web client unexpectedly allowed custom scheme redirect: status=%d loc=%q", resp.StatusCode, resp.Header.Get("Location"))
 	}
 }

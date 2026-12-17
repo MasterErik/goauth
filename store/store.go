@@ -76,6 +76,7 @@ type Client struct {
 	ClientID               string   `column:"client_id"`
 	RedirectURIs           []string `column:"redirect_uris"`
 	PostLogoutRedirectURIs []string `column:"post_logout_redirect_uris"`
+	ApplicationType        string   `column:"application_type"`
 }
 
 // SigningKey — ключ подписи JWT. PrivateKeyEnc — AES-GCM конверт.
@@ -363,6 +364,13 @@ type TotpStore interface {
 	SetBackupCodeHashes(ctx context.Context, userID int64, hashes [][]byte) error
 }
 
+// FederatedIdentity — привязанная внешняя учётная запись пользователя.
+type FederatedIdentity struct {
+	Provider  string    `column:"provider"`
+	Subject   string    `column:"subject"`
+	CreatedAt time.Time `column:"created_at"`
+}
+
 // FederatedIdentityStore — привязка внешних (provider, subject) к локальным пользователям.
 type FederatedIdentityStore interface {
 	// UserByFederatedIdentity возвращает локального пользователя,
@@ -372,6 +380,14 @@ type FederatedIdentityStore interface {
 	// Повторная привязка той же пары к тому же пользователю — успех;
 	// к другому — ErrConflict.
 	LinkFederatedIdentity(ctx context.Context, userID int64, provider, subject string) error
+}
+
+// FederatedIdentityLister — опциональный интерфейс перечисления привязанных
+// внешних учётных записей активного пользователя (профиль и управление
+// привязками); отделён от FederatedIdentityStore, чтобы не ломать существующие
+// реализации.
+type FederatedIdentityLister interface {
+	FederatedIdentitiesByUser(ctx context.Context, userID int64) ([]FederatedIdentity, error)
 }
 
 // SessionToucher — обновление last_seen_at (idle-таймаут) и одиночный отзыв сессии.

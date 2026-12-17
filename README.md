@@ -44,16 +44,20 @@ export DATABASE_URL='postgres://user:pass@localhost:5432/goauth'
 export ISSUER='https://auth.example.com'
 export BASE_URL='https://auth.example.com'
 export APP_MASTER_KEY=$(openssl rand -hex 32)   # 32+ байта, hex или base64
-# опционально: APP_MASTER_KEY_ID, TRUSTED_PROXIES, TTL-и, argon-параметры
+# опционально: APP_MASTER_KEY_ID, APP_MASTER_KEY_PREVIOUS, MAILER=smtp, TRUSTED_PROXIES, TTL-и, argon-параметры
 
 CGO_ENABLED=0 go build -ldflags='-s -w' -o goauth-server ./cmd/server
 ./goauth-server   # слушает :8080
 ```
 
 Первый старт сам создаёт активный ключ подписи RS256 (advisory-lock
-в БД — безопасно при нескольких инстансах). Без SMTP писем
-регистрация/сброс «отправляются» в лог (log-mailer, безопасно: токены
-не логируются) — подключите свой `broker.Mailer` для продакшена.
+в БД — безопасно при нескольких инстансах) и при последующих стартах
+проверяет расшифровку активного ключа текущим keyring (`EnsureSigningKey`
+fail-fast). По умолчанию `MAILER=log`: письма регистрации/сброса
+фиксируются в лог без токенов и ссылок; для отправки писем в продакшене
+включите `MAILER=smtp` (`SMTP_HOST`, `SMTP_PORT`, `SMTP_FROM`,
+`SMTP_USER`, `SMTP_PASS`, `SMTP_TLS_MODE`) либо подключите свой
+`broker.Mailer` при программном wiring.
 
 Программный wiring (внешний потребитель реализует потребительские интерфейсы
 `broker.EnvelopeKeyring` и `oidc.EnvelopeKeyring`; `broker.Config.Hasher`
@@ -140,7 +144,7 @@ set -a; source .env; set +a
 
 ```bash
 make db-apply         # применяет миграции на DATABASE_URL
-make db-status        # ожидаемо: Current Version = 20261212102130, Pending Files: 0
+make db-status        # ожидаемо: Current Version = 20261217073118, Pending Files: 0
 make db-inspect       # дамп живой схемы (atlas schema inspect) — что реально в БД
 make db-schema-diff   # живая БД против db/schema.hcl: ожидаемо "Schemas are synced"
 make db-verify        # агрегат: db-inspect + db-schema-diff + db-status
@@ -220,24 +224,31 @@ Atlas применённые так миграции не знает, для к�
 | Переменная | Обязательна | Дефолт | Смысл |
 |---|---|---|---|
 | `DATABASE_URL` | да | — | DSN PostgreSQL |
-| `ISSUER` | да | — | issuer OIDC (только https); host должен совпадать с host BASE_URL (порт не учитывается) |
-| `BASE_URL` | да | — | абсолютный URL приложения (ссылки писем); host должен совпадать с host ISSUER |
+| `ISSUER` | да | — | issuer OIDC (`http(s)`); схема, host и эффективный порт обязаны совпадать с `BASE_URL` |
+| `BASE_URL` | да | — | абсолютный `http(s)` URL приложения (ссылки писем); схема, host и порт обязаны совпадать с `ISSUER` |
 | `APP_MASTER_KEY` | да | — | мастер-ключ конвертов (hex/base64, ≥32 байт) |
 | `APP_MASTER_KEY_ID` | нет | `master` | id активного ключа keyring |
+| `APP_MASTER_KEY_PREVIOUS` | нет | пусто | предыдущие мастер-ключи `key_id1:key1,key_id2:key2` (≥32 байт каждый, без коллизии с `APP_MASTER_KEY_ID`) для ротации ключей конвертов |
 | `ACCESS_TTL` | нет | `15m` | TTL access-токена (окно отзыва) |
 | `REFRESH_TTL` | нет | `720h` | TTL refresh (30 дней) |
 | `REFRESH_GRACE` | нет | `10s` | grace повторного использования refresh |
 | `SESSION_ABSOLUTE_TTL` | нет | `24h` | абсолютный TTL сессии |
 | `SESSION_IDLE_TTL` | нет | `12h` | idle-таймаут сессии |
 | `TRUSTED_PROXIES` | нет | пусто | IP/CIDR через запятую для X-Forwarded-For; парсинг принимает любой валидный IP или CIDR, иначе fail-fast при старте (агрегация клиентских IPv6 в `internal/ratelimit` — по /64) |
-| `TELEGRAM_BOT_TOKEN` | нет | пусто | резервируется (endpoint логина ещё не смонтирован) |
+| `TELEGRAM_BOT_TOKEN` | нет | пусто | резервируется для legacy widget API в `broker`; браузерный Telegram OIDC настраивается через `OAUTH_TELEGRAM_*` (`KIND=telegram`) |
 | `TOTP_ISSUER` | нет | `goauth` | issuer в otpauth-URI |
+| `MAILER` | нет | `log` | отправка писем: `log` (dev, без токенов в логах) или `smtp` |
+| `SMTP_HOST` | при `MAILER=smtp` | пусто | hostname или IP SMTP-сервера (без порта) |
+| `SMTP_PORT` | нет | `587` | порт SMTP (`1..65535`) |
+| `SMTP_FROM` | при `MAILER=smtp` | пусто | адрес отправителя (валидный RFC 5322 email, без CR/LF) |
+| `SMTP_USER` / `SMTP_PASS` | нет | пусто | логин и пароль SMTP AUTH (задаются либо оба, либо оба пусты) |
+| `SMTP_TLS_MODE` | нет | `starttls` | режим TLS: `starttls` или `smtps` (implicit TLS, минимум TLS 1.2) |
 | `ARGON_MEMORY_KIB` / `ARGON_ITERATIONS` / `ARGON_PARALLELISM` | нет | 19456/2/1 | параметры argon2id |
 | `PASSWORD_SEMAPHORE_CAP` | нет | `2` | предел параллельных хэширований |
 | `OAUTH_PROVIDER_IDS` | нет | пусто | список id внешних провайдеров через запятую (порядок сохраняется); префиксы id (`OAUTH_<PREFIX>_`) обязаны быть уникальными (`Google,google` — ошибка при старте) |
-| `OAUTH_TRUST_EMAIL_PROVIDER_IDS` | нет | пусто | список id из `OAUTH_PROVIDER_IDS` через запятую, которым разрешена линковка по подтверждённому email (fail-fast на неизвестный id; для `facebook` игнорируется) |
+| `OAUTH_TRUST_EMAIL_PROVIDER_IDS` | нет | пусто | список id из `OAUTH_PROVIDER_IDS` через запятую, которым разрешена линковка по подтверждённому email (fail-fast на неизвестный id или `telegram`; для `facebook` игнорируется) |
 | `OAUTH_SUBJECT_AS_SUB_PROVIDER_IDS` | нет | пусто | список id из `OAUTH_PROVIDER_IDS` через запятую, для новых аккаунтов которых `sub` = upstream `subject` (fail-fast на неизвестный id) |
-| `OAUTH_<ID>_*` | `CLIENT_ID` — да; `AUTH_URL`/`TOKEN_URL` — для non-OIDC | см. `docs/INTEGRATION.md` | переменные провайдера `<ID>`: `KIND` (`google`/`github`/`oidc`/`oauth2`), `ISSUER`, `AUTH_URL`, `TOKEN_URL`, `JWKS_URL`, `USERINFO_URL`, `EMAILS_URL`, `SCOPES`, `OIDC`; для OIDC с `ISSUER` пустые `AUTH_URL`/`TOKEN_URL` дотягиваются через discovery; callback всегда `BASE_URL/oauth/<id>/callback` |
+| `OAUTH_<ID>_*` | `CLIENT_ID` — да; `AUTH_URL`/`TOKEN_URL` — для non-OIDC | см. `docs/INTEGRATION.md` | переменные провайдера `<ID>`: `KIND` (`google`/`github`/`telegram`/`oidc`/`oauth2`), `ISSUER`, `AUTH_URL`, `TOKEN_URL`, `JWKS_URL`, `USERINFO_URL`, `EMAILS_URL`, `SCOPES`, `OIDC`; для OIDC с `ISSUER` пустые `AUTH_URL`/`TOKEN_URL`/`JWKS_URL` дотягиваются через discovery; callback всегда `BASE_URL/oauth/<id>/callback` |
 | `UPSTREAM_TIMEOUT` | нет | `10s` | лимит одного upstream-вызова внешнего провайдера (token exchange, userinfo, emails, JWKS, стартовый OIDC discovery); пусто/`0` — дефолт, отрицательное — fail-fast |
 | `HTTP_READ_HEADER_TIMEOUT` / `HTTP_READ_TIMEOUT` / `HTTP_WRITE_TIMEOUT` / `HTTP_IDLE_TIMEOUT` / `HTTP_SHUTDOWN_TIMEOUT` | нет | 10s/30s/60s/2m/10s | таймауты http.Server и drain |
 
@@ -256,8 +267,10 @@ Atlas применённые так миграции не знает, для к�
 - Токены `typ=JWT` вместо RFC 9068 `at+jwt` — ограничение zitadel/oidc
   (детали и guidance для resource-серверов: `docs/SECURITY.md` §4).
 - Деятельность OP и линковка персистентны в PostgreSQL (переживают
-  рестарт); pending-TOTP логины между шагами 1 и 2 живут в памяти
-  процесса (TTL 5 минут — рестарт = повторный вход).
+  рестарт); pending-TOTP логины для прямого `/login` живут в памяти
+  процесса (TTL 5 минут — рестарт = повторный вход), а 2FA-шаг внутри
+  OIDC-флоу (`request_id`) персистит `password_user_sub` в
+  `auth.oidc_runtime_states` и переживает рестарт.
 
 ## Разработка
 

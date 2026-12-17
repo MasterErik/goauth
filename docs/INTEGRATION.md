@@ -11,23 +11,29 @@ Dieza/OMR. Поведение описано по фактическому ко�
   обязан возвращать email и быть доверенным: OIDC-класс
   (Google / Yandex / GitHub) с `email_verified` и включением id
   провайдера в `OAUTH_TRUST_EMAIL_PROVIDER_IDS`.
-- Telegram и другие идентичности без email **только входят в
-  существующие аккаунты** (по уже существующей привязке
-  `(provider, subject)`) и никогда их не создают: `broker` возвращает
-  `ErrOAuthEmailRequired`, если новой привязки нет и email пуст.
-- Линковка субъекта без email к существующему аккаунту — только
-  ручная операция оператора: `INSERT` в `auth.federated_identities`
-  или скрипт сидирования (см. ниже). Self-service endpoint для
-  линковки в скоупе отсутствует.
+- Telegram (`KIND=telegram`, `https://oauth.telegram.org`, `PKCE S256`,
+  `RS256`, `scopes=openid,profile`) и другие идентичности без email
+  **только входят в существующие аккаунты** (по уже существующей
+  привязке `(provider, subject)` активного пользователя с
+  `deleted_at IS NULL`) и никогда не создают новые: `broker`
+  возвращает `ErrOAuthEmailRequired`, если привязки нет и email пуст.
+  При попытке входа непривязанным Telegram web показывает подсказку
+  войти по email или через Google/GitHub и привязать Telegram в профиле.
+- Линковка субъекта без email к существующему аккаунту выполняется
+  либо оператором (сидирование в `auth.federated_identities`, см. ниже),
+  либо самим пользователем через self-service в `/profile`
+  (`POST /profile/oauth/{provider}/link` → `BeginOAuthLinkFlow` /
+  `HandleOAuthLinkCallback`), доступный **только** в активной сессии при
+  подтверждённом локальном email (`email_verified = true`).
 
 ## Разделение ответственности по доменам
 
 Конфигурация строго разделяет три доменные зоны:
 
 1. **Домен goauth (`BASE_URL` / `ISSUER`)**: единый публичный адрес
-   самого сервера аутентификации (хост `ISSUER` и `BASE_URL` обязан
-   совпадать, порт не учитывается). Callback-URL каждого внешнего
-   провайдера вычисляется автоматически как
+   самого сервера аутентификации (схема, хост и эффективный порт
+   `ISSUER` и `BASE_URL` обязаны совпадать). Callback-URL каждого
+   внешнего провайдера вычисляется автоматически как
    `strings.TrimRight(BASE_URL, "/") + "/oauth/<id>/callback"` —
    отдельной переменной `OAUTH_<ID>_REDIRECT_URL` нет (если она осталась
    в старом окружении, `cmd/server` её игнорирует). Именно этот
@@ -36,10 +42,11 @@ Dieza/OMR. Поведение описано по фактическому ко�
 2. **Внешние провайдеры (upstream IdP)**: их собственные домены и
    учётные данные задаются per-provider переменными `OAUTH_<ID>_*`
    (`CLIENT_ID`, `CLIENT_SECRET`, `KIND`, `ISSUER`, endpoints).
-3. **Домен RP-клиента** (например `dieza-omr`): независимое приложение
-   на своём домене; его `redirect_uris` и `post_logout_redirect_uris`
-   регистрируются в `auth.oauth_clients`, а сам RP общается только с
-   `ISSUER` goauth и не знает о внешних IdP.
+3. **Домен RP-клиента** (например `dieza-omr`, `omr-ios`): независимое
+   приложение; его `redirect_uris`, `post_logout_redirect_uris` и
+   `application_type` (`'web'` по умолчанию или `'native'` для custom
+   URI scheme и RFC 8252 loopback) регистрируются в `auth.clients`, а
+   сам RP общается только с `ISSUER` goauth и не знает о внешних IdP.
 
 ## Политики уровня goauth и провайдеры из окружения
 
@@ -54,9 +61,11 @@ goauth**, а не внутри префиксов провайдеров:
 
 - `OAUTH_TRUST_EMAIL_PROVIDER_IDS` — список id провайдеров через
   запятую, для которых разрешена линковка по подтверждённому email
-  (`TrustEmailForLinking=true`). Для провайдера с id `facebook`
-  (независимо от регистра и пробелов) флаг в `broker` принудительно
-  игнорируется.
+  (`TrustEmailForLinking=true`). Включение `telegram` (по id или
+  `KIND=telegram`) отклоняется fail-fast при старте (`cmd/server/config.go`),
+  так как Telegram OIDC не возвращает email; для провайдера с id
+  `facebook` (независимо от регистра и пробелов) флаг в `broker`
+  принудительно игнорируется.
 - `OAUTH_SUBJECT_AS_SUB_PROVIDER_IDS` — список id провайдеров через
   запятую, для новых аккаунтов которых локальный `sub` задаётся равным
   upstream `subject` (`SubjectAsLocalSub` в `broker`), а не случайным.
@@ -67,28 +76,32 @@ id, отсутствующий в `OAUTH_PROVIDER_IDS`, останавливае
 ### Пресеты `OAUTH_<ID>_KIND` и OIDC Discovery
 
 Переменная `OAUTH_<ID>_KIND` выбирает профиль дефолтных настроек
-провайдера (`google`, `github`, `oidc`, `oauth2`). Если `KIND` не задан:
+провайдера (`google`, `github`, `telegram`, `oidc`, `oauth2`). Если `KIND` не задан:
 
 - для id `google` выбирается `google`;
 - для id `github` выбирается `github`;
+- для id `telegram` выбирается `telegram`;
 - иначе при непустом `OAUTH_<ID>_ISSUER` выбирается `oidc`, а при пустом — `oauth2`.
 
 | `KIND` | Дефолтные endpoints / `ISSUER` | Дефолтные `SCOPES` | `OIDC` по дефолту |
 |---|---|---|---|
-| `google` | `ISSUER=https://accounts.google.com`, `AUTH_URL=https://accounts.google.com/o/oauth2/v2/auth`, `TOKEN_URL=https://oauth2.googleapis.com/token` | `openid,profile,email` | `true` |
+| `google` | `ISSUER=https://accounts.google.com`, `AUTH_URL=https://accounts.google.com/o/oauth2/v2/auth`, `TOKEN_URL=https://oauth2.googleapis.com/token`, `JWKS_URL=https://www.googleapis.com/oauth2/v3/certs`, `USERINFO_URL=https://openidconnect.googleapis.com/v1/userinfo` | `openid,profile,email` | `true` |
 | `github` | `AUTH_URL=https://github.com/login/oauth/authorize`, `TOKEN_URL=https://github.com/login/oauth/access_token`, `USERINFO_URL=https://api.github.com/user`, `EMAILS_URL=https://api.github.com/user/emails` | `read:user,user:email` | `false` |
+| `telegram` | `ISSUER=https://oauth.telegram.org`, `AUTH_URL=https://oauth.telegram.org/auth`, `TOKEN_URL=https://oauth.telegram.org/token`, `JWKS_URL=https://oauth.telegram.org/.well-known/jwks.json` | `openid,profile` | `true` |
 | `oidc` | — (`ISSUER` обязателен) | `openid,profile,email` | `true` |
 | `oauth2` | — | `openid,profile,email` | `ISSUER` непустой |
 
-Любое поле пресета можно переопределить явной переменной `OAUTH_<ID>_*`
-(например, указать `KIND=github` и корпоративные URL для GitHub
-Enterprise). Все заданные URL (`ISSUER`, `AUTH_URL`, `TOKEN_URL`,
-`JWKS_URL`, `USERINFO_URL`, `EMAILS_URL`) обязаны быть абсолютными
-`http(s)` URL.
+В `telegram` JWKS может содержать смешанные типы ключей (`OKP`, `EC`, `RSA`);
+`broker.fetchJWKS` отбирает валидные RSA-ключи (≥ 2048 бит) для проверки
+подписи `RS256` `id_token`. Любое поле пресета можно переопределить явной
+переменной `OAUTH_<ID>_*` (например, указать `KIND=github` и корпоративные
+URL для GitHub Enterprise). Все заданные URL (`ISSUER`, `AUTH_URL`,
+`TOKEN_URL`, `JWKS_URL`, `USERINFO_URL`, `EMAILS_URL`) обязаны быть
+абсолютными `http(s)` URL.
 
-**OIDC Discovery:** если `OIDC=true`, задан `ISSUER`, но пуст
-`AUTH_URL` или `TOKEN_URL`, `cmd/server` при старте (до инициализации
-`broker.NewAuthService`) запрашивает
+**OIDC Discovery:** если `OIDC=true`, задан `ISSUER`, но пусто любое из
+полей `AUTH_URL`, `TOKEN_URL` или `JWKS_URL`, `cmd/server` при старте
+(до инициализации `broker.NewAuthService`) запрашивает
 `<ISSUER>/.well-known/openid-configuration` (с таймаутом
 `UPSTREAM_TIMEOUT` и лимитом тела 256 КиБ), проверяет точное совпадение
 `doc.Issuer == p.Issuer` и валидность `http(s)` URL, после чего
@@ -101,7 +114,7 @@ non-OIDC или при пустом `ISSUER` оба поля `AUTH_URL` и `TOKE
 
 | Переменная (суффикс) | Обязательна | Дефолт | Смысл |
 |---|---|---|---|
-| `KIND` | нет | по id / `ISSUER` | пресет: `google`, `github`, `oidc`, `oauth2` |
+| `KIND` | нет | по id / `ISSUER` | пресет: `google`, `github`, `telegram`, `oidc`, `oauth2` |
 | `CLIENT_ID` | да | — | `client_id` у upstream |
 | `CLIENT_SECRET` | нет | пусто | пусто ⇒ публичный клиент (PKCE S256) |
 | `ISSUER` | при `OIDC=true` | зависит от `KIND` | ожидаемый `iss` в `id_token` и база для OIDC Discovery |
@@ -172,12 +185,21 @@ OAUTH_YANDEX_SCOPES=login:email,login:info
 
 ## Схема Dieza/OMR
 
-- Клиент `dieza-auth` зарегистрирован на sso (goauth OP) с audience
-  `dieza-auth`; fosite кладёт audience в `id_token.aud`, goauth
-  проверяет `aud == upstream client_id`.
-- Обмен code-to-token — без секрета, PKCE S256 (публичный клиент).
-- Access-токен goauth по умолчанию имеет `aud == issuer` (когда
-  `oidc.Config.Audience` не задан, как в конфигурации `cmd/server`).
-- Ожидания на стороне OMR (вне этого репозитория):
-  `OMR_SSO_LEGACY_ISSUER` для приёма legacy-issuer'а; идентичность
-  аккаунта — `account_identity('sso', sub)`.
+- Клиенты RP регистрируются в таблице `auth.clients` с `application_type`:
+  `'web'` (по умолчанию, например web-клиент `dieza-omr`) или `'native'`
+  (например `omr-ios`, разрешает custom scheme `scoreomr://auth/callback`
+  и динамические loopback-порты по RFC 8252).
+- Обмен code-to-token — без секрета (`AuthMethodNone`), PKCE S256
+  обязателен (публичный клиент).
+- `id_token` включает `email` и `email_verified` при запрошенном
+  `scope=email` (`IDTokenUserinfoClaimsAssertion() == true`); access JWT
+  включает claim `"scope"` по RFC 9068 §2.2 (`GetPrivateClaimsFromRequest`,
+  значения из `request.GetScopes()`) и по умолчанию имеет `aud == issuer`
+  (когда `oidc.Config.Audience` не задан, как в `cmd/server`).
+- Прямой проброс `idp_hint`: RP может передавать `?idp_hint=<id>` на
+  `/authorize`. `web` проверяет значение по allowlist `OAUTH_PROVIDER_IDS`
+  (неизвестные игнорируются), удаляет параметр до передачи в OP-хендлер и,
+  если активная SSO-сессия не завершила вход автоматически, перенаправляет
+  браузер сразу на `/oauth/<id>/begin?request_id=...` (кроме `prompt=none`).
+- Для legacy-проверки подписи в OMR (вне этого репозитория) используется
+  `OMR_SSO_LEGACY_ISSUER`; идентичность аккаунта — `account_identity('sso', sub)`.

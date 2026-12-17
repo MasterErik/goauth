@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/mail"
 	"net/url"
 	"strconv"
 	"strings"
@@ -24,8 +25,9 @@ type Config struct {
 	BaseURL     string
 	HTTPAddr    string
 
-	MasterKey   []byte
-	MasterKeyID string
+	MasterKey          []byte
+	MasterKeyID        string
+	PreviousMasterKeys map[string][]byte
 
 	AccessTTL          time.Duration
 	RefreshTTL         time.Duration
@@ -47,13 +49,25 @@ type Config struct {
 	ShutdownTimeout   time.Duration
 
 	OAuthProviders []OAuthProviderConfig // порядок из OAUTH_PROVIDER_IDS
+	Mailer         MailerConfig
+}
+
+// MailerConfig — настройки отправки писем подтверждения и сброса пароля.
+type MailerConfig struct {
+	Kind    string // log (default) или smtp
+	Host    string
+	Port    int
+	User    string
+	Pass    string
+	From    string
+	TLSMode string // starttls (default) или smtps
 }
 
 // OAuthProviderConfig — провайдер внешнего входа из env-переменных с
 // префиксом OAUTH_<ID>_ (например OAUTH_GOOGLE_CLIENT_ID для id google).
 type OAuthProviderConfig struct {
 	ID                   string
-	Kind                 string // google, github, oidc, oauth2
+	Kind                 string // google, github, telegram, oidc, oauth2
 	ClientID             string
 	ClientSecret         string // опционально: публичный клиент, PKCE S256
 	Issuer               string // непустой => OIDC
@@ -79,6 +93,7 @@ const (
 	defaultSessionIdleTTL     = 12 * time.Hour
 	defaultUpstreamTimeout    = 10 * time.Second
 	defaultSemaphoreCap       = 2
+	defaultSMTPPort           = 587
 )
 
 // errConfig — конвейер ошибок конфигурации (все ошибки собираются
@@ -107,24 +122,32 @@ func loadConfig(getenv func(string) string) (Config, error) {
 	}
 
 	cfg.Issuer = strings.TrimSpace(getenv("ISSUER"))
+	var issuerURL *url.URL
 	if cfg.Issuer == "" {
 		ec.addf("ISSUER is required")
-	} else if u, err := url.Parse(cfg.Issuer); err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+	} else if u, err := url.Parse(cfg.Issuer); err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || u.Hostname() == "" {
 		ec.addf("ISSUER must be an absolute http(s) URL (got %q)", cfg.Issuer)
+	} else {
+		issuerURL = u
 	}
 
 	cfg.BaseURL = strings.TrimSpace(getenv("BASE_URL"))
+	var baseURL *url.URL
 	if cfg.BaseURL == "" {
 		ec.addf("BASE_URL is required")
-	} else if u, err := url.Parse(cfg.BaseURL); err != nil || u.Scheme == "" || u.Host == "" {
+	} else if u, err := url.Parse(cfg.BaseURL); err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || u.Hostname() == "" {
 		ec.addf("BASE_URL must be an absolute http(s) URL (got %q)", cfg.BaseURL)
+	} else {
+		baseURL = u
 	}
 
-	// Issuer и BaseURL — один host (иначе discovery-метаданные и redirect'ы
-	// расходятся с фактическим публичным адресом).
-	if iu, iuErr := url.Parse(cfg.Issuer); iuErr == nil && cfg.Issuer != "" {
-		if bu, buErr := url.Parse(cfg.BaseURL); buErr == nil && cfg.BaseURL != "" && iu.Hostname() != bu.Hostname() {
-			ec.addf("ISSUER host (%q) must match BASE_URL host (%q)", iu.Host, bu.Host)
+	// Issuer и BaseURL обязаны совпадать по схеме, хосту и порту (иначе
+	// discovery-метаданные, cookie и redirect'ы расходятся с фактическим публичным адресом).
+	if issuerURL != nil && baseURL != nil {
+		if !strings.EqualFold(issuerURL.Scheme, baseURL.Scheme) ||
+			!strings.EqualFold(issuerURL.Hostname(), baseURL.Hostname()) ||
+			effectivePort(issuerURL) != effectivePort(baseURL) {
+			ec.addf("ISSUER (%q) scheme, host, and port must match BASE_URL (%q)", cfg.Issuer, cfg.BaseURL)
 		}
 	}
 
@@ -132,11 +155,15 @@ func loadConfig(getenv func(string) string) (Config, error) {
 	if cfg.MasterKeyID == "" {
 		cfg.MasterKeyID = "master"
 	}
+	if !isValidKeyID(cfg.MasterKeyID) {
+		ec.addf("APP_MASTER_KEY_ID: invalid key_id %q", cfg.MasterKeyID)
+	}
 	var keyErr error
 	cfg.MasterKey, keyErr = decodeMasterKey(getenv("APP_MASTER_KEY"))
 	if keyErr != nil {
 		ec.addf("APP_MASTER_KEY: %w", keyErr)
 	}
+	cfg.PreviousMasterKeys = parsePreviousMasterKeys(ec, getenv("APP_MASTER_KEY_PREVIOUS"), cfg.MasterKeyID)
 
 	cfg.AccessTTL = durationEnv(ec, getenv, "ACCESS_TTL", defaultAccessTTL)
 	cfg.RefreshTTL = durationEnv(ec, getenv, "REFRESH_TTL", defaultRefreshTTL)
@@ -187,8 +214,65 @@ func loadConfig(getenv func(string) string) (Config, error) {
 	cfg.ShutdownTimeout = durationEnv(ec, getenv, "HTTP_SHUTDOWN_TIMEOUT", 10*time.Second)
 
 	cfg.OAuthProviders = oauthProvidersEnv(ec, getenv, cfg.BaseURL)
+	cfg.Mailer = mailerEnv(ec, getenv)
 
 	return cfg, ec.orNil()
+}
+
+// mailerEnv читает MAILER (log по умолчанию, или smtp) и fail-fast проверяет
+// параметры SMTP при MAILER=smtp; пароль/логин никогда не печатаются в ошибках.
+func mailerEnv(ec *errConfig, getenv func(string) string) MailerConfig {
+	kind := strings.ToLower(strings.TrimSpace(getenv("MAILER")))
+	if kind == "" {
+		kind = "log"
+	}
+	mc := MailerConfig{Kind: kind}
+	switch kind {
+	case "log":
+		return mc
+	case "smtp":
+	default:
+		ec.addf("MAILER: must be one of log, smtp (got %q)", kind)
+		return mc
+	}
+
+	mc.Host = strings.TrimSpace(getenv("SMTP_HOST"))
+	if mc.Host == "" {
+		ec.addf("SMTP_HOST is required when MAILER=smtp")
+	} else if strings.ContainsAny(mc.Host, " \t\r\n\x00") || (strings.Contains(mc.Host, ":") && net.ParseIP(mc.Host) == nil) {
+		ec.addf("SMTP_HOST must be a hostname or IP without port")
+	}
+
+	mc.Port = defaultSMTPPort
+	if strings.TrimSpace(getenv("SMTP_PORT")) != "" {
+		intRangeEnv(ec, getenv, "SMTP_PORT", 1, 65535, func(v int) { mc.Port = v })
+	}
+
+	mc.From = strings.TrimSpace(getenv("SMTP_FROM"))
+	if mc.From == "" {
+		ec.addf("SMTP_FROM is required when MAILER=smtp")
+	} else if hasHeaderControl(mc.From) {
+		ec.addf("SMTP_FROM must not contain CR/LF")
+	} else if addr, err := mail.ParseAddress(mc.From); err != nil || addr.Address == "" {
+		ec.addf("SMTP_FROM must be a valid email address")
+	}
+
+	mc.User = strings.TrimSpace(getenv("SMTP_USER"))
+	mc.Pass = getenv("SMTP_PASS")
+	if (mc.User == "") != (mc.Pass == "") {
+		ec.addf("SMTP_USER and SMTP_PASS must both be set or both be empty")
+	} else if hasHeaderControl(mc.User) || hasHeaderControl(mc.Pass) {
+		ec.addf("SMTP_USER and SMTP_PASS must not contain CR/LF")
+	}
+
+	mc.TLSMode = strings.ToLower(strings.TrimSpace(getenv("SMTP_TLS_MODE")))
+	if mc.TLSMode == "" {
+		mc.TLSMode = "starttls"
+	}
+	if mc.TLSMode != "starttls" && mc.TLSMode != "smtps" {
+		ec.addf("SMTP_TLS_MODE: must be one of starttls, smtps (got %q)", mc.TLSMode)
+	}
+	return mc
 }
 
 // providerIDPrefix — детерминированное преобразование id провайдера в
@@ -240,7 +324,13 @@ func oauthProvidersEnv(ec *errConfig, getenv func(string) string, baseURL string
 	trustEmailIDs := parseProviderIDPolicy(ec, getenv, "OAUTH_TRUST_EMAIL_PROVIDER_IDS", knownIDs)
 	subjectAsSubIDs := parseProviderIDPolicy(ec, getenv, "OAUTH_SUBJECT_AS_SUB_PROVIDER_IDS", knownIDs)
 	for i := range providers {
-		providers[i].TrustEmailForLinking = trustEmailIDs[providers[i].ID]
+		if trustEmailIDs[providers[i].ID] {
+			if strings.EqualFold(providers[i].ID, "telegram") || providers[i].Kind == "telegram" {
+				ec.addf("OAUTH_TRUST_EMAIL_PROVIDER_IDS: provider %q (telegram) does not provide email and cannot be trusted for linking", providers[i].ID)
+			} else {
+				providers[i].TrustEmailForLinking = true
+			}
+		}
 		providers[i].SubjectAsSub = subjectAsSubIDs[providers[i].ID]
 	}
 	return providers
@@ -260,6 +350,10 @@ func parseProviderIDPolicy(ec *errConfig, getenv func(string) string, name strin
 			ec.addf("%s: empty provider id in list", name)
 			continue
 		}
+		if name == "OAUTH_TRUST_EMAIL_PROVIDER_IDS" && strings.EqualFold(id, "telegram") {
+			ec.addf("%s: provider %q (telegram) does not provide email and cannot be trusted for linking", name, id)
+			continue
+		}
 		if !knownIDs[id] {
 			ec.addf("%s: unknown provider id %q (not in OAUTH_PROVIDER_IDS)", name, id)
 			continue
@@ -269,10 +363,25 @@ func parseProviderIDPolicy(ec *errConfig, getenv func(string) string, name strin
 	return set
 }
 
+// effectivePort возвращает явный порт URL или стандартный порт для http/https.
+func effectivePort(u *url.URL) string {
+	if p := u.Port(); p != "" {
+		return p
+	}
+	switch strings.ToLower(u.Scheme) {
+	case "https":
+		return "443"
+	case "http":
+		return "80"
+	default:
+		return ""
+	}
+}
+
 // isValidHTTPURL проверяет, что строка является абсолютным http(s) URL.
 func isValidHTTPURL(raw string) bool {
 	u, err := url.Parse(raw)
-	return err == nil && (u.Scheme == "http" || u.Scheme == "https") && u.Host != ""
+	return err == nil && (u.Scheme == "http" || u.Scheme == "https") && u.Host != "" && u.Hostname() != ""
 }
 
 // oauthProviderEnv читает переменные одного провайдера с учётом пресета KIND.
@@ -298,7 +407,7 @@ func oauthProviderEnv(ec *errConfig, getenv func(string) string, baseURL, id str
 	kind := strings.ToLower(env("KIND"))
 	if kind == "" {
 		switch id {
-		case "google", "github":
+		case "google", "github", "telegram":
 			kind = id
 		default:
 			if p.Issuer != "" {
@@ -309,10 +418,10 @@ func oauthProviderEnv(ec *errConfig, getenv func(string) string, baseURL, id str
 		}
 	}
 	switch kind {
-	case "google", "github", "oidc", "oauth2":
+	case "google", "github", "telegram", "oidc", "oauth2":
 		p.Kind = kind
 	default:
-		ec.addf("%sKIND: must be one of google, github, oidc, oauth2 (got %q)", prefix, kind)
+		ec.addf("%sKIND: must be one of google, github, telegram, oidc, oauth2 (got %q)", prefix, kind)
 	}
 
 	var defaultScopes []string
@@ -327,6 +436,12 @@ func oauthProviderEnv(ec *errConfig, getenv func(string) string, baseURL, id str
 		}
 		if p.TokenURL == "" {
 			p.TokenURL = "https://oauth2.googleapis.com/token"
+		}
+		if p.JWKSURL == "" {
+			p.JWKSURL = "https://www.googleapis.com/oauth2/v3/certs"
+		}
+		if p.UserInfoURL == "" {
+			p.UserInfoURL = "https://openidconnect.googleapis.com/v1/userinfo"
 		}
 		defaultScopes = []string{"openid", "profile", "email"}
 		defaultOIDC = true
@@ -345,6 +460,21 @@ func oauthProviderEnv(ec *errConfig, getenv func(string) string, baseURL, id str
 		}
 		defaultScopes = []string{"read:user", "user:email"}
 		defaultOIDC = false
+	case "telegram":
+		if p.Issuer == "" {
+			p.Issuer = "https://oauth.telegram.org"
+		}
+		if p.AuthURL == "" {
+			p.AuthURL = "https://oauth.telegram.org/auth"
+		}
+		if p.TokenURL == "" {
+			p.TokenURL = "https://oauth.telegram.org/token"
+		}
+		if p.JWKSURL == "" {
+			p.JWKSURL = "https://oauth.telegram.org/.well-known/jwks.json"
+		}
+		defaultScopes = []string{"openid", "profile"}
+		defaultOIDC = true
 	case "oidc":
 		defaultScopes = []string{"openid", "profile", "email"}
 		defaultOIDC = true
@@ -407,6 +537,67 @@ func boolEnv(ec *errConfig, getenv func(string) string, name string, def bool) b
 		return def
 	}
 	return b
+}
+
+// isValidKeyID повторяет инварианты идентификатора ключа internal/crypto
+// (непустой, до 64 печатных ASCII-символов без разделителей '|', '/', '\').
+func isValidKeyID(id string) bool {
+	if id == "" || len(id) > 64 || strings.ContainsAny(id, "|\x00/\\") {
+		return false
+	}
+	for _, r := range id {
+		if r < 0x21 || r > 0x7e {
+			return false
+		}
+	}
+	return true
+}
+
+// parsePreviousMasterKeys читает опциональный APP_MASTER_KEY_PREVIOUS формата
+// "key_id1:key1,key_id2:key2" (ключи декодируются через decodeMasterKey).
+// Секреты в сообщения об ошибках не попадают.
+func parsePreviousMasterKeys(ec *errConfig, raw, activeID string) map[string][]byte {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return nil
+	}
+	prev := map[string][]byte{}
+	for _, entry := range strings.Split(raw, ",") {
+		entry = strings.TrimSpace(entry)
+		if entry == "" {
+			ec.addf("APP_MASTER_KEY_PREVIOUS: empty entry in list")
+			continue
+		}
+		keyID, rawKey, ok := strings.Cut(entry, ":")
+		keyID = strings.TrimSpace(keyID)
+		if !ok {
+			ec.addf("APP_MASTER_KEY_PREVIOUS: entry must have format key_id:key")
+			continue
+		}
+		if keyID == "" {
+			ec.addf("APP_MASTER_KEY_PREVIOUS: empty key_id in entry")
+			continue
+		}
+		if !isValidKeyID(keyID) {
+			ec.addf("APP_MASTER_KEY_PREVIOUS: invalid key_id %q", keyID)
+			continue
+		}
+		if keyID == activeID {
+			ec.addf("APP_MASTER_KEY_PREVIOUS: key_id %q collides with active APP_MASTER_KEY_ID", keyID)
+			continue
+		}
+		if _, exists := prev[keyID]; exists {
+			ec.addf("APP_MASTER_KEY_PREVIOUS: duplicate key_id %q", keyID)
+			continue
+		}
+		decoded, err := decodeMasterKey(rawKey)
+		if err != nil {
+			ec.addf("APP_MASTER_KEY_PREVIOUS: key %q: %w", keyID, err)
+			continue
+		}
+		prev[keyID] = decoded
+	}
+	return prev
 }
 
 // decodeMasterKey принимает hex (64 символа = 32 байта) или base64.

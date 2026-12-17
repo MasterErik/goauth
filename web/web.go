@@ -8,9 +8,12 @@
 package web
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"net/http"
+	"net/url"
+	"strings"
 	"time"
 
 	"github.com/zitadel/oidc/v3/pkg/op"
@@ -27,9 +30,12 @@ const (
 	// SessionCookieName — cookie stateful-сессии (в БД — только хэш).
 	SessionCookieName = "__Host-goauth-session"
 	// totpChallengeCookieName — одноразовый challenge прерванного логина
-	// (не __Host-: страница 2FA доступна и на http-стенде тестов; значение
-	// — случайный токен брокера, не секрет сессии).
+	// (Path=/login, HttpOnly, Secure, SameSite=Lax; значение — случайный
+	// токен брокера, не секрет сессии).
 	totpChallengeCookieName = "goauth-totp-challenge"
+	// oauthLinkMarkerCookieName — route-hint cookie для маршрутизации OAuth
+	// callback в self-service привязку (Path=/oauth).
+	oauthLinkMarkerCookieName = "goauth-oauth-link"
 )
 
 // Дефолты.
@@ -38,6 +44,10 @@ const (
 	defaultTouchThreshold     = time.Minute    // как часто обновлять last_seen
 	defaultLoginRatePerMin    = 5              // prelude: 5/мин на IP и на аккаунт/email
 	defaultLoginRateBurst     = 5
+	defaultFormRatePerMin     = 30 // мягкий лимит на рендер GET-форм
+	defaultFormRateBurst      = 20 // не отнимает квоту у POST /login и POST /login/2fa
+	defaultTOTPRatePerMin     = 10 // > 5, чтобы DB TOTP lockout (5/15m) срабатывал раньше IP 429
+	defaultTOTPRateBurst      = 10
 	defaultTokenRatePerMinute = 600 // /token: высокая квота по client_id, не по IP
 	defaultTokenRateBurst     = 100
 	// defaultStateCookieTTL — дефолт TTL OAuth state-cookie; совпадает с
@@ -124,6 +134,13 @@ type BrokerService interface {
 	HandleOAuthCallback(ctx context.Context, providerID, code, stateParam, stateCookieValue string) (broker.LoginResult, error)
 }
 
+// OAuthLinker — опциональный потребительский интерфейс привязки внешнего
+// провайдера к активному пользователю (/profile). Реализуется *broker.AuthService.
+type OAuthLinker interface {
+	BeginOAuthLinkFlow(ctx context.Context, providerID, userSub string) (authURL, stateCookieValue string, err error)
+	HandleOAuthLinkCallback(ctx context.Context, providerID, code, stateParam, stateCookieValue, currentUserSub string) error
+}
+
 // LoginSeam — потребительский интерфейс web над login-seam OP:
 // методы по фактическим вызовам handlers.go. Реализуется *oidc.Storage.
 type LoginSeam interface {
@@ -131,12 +148,14 @@ type LoginSeam interface {
 	PasswordLogin(ctx context.Context, requestID, email, password string) (oidc.LoginOutcome, error)
 	TOTPLogin(ctx context.Context, requestID, code string) (oidc.LoginOutcome, error)
 	CompleteLoginWithResult(ctx context.Context, requestID string, res broker.LoginResult, amr []string) error
+	CompleteSessionLogin(ctx context.Context, requestID, sub string, amr []string) (broker.LoginResult, error)
 }
 
 // Compile-time проверки: конкретные типы wiring'а реализуют интерфейсы
 // (cmd/server присваивает их полям Config без изменений).
 var (
 	_ BrokerService = (*broker.AuthService)(nil)
+	_ OAuthLinker   = (*broker.AuthService)(nil)
 	_ LoginSeam     = (*oidc.Storage)(nil)
 )
 
@@ -144,7 +163,11 @@ var (
 type Server struct {
 	cfg            normalizedConfig
 	tpl            *templates
+	cop            *http.CrossOriginProtection
 	perIP          *ratelimit.Registry
+	perFormIP      *ratelimit.Registry
+	perLoginIP     *ratelimit.Registry
+	perTOTPIP      *ratelimit.Registry
 	perConfirmIP   *ratelimit.Registry
 	perOAuthIP     *ratelimit.Registry
 	perProfileIP   *ratelimit.Registry
@@ -163,10 +186,18 @@ func New(cfg Config) (*Server, error) {
 		return nil, fmt.Errorf("web: templates: %w", err)
 	}
 	loginRate := nc.loginRatePerMin
+	formRate := max(defaultFormRatePerMin, loginRate)
+	formBurst := max(defaultFormRateBurst, nc.loginRateBurst)
+	totpRate := max(defaultTOTPRatePerMin, loginRate)
+	totpBurst := max(defaultTOTPRateBurst, nc.loginRateBurst)
 	return &Server{
 		cfg:            nc,
 		tpl:            tpl,
+		cop:            http.NewCrossOriginProtection(),
 		perIP:          ratelimit.NewRegistry(float64(loginRate), nc.loginRateBurst),
+		perFormIP:      ratelimit.NewRegistry(float64(formRate), formBurst),
+		perLoginIP:     ratelimit.NewRegistry(float64(loginRate), nc.loginRateBurst),
+		perTOTPIP:      ratelimit.NewRegistry(float64(totpRate), totpBurst),
 		perConfirmIP:   ratelimit.NewRegistry(float64(loginRate), nc.loginRateBurst),
 		perOAuthIP:     ratelimit.NewRegistry(float64(loginRate), nc.loginRateBurst),
 		perProfileIP:   ratelimit.NewRegistry(float64(loginRate), nc.loginRateBurst),
@@ -233,26 +264,30 @@ func (s *Server) Mount(mux *http.ServeMux) {
 	sec := func(h http.HandlerFunc) http.Handler {
 		return s.securityHeaders(s.wrap(h))
 	}
-	loginLimiter := s.rateLimitLogin
+	formLimiter := s.rateLimitWith(s.perFormIP)
+	loginSubmitLimiter := s.rateLimitWith(s.perLoginIP)
+	totpSubmitLimiter := s.rateLimitWith(s.perTOTPIP)
+	authLimiter := s.rateLimitWith(s.perIP)
 	confirmLimiter := s.rateLimitWith(s.perConfirmIP)
 	oauthLimiter := s.rateLimitWith(s.perOAuthIP)
 	profileLimiter := s.rateLimitWith(s.perProfileIP)
 
 	mux.HandleFunc("GET /assets/style.css", s.assetStylesheet)
+	mux.HandleFunc("GET /favicon.ico", s.favicon)
 	mux.HandleFunc("GET /healthz", s.health)
 
 	// Публичные страницы.
-	mux.Handle("GET /login", loginLimiter(sec(http.HandlerFunc(s.loginPage))))
-	mux.Handle("POST /login", loginLimiter(sec(http.HandlerFunc(s.loginSubmit))))
-	mux.Handle("POST /login/2fa", loginLimiter(sec(http.HandlerFunc(s.login2FA))))
-	mux.Handle("GET /register", loginLimiter(sec(http.HandlerFunc(s.registerPage))))
-	mux.Handle("POST /register", loginLimiter(sec(http.HandlerFunc(s.registerSubmit))))
+	mux.Handle("GET /login", formLimiter(sec(http.HandlerFunc(s.loginPage))))
+	mux.Handle("POST /login", loginSubmitLimiter(sec(http.HandlerFunc(s.loginSubmit))))
+	mux.Handle("POST /login/2fa", totpSubmitLimiter(sec(http.HandlerFunc(s.login2FA))))
+	mux.Handle("GET /register", formLimiter(sec(http.HandlerFunc(s.registerPage))))
+	mux.Handle("POST /register", authLimiter(sec(http.HandlerFunc(s.registerSubmit))))
 	mux.Handle("GET /confirm-email", confirmLimiter(sec(http.HandlerFunc(s.confirmEmailPage))))
 	mux.Handle("POST /confirm-email", confirmLimiter(sec(http.HandlerFunc(s.confirmEmailPage))))
-	mux.Handle("GET /password-reset", loginLimiter(sec(http.HandlerFunc(s.resetRequestPage))))
-	mux.Handle("POST /password-reset", loginLimiter(sec(http.HandlerFunc(s.resetRequestSubmit))))
+	mux.Handle("GET /password-reset", formLimiter(sec(http.HandlerFunc(s.resetRequestPage))))
+	mux.Handle("POST /password-reset", authLimiter(sec(http.HandlerFunc(s.resetRequestSubmit))))
 	mux.Handle("GET /password-reset/confirm", sec(http.HandlerFunc(s.resetConfirmPage)))
-	mux.Handle("POST /password-reset/confirm", loginLimiter(sec(http.HandlerFunc(s.resetConfirmSubmit))))
+	mux.Handle("POST /password-reset/confirm", authLimiter(sec(http.HandlerFunc(s.resetConfirmSubmit))))
 
 	// Авторизованные (cookie-сессия).
 	mux.Handle("GET /{$}", sec(s.requireSession(s.homeRedirect)))
@@ -260,6 +295,7 @@ func (s *Server) Mount(mux *http.ServeMux) {
 	mux.Handle("POST /profile/change-password", profileLimiter(sec(s.requireSession(s.changePasswordSubmit))))
 	mux.Handle("GET /profile/totp/setup", profileLimiter(sec(s.requireSession(s.totpSetupPage))))
 	mux.Handle("POST /profile/totp/confirm", profileLimiter(sec(s.requireSession(s.totpConfirmSubmit))))
+	mux.Handle("POST /profile/oauth/{provider}/link", profileLimiter(sec(s.requireSession(s.profileOAuthLinkBegin))))
 	mux.Handle("POST /logout", profileLimiter(sec(s.requireSession(s.logoutSubmit))))
 
 	// Федеративный вход.
@@ -268,15 +304,17 @@ func (s *Server) Mount(mux *http.ServeMux) {
 
 	// OP-endpoints zitadel (mount отдельных путей: mux корня занят web).
 	opHandler := s.cfg.cfg.Provider
+	authzPath := s.cfg.cfg.Provider.AuthorizationEndpoint().Relative()
+	endSessionPath := s.cfg.cfg.Provider.EndSessionEndpoint().Relative()
 	opPaths := []string{
 		"/.well-known/openid-configuration",
-		"/authorize",
-		s.cfg.cfg.Provider.AuthorizationEndpoint().Relative() + "/callback",
+		authzPath,
+		authzPath + "/callback",
 		s.cfg.cfg.Provider.TokenEndpoint().Relative(),
 		s.cfg.cfg.Provider.IntrospectionEndpoint().Relative(),
 		s.cfg.cfg.Provider.UserinfoEndpoint().Relative(),
 		s.cfg.cfg.Provider.RevocationEndpoint().Relative(),
-		s.cfg.cfg.Provider.EndSessionEndpoint().Relative(),
+		endSessionPath,
 		s.cfg.cfg.Provider.KeysEndpoint().Relative(),
 	}
 	seen := map[string]bool{}
@@ -285,7 +323,14 @@ func (s *Server) Mount(mux *http.ServeMux) {
 			continue
 		}
 		seen[p] = true
-		mux.Handle(p, s.opEndpoints(opHandler))
+		h := s.opEndpoints(opHandler)
+		switch p {
+		case authzPath:
+			h = s.authorizeEndpoint(h)
+		case endSessionPath:
+			h = s.endSessionEndpoint(h)
+		}
+		mux.Handle(p, h)
 	}
 }
 
@@ -297,6 +342,155 @@ func (s *Server) wrap(next http.Handler) http.Handler {
 		}
 		next.ServeHTTP(w, r)
 	})
+}
+
+func (s *Server) favicon(w http.ResponseWriter, _ *http.Request) {
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func (s *Server) allowedOAuthProvider(id string) (string, bool) {
+	id = strings.TrimSpace(id)
+	if id == "" {
+		return "", false
+	}
+	for _, p := range s.cfg.cfg.OAuthProviders {
+		if p == id {
+			return p, true
+		}
+	}
+	return "", false
+}
+
+func (s *Server) authorizeEndpoint(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if sc, ok := s.sessionFromRequest(r); ok {
+			r = r.WithContext(oidc.WithSessionSubject(r.Context(), sc.Session.Sub))
+		}
+		validHint, hasValidHint := s.allowedOAuthProvider(r.URL.Query().Get("idp_hint"))
+		if r.URL.Query().Has("idp_hint") {
+			u := *r.URL
+			q := u.Query()
+			q.Del("idp_hint")
+			u.RawQuery = q.Encode()
+			r2 := r.Clone(r.Context())
+			r2.URL = &u
+			r = r2
+		}
+		if !hasValidHint {
+			next.ServeHTTP(w, r)
+			return
+		}
+		bw := newBufferedResponseWriter()
+		next.ServeHTTP(bw, r)
+		if bw.code == http.StatusFound || bw.code == http.StatusSeeOther {
+			if loc := bw.header.Get("Location"); loc != "" {
+				if lu, err := url.Parse(loc); err == nil && lu.Path == "/login" && lu.Query().Get("request_id") != "" {
+					lq := lu.Query()
+					lq.Set("idp_hint", validHint)
+					lu.RawQuery = lq.Encode()
+					bw.header.Set("Location", lu.String())
+				}
+			}
+		}
+		flushBufferedResponse(w, bw)
+	})
+}
+
+// endSessionEndpoint буферизует ответ OP /end_session и очищает браузерную
+// сессию (__Host-goauth-session в cookie + отзыв в БД), только если OP
+// завершился 2xx/3xx И запрос подтверждён id_token_hint либо same-origin POST
+// (защита от анонимного cross-site GET logout DoS).
+func (s *Server) endSessionEndpoint(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost {
+			r.Body = http.MaxBytesReader(w, r.Body, maxBodyBytes)
+		}
+		sameOriginPOST := s.isSameOriginPOST(r)
+		bw := newBufferedResponseWriter()
+		next.ServeHTTP(bw, r)
+
+		status := bw.code
+		if status == 0 {
+			status = http.StatusOK
+		}
+		hasHint := strings.TrimSpace(r.FormValue("id_token_hint")) != ""
+		if status >= http.StatusOK && status < http.StatusBadRequest && (hasHint || sameOriginPOST) {
+			if c, err := r.Cookie(SessionCookieName); err == nil && c.Value != "" {
+				s.revokeSession(r.Context(), store.HashToken(c.Value))
+			}
+			clearSessionCookie(bw)
+		}
+		flushBufferedResponse(w, bw)
+	})
+}
+
+func flushBufferedResponse(w http.ResponseWriter, bw *bufferedResponseWriter) {
+	status := bw.code
+	if status == 0 {
+		status = http.StatusOK
+	}
+	for k, vals := range bw.header {
+		for _, v := range vals {
+			w.Header().Add(k, v)
+		}
+	}
+	w.WriteHeader(status)
+	if bw.body.Len() > 0 {
+		_, _ = w.Write(bw.body.Bytes())
+	}
+}
+
+func (s *Server) isSameOriginPOST(r *http.Request) bool {
+	if r.Method != http.MethodPost {
+		return false
+	}
+	if len(r.Header.Values("Sec-Fetch-Site")) > 1 {
+		return false
+	}
+	cop := s.cop
+	if cop == nil {
+		cop = &http.CrossOriginProtection{}
+	}
+	if err := cop.Check(r); err != nil {
+		if r.Header.Get("Sec-Fetch-Site") == "" {
+			if origin := r.Header.Get("Origin"); origin != "" && s.sameOrigin(origin, r.Host) {
+				return true
+			}
+		}
+		return false
+	}
+	if r.Header.Get("Sec-Fetch-Site") == "" {
+		if origin := r.Header.Get("Origin"); origin != "" && !s.sameOrigin(origin, r.Host) {
+			return false
+		}
+	}
+	return true
+}
+
+type bufferedResponseWriter struct {
+	header http.Header
+	code   int
+	body   bytes.Buffer
+}
+
+func newBufferedResponseWriter() *bufferedResponseWriter {
+	return &bufferedResponseWriter{header: make(http.Header)}
+}
+
+func (b *bufferedResponseWriter) Header() http.Header { return b.header }
+
+func (b *bufferedResponseWriter) WriteHeader(statusCode int) {
+	if b.code == 0 {
+		b.code = statusCode
+	}
+}
+
+func (b *bufferedResponseWriter) Write(p []byte) (int, error) {
+	if b.code == 0 {
+		b.code = http.StatusOK
+	}
+	return b.body.Write(p)
 }
 
 func (s *Server) rateLimitWith(reg *ratelimit.Registry) func(http.Handler) http.Handler {

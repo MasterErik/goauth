@@ -3,6 +3,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/base64"
 	"encoding/json"
@@ -12,6 +13,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	icrypto "github.com/mastererik/goauth/internal/crypto"
 )
 
 func envMap(m map[string]string) func(string) string {
@@ -176,15 +179,101 @@ func TestLoadConfigTrustedProxies(t *testing.T) {
 }
 
 func TestLoadConfigIssuerHostMismatch(t *testing.T) {
-	env := validEnv()
-	env["BASE_URL"] = "https://other.example.com"
-	_, err := loadConfig(envMap(env))
-	if err == nil || !strings.Contains(err.Error(), "ISSUER") {
-		t.Fatalf("err = %v, want ISSUER host mismatch", err)
+	cases := []struct {
+		name    string
+		issuer  string
+		baseURL string
+		wantErr string
+	}{
+		{
+			name:    "exact match",
+			issuer:  "https://auth.example.com",
+			baseURL: "https://auth.example.com",
+		},
+		{
+			name:    "trailing slash and host case",
+			issuer:  "HTTPS://Auth.Example.com",
+			baseURL: "https://auth.example.com/",
+		},
+		{
+			name:    "explicit default https port",
+			issuer:  "https://auth.example.com",
+			baseURL: "https://auth.example.com:443",
+		},
+		{
+			name:    "explicit default http port",
+			issuer:  "http://localhost:80",
+			baseURL: "http://localhost",
+		},
+		{
+			name:    "matching custom port",
+			issuer:  "http://localhost:8080",
+			baseURL: "http://localhost:8080",
+		},
+		{
+			name:    "matching ipv6 host and port",
+			issuer:  "https://[::1]:8443",
+			baseURL: "https://[::1]:8443",
+		},
+		{
+			name:    "host mismatch",
+			issuer:  "https://auth.example.com",
+			baseURL: "https://other.example.com",
+			wantErr: "ISSUER",
+		},
+		{
+			name:    "scheme mismatch",
+			issuer:  "https://auth.example.com",
+			baseURL: "http://auth.example.com",
+			wantErr: "ISSUER",
+		},
+		{
+			name:    "https non-default port mismatch",
+			issuer:  "https://auth.example.com",
+			baseURL: "https://auth.example.com:8443",
+			wantErr: "ISSUER",
+		},
+		{
+			name:    "http port mismatch",
+			issuer:  "http://localhost:8080",
+			baseURL: "http://localhost",
+			wantErr: "ISSUER",
+		},
+		{
+			name:    "scheme and port mismatch",
+			issuer:  "https://localhost:8443",
+			baseURL: "http://localhost:8080",
+			wantErr: "ISSUER",
+		},
+		{
+			name:    "ipv6 port mismatch",
+			issuer:  "https://[::1]:8443",
+			baseURL: "https://[::1]:8080",
+			wantErr: "ISSUER",
+		},
+		{
+			name:    "bad scheme base url",
+			issuer:  "https://auth.example.com",
+			baseURL: "ftp://auth.example.com",
+			wantErr: "BASE_URL",
+		},
 	}
-	env["BASE_URL"] = "https://auth.example.com:8443"
-	if _, err := loadConfig(envMap(env)); err != nil {
-		t.Fatalf("same host, different port: %v", err)
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			env := validEnv()
+			env["ISSUER"] = tc.issuer
+			env["BASE_URL"] = tc.baseURL
+			_, err := loadConfig(envMap(env))
+			if tc.wantErr == "" {
+				if err != nil {
+					t.Fatalf("unexpected error: %v", err)
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("err = %v, want %q", err, tc.wantErr)
+			}
+		})
 	}
 }
 
@@ -243,6 +332,377 @@ func TestDecodeMasterKeyBase64(t *testing.T) {
 	}
 }
 
+func TestLoadConfigMasterKeyPreviousValidAndBuildKeyring(t *testing.T) {
+	raw1 := make([]byte, 32)
+	raw2 := make([]byte, 32)
+	for i := range raw1 {
+		raw1[i] = byte(i) + 1
+		raw2[i] = byte(i) + 40
+	}
+	b64Key1 := base64.StdEncoding.EncodeToString(raw1)
+	hexKey2 := strings.Repeat("cd", 32)
+
+	cases := []struct {
+		name         string
+		activeID     string
+		previousRaw  string
+		wantPrevIDs  []string
+		wantActiveID string
+	}{
+		{
+			name:         "unset previous",
+			activeID:     "k2026",
+			wantActiveID: "k2026",
+		},
+		{
+			name:         "single hex previous with default active",
+			previousRaw:  "k2025:" + hexKey2,
+			wantPrevIDs:  []string{"k2025"},
+			wantActiveID: "master",
+		},
+		{
+			name:         "multiple mixed base64 and hex previous",
+			activeID:     "k2026",
+			previousRaw:  "k2024:" + b64Key1 + ", k2025:" + hexKey2,
+			wantPrevIDs:  []string{"k2024", "k2025"},
+			wantActiveID: "k2026",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			env := validEnv()
+			if tc.activeID != "" {
+				env["APP_MASTER_KEY_ID"] = tc.activeID
+			}
+			if tc.previousRaw != "" {
+				env["APP_MASTER_KEY_PREVIOUS"] = tc.previousRaw
+			}
+			cfg, err := loadConfig(envMap(env))
+			if err != nil {
+				t.Fatalf("loadConfig: %v", err)
+			}
+			if len(cfg.PreviousMasterKeys) != len(tc.wantPrevIDs) {
+				t.Fatalf("previous keys count = %d, want %d", len(cfg.PreviousMasterKeys), len(tc.wantPrevIDs))
+			}
+			for _, id := range tc.wantPrevIDs {
+				if _, ok := cfg.PreviousMasterKeys[id]; !ok {
+					t.Fatalf("missing previous key id %q", id)
+				}
+			}
+
+			kr, err := buildKeyring(cfg)
+			if err != nil {
+				t.Fatalf("buildKeyring: %v", err)
+			}
+			if kr.ActiveKeyID() != tc.wantActiveID {
+				t.Fatalf("ActiveKeyID = %q, want %q", kr.ActiveKeyID(), tc.wantActiveID)
+			}
+
+			// Конверт, зашифрованный предыдущим ключом, расшифровывается новым keyring;
+			// новые шифрования идут под активным ключом.
+			aad, err := icrypto.NewPurposeAAD(icrypto.PurposeSigningKey)
+			if err != nil {
+				t.Fatalf("aad: %v", err)
+			}
+			for _, id := range tc.wantPrevIDs {
+				oldKR, err := icrypto.NewKeyring(map[string][]byte{id: cfg.PreviousMasterKeys[id]}, id)
+				if err != nil {
+					t.Fatalf("old keyring %q: %v", id, err)
+				}
+				envBytes, err := oldKR.Encrypt(icrypto.PurposeSigningKey, aad, []byte("secret-signing-key"))
+				if err != nil {
+					t.Fatalf("old encrypt %q: %v", id, err)
+				}
+				pt, err := kr.Decrypt(icrypto.PurposeSigningKey, aad, envBytes)
+				if err != nil {
+					t.Fatalf("decrypt previous %q: %v", id, err)
+				}
+				if !bytes.Equal(pt, []byte("secret-signing-key")) {
+					t.Fatalf("decrypted mismatch for %q", id)
+				}
+			}
+		})
+	}
+}
+
+func TestLoadConfigMasterKeyPreviousInvalid(t *testing.T) {
+	hexValid := strings.Repeat("cd", 32)
+	hexOther := strings.Repeat("ef", 32)
+	shortB64 := base64.StdEncoding.EncodeToString(make([]byte, 16))
+	secretLeakSentinel := "!!SUPERSECRETKEYMATERIAL99999999999999999999999999999999999999!!"
+
+	cases := []struct {
+		name     string
+		activeID string
+		raw      string
+		wantSub  string
+	}{
+		{
+			name:    "missing colon",
+			raw:     secretLeakSentinel,
+			wantSub: "APP_MASTER_KEY_PREVIOUS",
+		},
+		{
+			name:    "empty key_id",
+			raw:     ":" + hexValid,
+			wantSub: "empty key_id",
+		},
+		{
+			name:    "empty key material",
+			raw:     "k1:",
+			wantSub: "APP_MASTER_KEY_PREVIOUS",
+		},
+		{
+			name:    "short hex key",
+			raw:     "k1:abcd",
+			wantSub: "APP_MASTER_KEY_PREVIOUS",
+		},
+		{
+			name:    "short base64 key",
+			raw:     "k1:" + shortB64,
+			wantSub: "APP_MASTER_KEY_PREVIOUS",
+		},
+		{
+			name:    "malformed key does not leak raw value",
+			raw:     "k1:" + secretLeakSentinel,
+			wantSub: "APP_MASTER_KEY_PREVIOUS",
+		},
+		{
+			name:    "empty entry in comma list",
+			raw:     "k1:" + hexValid + ",,k2:" + hexOther,
+			wantSub: "empty entry",
+		},
+		{
+			name:    "trailing comma",
+			raw:     "k1:" + hexValid + ",",
+			wantSub: "empty entry",
+		},
+		{
+			name:    "duplicate previous key_id",
+			raw:     "k1:" + hexValid + ",k1:" + hexOther,
+			wantSub: "duplicate key_id",
+		},
+		{
+			name:     "collides with explicit active key_id",
+			activeID: "k2026",
+			raw:      "k2026:" + hexValid,
+			wantSub:  "APP_MASTER_KEY_ID",
+		},
+		{
+			name:    "collides with default active key_id",
+			raw:     "master:" + hexValid,
+			wantSub: "APP_MASTER_KEY_ID",
+		},
+		{
+			name:    "invalid key_id delimiter",
+			raw:     "k|1:" + hexValid,
+			wantSub: "invalid key_id",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			env := validEnv()
+			if tc.activeID != "" {
+				env["APP_MASTER_KEY_ID"] = tc.activeID
+			}
+			env["APP_MASTER_KEY_PREVIOUS"] = tc.raw
+			_, err := loadConfig(envMap(env))
+			if err == nil {
+				t.Fatalf("expected error for %s", tc.name)
+			}
+			if !strings.Contains(err.Error(), tc.wantSub) {
+				t.Fatalf("err = %v, want substring %q", err, tc.wantSub)
+			}
+			if strings.Contains(err.Error(), secretLeakSentinel) {
+				t.Fatalf("error leaked raw key material: %v", err)
+			}
+		})
+	}
+}
+
+func TestLoadConfigMailerDefaultsAndSMTP(t *testing.T) {
+	cases := []struct {
+		name string
+		env  map[string]string
+		want MailerConfig
+	}{
+		{
+			name: "default unset mailer is log",
+			want: MailerConfig{Kind: "log"},
+		},
+		{
+			name: "explicit uppercase LOG",
+			env:  map[string]string{"MAILER": " LOG "},
+			want: MailerConfig{Kind: "log"},
+		},
+		{
+			name: "smtp minimal defaults port 587 and starttls",
+			env: map[string]string{
+				"MAILER":    "smtp",
+				"SMTP_HOST": "smtp.example.com",
+				"SMTP_FROM": "noreply@example.com",
+			},
+			want: MailerConfig{
+				Kind:    "smtp",
+				Host:    "smtp.example.com",
+				Port:    587,
+				From:    "noreply@example.com",
+				TLSMode: "starttls",
+			},
+		},
+		{
+			name: "smtp full smtps with auth and display name",
+			env: map[string]string{
+				"MAILER":        "SMTP",
+				"SMTP_HOST":     "mail.example.com",
+				"SMTP_PORT":     "465",
+				"SMTP_FROM":     "GoAuth <auth@example.com>",
+				"SMTP_USER":     "mailer-user",
+				"SMTP_PASS":     "mailer-pass",
+				"SMTP_TLS_MODE": "SMTPS",
+			},
+			want: MailerConfig{
+				Kind:    "smtp",
+				Host:    "mail.example.com",
+				Port:    465,
+				From:    "GoAuth <auth@example.com>",
+				User:    "mailer-user",
+				Pass:    "mailer-pass",
+				TLSMode: "smtps",
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			env := validEnv()
+			for k, v := range tc.env {
+				env[k] = v
+			}
+			cfg, err := loadConfig(envMap(env))
+			if err != nil {
+				t.Fatalf("loadConfig: %v", err)
+			}
+			if !reflect.DeepEqual(cfg.Mailer, tc.want) {
+				t.Fatalf("Mailer = %+v, want %+v", cfg.Mailer, tc.want)
+			}
+			m, err := buildMailer(cfg)
+			if err != nil {
+				t.Fatalf("buildMailer: %v", err)
+			}
+			if cfg.Mailer.Kind == "log" {
+				if _, ok := m.(logMailer); !ok {
+					t.Fatalf("expected logMailer, got %T", m)
+				}
+			} else if _, ok := m.(*smtpMailer); !ok {
+				t.Fatalf("expected *smtpMailer, got %T", m)
+			}
+		})
+	}
+}
+
+func TestLoadConfigMailerFailFast(t *testing.T) {
+	const passSentinel = "SMTP_SECRET_PASSWORD_DO_NOT_LOG"
+	baseSMTP := func() map[string]string {
+		e := validEnv()
+		e["MAILER"] = "smtp"
+		e["SMTP_HOST"] = "smtp.example.com"
+		e["SMTP_FROM"] = "noreply@example.com"
+		return e
+	}
+
+	cases := []struct {
+		name    string
+		mutate  func(map[string]string)
+		wantErr string
+	}{
+		{
+			name:    "unknown MAILER",
+			mutate:  func(e map[string]string) { e["MAILER"] = "sendmail" },
+			wantErr: "MAILER",
+		},
+		{
+			name:    "missing SMTP_HOST",
+			mutate:  func(e map[string]string) { delete(e, "SMTP_HOST") },
+			wantErr: "SMTP_HOST",
+		},
+		{
+			name:    "SMTP_HOST includes port",
+			mutate:  func(e map[string]string) { e["SMTP_HOST"] = "smtp.example.com:587" },
+			wantErr: "SMTP_HOST",
+		},
+		{
+			name:    "missing SMTP_FROM",
+			mutate:  func(e map[string]string) { delete(e, "SMTP_FROM") },
+			wantErr: "SMTP_FROM",
+		},
+		{
+			name:    "invalid SMTP_FROM",
+			mutate:  func(e map[string]string) { e["SMTP_FROM"] = "not-an-email" },
+			wantErr: "SMTP_FROM",
+		},
+		{
+			name:    "SMTP_FROM CRLF injection",
+			mutate:  func(e map[string]string) { e["SMTP_FROM"] = "a@b.com\r\nBcc: evil@c.com" },
+			wantErr: "SMTP_FROM",
+		},
+		{
+			name:    "SMTP_PORT zero",
+			mutate:  func(e map[string]string) { e["SMTP_PORT"] = "0" },
+			wantErr: "SMTP_PORT",
+		},
+		{
+			name:    "SMTP_PORT above 65535",
+			mutate:  func(e map[string]string) { e["SMTP_PORT"] = "65536" },
+			wantErr: "SMTP_PORT",
+		},
+		{
+			name:    "SMTP_PORT non-numeric",
+			mutate:  func(e map[string]string) { e["SMTP_PORT"] = "abc" },
+			wantErr: "SMTP_PORT",
+		},
+		{
+			name:    "SMTP_USER without SMTP_PASS",
+			mutate:  func(e map[string]string) { e["SMTP_USER"] = "user-only" },
+			wantErr: "SMTP_USER",
+		},
+		{
+			name:    "SMTP_PASS without SMTP_USER",
+			mutate:  func(e map[string]string) { e["SMTP_PASS"] = passSentinel },
+			wantErr: "SMTP_PASS",
+		},
+		{
+			name: "SMTP_PASS with CRLF does not leak password",
+			mutate: func(e map[string]string) {
+				e["SMTP_USER"] = "user"
+				e["SMTP_PASS"] = passSentinel + "\n"
+			},
+			wantErr: "SMTP_PASS",
+		},
+		{
+			name:    "unknown SMTP_TLS_MODE",
+			mutate:  func(e map[string]string) { e["SMTP_TLS_MODE"] = "plain" },
+			wantErr: "SMTP_TLS_MODE",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			env := baseSMTP()
+			tc.mutate(env)
+			_, err := loadConfig(envMap(env))
+			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("err = %v, want %q", err, tc.wantErr)
+			}
+			if strings.Contains(err.Error(), passSentinel) {
+				t.Fatalf("error leaked SMTP_PASS: %v", err)
+			}
+		})
+	}
+}
+
 func TestProviderIDPrefix(t *testing.T) {
 	cases := []struct{ in, want string }{
 		{"google", "GOOGLE"},
@@ -291,7 +751,7 @@ func TestLoadConfigOAuthProviders(t *testing.T) {
 	if g.AuthURL != "https://accounts.google.com/o/oauth2/v2/auth" || g.TokenURL != "https://oauth2.googleapis.com/token" {
 		t.Fatalf("google preset endpoints = %q/%q", g.AuthURL, g.TokenURL)
 	}
-	if g.JWKSURL != "" || g.UserInfoURL != "" {
+	if g.JWKSURL != "https://www.googleapis.com/oauth2/v3/certs" || g.UserInfoURL != "https://openidconnect.googleapis.com/v1/userinfo" {
 		t.Fatalf("google urls = %q/%q", g.JWKSURL, g.UserInfoURL)
 	}
 	if !reflect.DeepEqual(g.Scopes, []string{"openid", "profile", "email"}) {
@@ -357,6 +817,214 @@ func TestLoadConfigOAuthFailFast(t *testing.T) {
 		if err == nil || !strings.Contains(err.Error(), tc.want) {
 			t.Fatalf("%s: err = %v", tc.name, err)
 		}
+	}
+}
+
+func TestLoadConfigOAuthPresets(t *testing.T) {
+	cases := []struct {
+		name string
+		env  map[string]string
+		want OAuthProviderConfig
+	}{
+		{
+			name: "google auto preset",
+			env: map[string]string{
+				"OAUTH_PROVIDER_IDS":     "google",
+				"OAUTH_GOOGLE_CLIENT_ID": "g-client",
+			},
+			want: OAuthProviderConfig{
+				ID:          "google",
+				Kind:        "google",
+				ClientID:    "g-client",
+				Issuer:      "https://accounts.google.com",
+				AuthURL:     "https://accounts.google.com/o/oauth2/v2/auth",
+				TokenURL:    "https://oauth2.googleapis.com/token",
+				JWKSURL:     "https://www.googleapis.com/oauth2/v3/certs",
+				UserInfoURL: "https://openidconnect.googleapis.com/v1/userinfo",
+				RedirectURL: "https://auth.example.com/oauth/google/callback",
+				Scopes:      []string{"openid", "profile", "email"},
+				OIDC:        true,
+			},
+		},
+		{
+			name: "google preset overrides",
+			env: map[string]string{
+				"OAUTH_PROVIDER_IDS":        "google",
+				"OAUTH_GOOGLE_CLIENT_ID":    "g-client",
+				"OAUTH_GOOGLE_JWKS_URL":     "https://custom.example.com/certs",
+				"OAUTH_GOOGLE_USERINFO_URL": "https://custom.example.com/userinfo",
+				"OAUTH_GOOGLE_SCOPES":       "openid,email",
+			},
+			want: OAuthProviderConfig{
+				ID:          "google",
+				Kind:        "google",
+				ClientID:    "g-client",
+				Issuer:      "https://accounts.google.com",
+				AuthURL:     "https://accounts.google.com/o/oauth2/v2/auth",
+				TokenURL:    "https://oauth2.googleapis.com/token",
+				JWKSURL:     "https://custom.example.com/certs",
+				UserInfoURL: "https://custom.example.com/userinfo",
+				RedirectURL: "https://auth.example.com/oauth/google/callback",
+				Scopes:      []string{"openid", "email"},
+				OIDC:        true,
+			},
+		},
+		{
+			name: "github auto preset",
+			env: map[string]string{
+				"OAUTH_PROVIDER_IDS":     "github",
+				"OAUTH_GITHUB_CLIENT_ID": "gh-client",
+			},
+			want: OAuthProviderConfig{
+				ID:          "github",
+				Kind:        "github",
+				ClientID:    "gh-client",
+				AuthURL:     "https://github.com/login/oauth/authorize",
+				TokenURL:    "https://github.com/login/oauth/access_token",
+				UserInfoURL: "https://api.github.com/user",
+				EmailsURL:   "https://api.github.com/user/emails",
+				RedirectURL: "https://auth.example.com/oauth/github/callback",
+				Scopes:      []string{"read:user", "user:email"},
+				OIDC:        false,
+			},
+		},
+		{
+			name: "telegram auto preset",
+			env: map[string]string{
+				"OAUTH_PROVIDER_IDS":                "telegram",
+				"OAUTH_TELEGRAM_CLIENT_ID":          "tg-bot-id",
+				"OAUTH_SUBJECT_AS_SUB_PROVIDER_IDS": "telegram",
+			},
+			want: OAuthProviderConfig{
+				ID:           "telegram",
+				Kind:         "telegram",
+				ClientID:     "tg-bot-id",
+				Issuer:       "https://oauth.telegram.org",
+				AuthURL:      "https://oauth.telegram.org/auth",
+				TokenURL:     "https://oauth.telegram.org/token",
+				JWKSURL:      "https://oauth.telegram.org/.well-known/jwks.json",
+				RedirectURL:  "https://auth.example.com/oauth/telegram/callback",
+				Scopes:       []string{"openid", "profile"},
+				OIDC:         true,
+				SubjectAsSub: true,
+			},
+		},
+		{
+			name: "telegram explicit kind on custom id",
+			env: map[string]string{
+				"OAUTH_PROVIDER_IDS":     "tg",
+				"OAUTH_TG_KIND":          "telegram",
+				"OAUTH_TG_CLIENT_ID":     "tg-bot-id",
+				"OAUTH_TG_CLIENT_SECRET": "tg-secret",
+			},
+			want: OAuthProviderConfig{
+				ID:           "tg",
+				Kind:         "telegram",
+				ClientID:     "tg-bot-id",
+				ClientSecret: "tg-secret",
+				Issuer:       "https://oauth.telegram.org",
+				AuthURL:      "https://oauth.telegram.org/auth",
+				TokenURL:     "https://oauth.telegram.org/token",
+				JWKSURL:      "https://oauth.telegram.org/.well-known/jwks.json",
+				RedirectURL:  "https://auth.example.com/oauth/tg/callback",
+				Scopes:       []string{"openid", "profile"},
+				OIDC:         true,
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			env := validEnv()
+			for k, v := range tc.env {
+				env[k] = v
+			}
+			cfg, err := loadConfig(envMap(env))
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if len(cfg.OAuthProviders) != 1 {
+				t.Fatalf("providers = %d, want 1", len(cfg.OAuthProviders))
+			}
+			if got := cfg.OAuthProviders[0]; !reflect.DeepEqual(got, tc.want) {
+				t.Fatalf("got  %+v\nwant %+v", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestLoadConfigTelegramTrustEmailRejected(t *testing.T) {
+	cases := []struct {
+		name string
+		env  map[string]string
+	}{
+		{
+			name: "lowercase telegram",
+			env: map[string]string{
+				"OAUTH_PROVIDER_IDS":             "telegram",
+				"OAUTH_TELEGRAM_CLIENT_ID":       "tg-id",
+				"OAUTH_TRUST_EMAIL_PROVIDER_IDS": "telegram",
+			},
+		},
+		{
+			name: "mixed case Telegram in trust list",
+			env: map[string]string{
+				"OAUTH_PROVIDER_IDS":             "telegram",
+				"OAUTH_TELEGRAM_CLIENT_ID":       "tg-id",
+				"OAUTH_TRUST_EMAIL_PROVIDER_IDS": "Telegram",
+			},
+		},
+		{
+			name: "uppercase TELEGRAM in provider and trust list",
+			env: map[string]string{
+				"OAUTH_PROVIDER_IDS":             "TELEGRAM",
+				"OAUTH_TELEGRAM_KIND":            "telegram",
+				"OAUTH_TELEGRAM_CLIENT_ID":       "tg-id",
+				"OAUTH_TRUST_EMAIL_PROVIDER_IDS": "TELEGRAM",
+			},
+		},
+		{
+			name: "telegram mixed with google in trust list",
+			env: map[string]string{
+				"OAUTH_PROVIDER_IDS":             "google,telegram",
+				"OAUTH_GOOGLE_CLIENT_ID":         "g-id",
+				"OAUTH_TELEGRAM_CLIENT_ID":       "tg-id",
+				"OAUTH_TRUST_EMAIL_PROVIDER_IDS": "google, tElEgRaM",
+			},
+		},
+		{
+			name: "custom id with KIND=telegram in trust list",
+			env: map[string]string{
+				"OAUTH_PROVIDER_IDS":             "tg-main",
+				"OAUTH_TG_MAIN_KIND":             "telegram",
+				"OAUTH_TG_MAIN_CLIENT_ID":        "tg-id",
+				"OAUTH_TRUST_EMAIL_PROVIDER_IDS": "tg-main",
+			},
+		},
+		{
+			name: "telegram in trust list without telegram provider",
+			env: map[string]string{
+				"OAUTH_PROVIDER_IDS":             "google",
+				"OAUTH_GOOGLE_CLIENT_ID":         "g-id",
+				"OAUTH_TRUST_EMAIL_PROVIDER_IDS": "telegram",
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			env := validEnv()
+			for k, v := range tc.env {
+				env[k] = v
+			}
+			_, err := loadConfig(envMap(env))
+			if err == nil {
+				t.Fatalf("expected error rejecting telegram in OAUTH_TRUST_EMAIL_PROVIDER_IDS")
+			}
+			if !strings.Contains(err.Error(), "OAUTH_TRUST_EMAIL_PROVIDER_IDS") || !strings.Contains(strings.ToLower(err.Error()), "telegram") {
+				t.Fatalf("err = %v, want OAUTH_TRUST_EMAIL_PROVIDER_IDS + telegram error", err)
+			}
+		})
 	}
 }
 
@@ -574,6 +1242,7 @@ func TestResolveOIDCDiscoverySuccessAndPreserveExisting(t *testing.T) {
 				Issuer:   "https://accounts.google.com",
 				AuthURL:  "https://accounts.google.com/o/oauth2/v2/auth",
 				TokenURL: "https://oauth2.googleapis.com/token",
+				JWKSURL:  "https://www.googleapis.com/oauth2/v3/certs",
 			},
 			{
 				ID:       "github",
@@ -596,6 +1265,160 @@ func TestResolveOIDCDiscoverySuccessAndPreserveExisting(t *testing.T) {
 		kc.JWKSURL != "https://idp.example.com/jwks" ||
 		kc.UserInfoURL != "https://override.example.com/userinfo" {
 		t.Fatalf("discovered keycloak = %+v", kc)
+	}
+}
+
+func TestResolveOIDCDiscoveryTriggerMatrix(t *testing.T) {
+	cases := []struct {
+		name         string
+		provider     func(srvURL string) OAuthProviderConfig
+		wantHits     int
+		wantErr      string
+		wantAuth     string
+		wantToken    string
+		wantJWKS     string
+		wantUserInfo string
+	}{
+		{
+			name: "missing JWKSURL triggers discovery and preserves explicit auth/token",
+			provider: func(srvURL string) OAuthProviderConfig {
+				return OAuthProviderConfig{
+					ID:       "oidc-no-jwks",
+					OIDC:     true,
+					Issuer:   srvURL,
+					AuthURL:  "https://explicit.example.com/auth",
+					TokenURL: "https://explicit.example.com/token",
+				}
+			},
+			wantHits:     1,
+			wantAuth:     "https://explicit.example.com/auth",
+			wantToken:    "https://explicit.example.com/token",
+			wantJWKS:     "https://discovered.example.com/jwks",
+			wantUserInfo: "https://discovered.example.com/userinfo",
+		},
+		{
+			name: "missing AuthURL triggers discovery and preserves token/jwks",
+			provider: func(srvURL string) OAuthProviderConfig {
+				return OAuthProviderConfig{
+					ID:       "oidc-no-auth",
+					OIDC:     true,
+					Issuer:   srvURL,
+					TokenURL: "https://explicit.example.com/token",
+					JWKSURL:  "https://explicit.example.com/jwks",
+				}
+			},
+			wantHits:     1,
+			wantAuth:     "https://discovered.example.com/auth",
+			wantToken:    "https://explicit.example.com/token",
+			wantJWKS:     "https://explicit.example.com/jwks",
+			wantUserInfo: "https://discovered.example.com/userinfo",
+		},
+		{
+			name: "missing TokenURL triggers discovery and preserves auth/jwks",
+			provider: func(srvURL string) OAuthProviderConfig {
+				return OAuthProviderConfig{
+					ID:      "oidc-no-token",
+					OIDC:    true,
+					Issuer:  srvURL,
+					AuthURL: "https://explicit.example.com/auth",
+					JWKSURL: "https://explicit.example.com/jwks",
+				}
+			},
+			wantHits:     1,
+			wantAuth:     "https://explicit.example.com/auth",
+			wantToken:    "https://discovered.example.com/token",
+			wantJWKS:     "https://explicit.example.com/jwks",
+			wantUserInfo: "https://discovered.example.com/userinfo",
+		},
+		{
+			name: "all three present skips discovery even without userinfo",
+			provider: func(srvURL string) OAuthProviderConfig {
+				return OAuthProviderConfig{
+					ID:       "oidc-complete",
+					OIDC:     true,
+					Issuer:   srvURL,
+					AuthURL:  "https://explicit.example.com/auth",
+					TokenURL: "https://explicit.example.com/token",
+					JWKSURL:  "https://explicit.example.com/jwks",
+				}
+			},
+			wantHits:  0,
+			wantAuth:  "https://explicit.example.com/auth",
+			wantToken: "https://explicit.example.com/token",
+			wantJWKS:  "https://explicit.example.com/jwks",
+		},
+		{
+			name: "non-OIDC skips discovery",
+			provider: func(srvURL string) OAuthProviderConfig {
+				return OAuthProviderConfig{
+					ID:       "plain-oauth2",
+					OIDC:     false,
+					Issuer:   srvURL,
+					AuthURL:  "https://explicit.example.com/auth",
+					TokenURL: "https://explicit.example.com/token",
+				}
+			},
+			wantHits:  0,
+			wantAuth:  "https://explicit.example.com/auth",
+			wantToken: "https://explicit.example.com/token",
+		},
+		{
+			name: "OIDC missing issuer returns error",
+			provider: func(_ string) OAuthProviderConfig {
+				return OAuthProviderConfig{
+					ID:       "oidc-no-issuer",
+					OIDC:     true,
+					AuthURL:  "https://explicit.example.com/auth",
+					TokenURL: "https://explicit.example.com/token",
+				}
+			},
+			wantErr: "issuer is required",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var hits int
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path != "/.well-known/openid-configuration" {
+					http.NotFound(w, r)
+					return
+				}
+				hits++
+				w.Header().Set("Content-Type", "application/json")
+				_ = json.NewEncoder(w).Encode(map[string]string{
+					"issuer":                 "http://" + r.Host,
+					"authorization_endpoint": "https://discovered.example.com/auth",
+					"token_endpoint":         "https://discovered.example.com/token",
+					"jwks_uri":               "https://discovered.example.com/jwks",
+					"userinfo_endpoint":      "https://discovered.example.com/userinfo",
+				})
+			}))
+			defer srv.Close()
+
+			cfg := Config{
+				UpstreamTimeout: 2 * time.Second,
+				OAuthProviders:  []OAuthProviderConfig{tc.provider(srv.URL)},
+			}
+			err := resolveOIDCDiscovery(context.Background(), &cfg)
+			if tc.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+					t.Fatalf("err = %v, want %q", err, tc.wantErr)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("resolveOIDCDiscovery: %v", err)
+			}
+			if hits != tc.wantHits {
+				t.Fatalf("discovery hits = %d, want %d", hits, tc.wantHits)
+			}
+			got := cfg.OAuthProviders[0]
+			if got.AuthURL != tc.wantAuth || got.TokenURL != tc.wantToken ||
+				got.JWKSURL != tc.wantJWKS || got.UserInfoURL != tc.wantUserInfo {
+				t.Fatalf("provider = %+v", got)
+			}
+		})
 	}
 }
 

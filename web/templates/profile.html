@@ -4,7 +4,24 @@
 <dt>Email подтверждён</dt><dd>{{if .EmailVerified}}да{{else}}нет{{end}}</dd>
 <dt>Двухфакторная аутентификация</dt><dd>{{if .TotpEnabled}}включена{{else}}выключена{{end}}</dd>
 </dl>
-<form method="post" action="/logout"><button type="submit">Выйти</button></form>
+<form method="post" action="/logout"><button type="submit" class="btn secondary">Выйти</button></form>
+<h2>Привязанные способы входа</h2>
+{{if .LinkedIdentities}}
+<ul class="linked-list">
+{{range .LinkedIdentities}}<li class="linked-item">{{template "provider-icon" .Provider}}<span>{{.Label}}</span><span class="badge">Привязан</span></li>{{end}}
+</ul>
+{{else}}
+<p class="hint">Внешние способы входа пока не привязаны.</p>
+{{end}}
+{{if .OAuthProviders}}
+{{if .EmailVerified}}
+<div class="oauth">
+{{range .OAuthProviders}}{{if not (index $.LinkedMap .)}}<form method="post" action="/profile/oauth/{{pathEscape .}}/link" class="inline-form"><button type="submit" class="btn {{providerClass .}}">{{template "provider-icon" .}}<span>Привязать {{providerLabel .}}</span></button></form>{{end}}{{end}}
+</div>
+{{else}}
+<p class="hint">Подтвердите email, чтобы привязать Google, GitHub или Telegram.</p>
+{{end}}
+{{end}}
 <h2>Смена пароля</h2>
 <form method="post" action="/profile/change-password">
 <label>Текущий пароль <input type="password" name="current" required maxlength="1024" autocomplete="current-password"></label>

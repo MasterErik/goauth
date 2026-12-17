@@ -12,6 +12,7 @@ package oidc
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sync"
 	"time"
@@ -19,6 +20,14 @@ import (
 	"github.com/mastererik/goauth/broker"
 	"github.com/mastererik/goauth/store"
 )
+
+type authSessionKey struct{}
+
+// WithSessionSubject прикрепляет subject активной браузерной сессии к ctx,
+// чтобы CreateAuthRequest допускал prompt=none без id_token_hint при наличии сессии.
+func WithSessionSubject(ctx context.Context, sub string) context.Context {
+	return context.WithValue(ctx, authSessionKey{}, sub)
+}
 
 // sessionTokenRevoker — опциональный интерфейс для точечного отзыва сессии
 // по хэшу токена при откате неудавшейся персистенции (реализует store/postgres).
@@ -81,6 +90,8 @@ type PendingAuthRequest struct {
 	ID        string
 	ClientID  string
 	Scopes    []string
+	Prompt    []string
+	MaxAge    *time.Duration
 	LoginHint string
 	Subject   string // sub из id_token_hint, если был (может быть пусто)
 	CreatedAt time.Time
@@ -94,10 +105,17 @@ func (s *Storage) PendingRequest(ctx context.Context, requestID string) (Pending
 	if err != nil {
 		return PendingAuthRequest{}, err
 	}
+	var maxAge *time.Duration
+	if st.req.MaxAge != nil {
+		d := time.Duration(*st.req.MaxAge) * time.Second
+		maxAge = &d
+	}
 	return PendingAuthRequest{
 		ID:        st.id,
 		ClientID:  st.req.ClientID,
 		Scopes:    st.GetScopes(),
+		Prompt:    append([]string(nil), st.req.Prompt...),
+		MaxAge:    maxAge,
 		LoginHint: st.req.LoginHint,
 		Subject:   st.GetSubject(),
 		CreatedAt: st.createdAt,
@@ -131,8 +149,18 @@ func (s *Storage) PasswordLogin(ctx context.Context, requestID, email, password 
 	}
 	if user.TotpEnabled {
 		st.mu.Lock()
+		prevPasswordUser := st.passwordUser
+		prevPasswordUserSub := st.passwordUserSub
 		st.passwordUser = &user
+		st.passwordUserSub = user.Sub
 		st.mu.Unlock()
+		if err := s.persistAuthRequest(ctx, st); err != nil {
+			st.mu.Lock()
+			st.passwordUser = prevPasswordUser
+			st.passwordUserSub = prevPasswordUserSub
+			st.mu.Unlock()
+			return LoginOutcome{}, fmt.Errorf("oidc: persist totp step: %w", err)
+		}
 		return LoginOutcome{TOTPRequired: true, User: user}, nil
 	}
 	res, err := s.completeLogin(ctx, st, user, []string{amrPassword})
@@ -160,11 +188,28 @@ func (s *Storage) TOTPLogin(ctx context.Context, requestID, code string) (LoginO
 
 	st.mu.Lock()
 	pu := st.passwordUser
+	puSub := st.passwordUserSub
 	st.mu.Unlock()
-	if pu == nil {
+	var sub string
+	switch {
+	case pu != nil:
+		sub = pu.Sub
+	case puSub != "":
+		u, err := s.cfg.cfg.Users.UserBySub(ctx, puSub)
+		if err != nil {
+			if errors.Is(err, store.ErrNotFound) {
+				return LoginOutcome{}, ErrPasswordStepRequired
+			}
+			return LoginOutcome{}, fmt.Errorf("oidc: totp user lookup: %w", err)
+		}
+		if u.DeletedAt != nil || !u.TotpEnabled {
+			return LoginOutcome{}, ErrPasswordStepRequired
+		}
+		sub = u.Sub
+	default:
 		return LoginOutcome{}, ErrPasswordStepRequired
 	}
-	user, err := s.cfg.cfg.Broker.VerifyTOTP(ctx, pu.Sub, code)
+	user, err := s.cfg.cfg.Broker.VerifyTOTP(ctx, sub, code)
 	if err != nil {
 		return LoginOutcome{}, err
 	}
@@ -201,6 +246,37 @@ func (s *Storage) CompleteLoginWithAMR(ctx context.Context, requestID string, us
 	return s.completeLogin(ctx, st, user, amr)
 }
 
+// CompleteSessionLogin завершает pending-запрос для уже аутентифицированной
+// активной сессии браузера: загружает активного (не удалённого) пользователя
+// по sub и финализирует запрос через CompleteLoginWithAMR.
+func (s *Storage) CompleteSessionLogin(ctx context.Context, requestID, sub string, amr []string) (broker.LoginResult, error) {
+	if s.cfg.cfg.Broker == nil {
+		return broker.LoginResult{}, ErrNoBroker
+	}
+	if sub == "" {
+		return broker.LoginResult{}, fmt.Errorf("oidc: session user lookup: %w", store.ErrNotFound)
+	}
+	user, err := s.cfg.cfg.Users.UserBySub(ctx, sub)
+	if err != nil {
+		return broker.LoginResult{}, fmt.Errorf("oidc: session user lookup: %w", err)
+	}
+	if user.DeletedAt != nil {
+		return broker.LoginResult{}, fmt.Errorf("oidc: session user deleted: %w", store.ErrNotFound)
+	}
+	email := ""
+	if user.EmailNormalized != nil {
+		email = *user.EmailNormalized
+	}
+	authUser := broker.AuthenticatedUser{
+		UserID:          user.ID,
+		Sub:             user.Sub,
+		EmailNormalized: email,
+		EmailVerified:   user.EmailVerified,
+		TotpEnabled:     user.TotpEnabled,
+	}
+	return s.CompleteLoginWithAMR(ctx, requestID, authUser, amr)
+}
+
 // markDoneAndPersist — общий finish-путь: помечает pending-запрос done,
 // фиксирует subject, auth_time и amr, сохраняет результат и персистит
 // снимок. amr копируется (слайс не делится с вызывающим). Вызов на уже
@@ -218,6 +294,7 @@ func (s *Storage) markDoneAndPersist(ctx context.Context, st *authRequestState, 
 	}
 	prevSubject := st.subject
 	prevPasswordUser := st.passwordUser
+	prevPasswordUserSub := st.passwordUserSub
 	st.subject = subject
 	st.done = true
 	st.authTime = s.cfg.now()
@@ -225,6 +302,7 @@ func (s *Storage) markDoneAndPersist(ctx context.Context, st *authRequestState, 
 	st.login = &res
 	// passwordUser больше не нужен: повторные шаги закрывает Done.
 	st.passwordUser = nil
+	st.passwordUserSub = ""
 	st.mu.Unlock()
 	// Персистим снимок (done=true, без login-результата — секреты в БД
 	// не попадают); при рестарте между логином и кодом обмен кода
@@ -237,6 +315,7 @@ func (s *Storage) markDoneAndPersist(ctx context.Context, st *authRequestState, 
 		st.amr = nil
 		st.login = nil
 		st.passwordUser = prevPasswordUser
+		st.passwordUserSub = prevPasswordUserSub
 		st.mu.Unlock()
 		s.revokeLoginResult(ctx, res)
 		return fmt.Errorf("oidc: persist auth request: %w", err)

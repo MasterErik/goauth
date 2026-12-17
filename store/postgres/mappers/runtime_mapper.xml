@@ -71,6 +71,15 @@
         FROM auth.federated_identities fi
         JOIN auth.users u ON u.id = fi.user_id
         WHERE fi.provider = #{Provider} AND fi.subject = #{Subject}
+          AND u.deleted_at IS NULL
+    </select>
+
+    <select id="federatedIdentitiesByUser">
+        SELECT fi.provider, fi.subject, fi.created_at
+        FROM auth.federated_identities fi
+        JOIN auth.users u ON u.id = fi.user_id
+        WHERE fi.user_id = #{UserID} AND u.deleted_at IS NULL
+        ORDER BY fi.created_at ASC, fi.provider ASC
     </select>
 
     <!-- сессии: touch last_seen (idle 12ч) и одиночный отзыв (этап 6) -->

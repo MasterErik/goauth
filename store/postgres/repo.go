@@ -222,6 +222,7 @@ type clientRow struct {
 	ClientID               string `column:"client_id"`
 	RedirectURIs           string `column:"redirect_uris"`
 	PostLogoutRedirectURIs string `column:"post_logout_redirect_uris"`
+	ApplicationType        string `column:"application_type"`
 }
 
 // ClientByID — публичный OIDC-клиент.
@@ -230,7 +231,10 @@ func (db *DB) ClientByID(ctx context.Context, clientID string) (store.Client, er
 	if err != nil {
 		return store.Client{}, fmt.Errorf("postgres: client by id: %w", err)
 	}
-	c := store.Client{ClientID: row.ClientID}
+	c := store.Client{
+		ClientID:        row.ClientID,
+		ApplicationType: row.ApplicationType,
+	}
 	if err := json.Unmarshal([]byte(row.RedirectURIs), &c.RedirectURIs); err != nil {
 		return store.Client{}, fmt.Errorf("postgres: client redirect_uris: %w", err)
 	}
@@ -748,4 +752,25 @@ func (db *DB) SetBackupCodeHashes(ctx context.Context, userID int64, hashes [][]
 		return fmt.Errorf("postgres: commit set backup codes: %w", err)
 	}
 	return nil
+}
+
+// --- FederatedIdentityLister -------------------------------------------------
+
+const stFederatedListByUser = "goauth.runtime.federatedIdentitiesByUser"
+
+var _ store.FederatedIdentityLister = (*DB)(nil)
+
+// FederatedIdentitiesByUser возвращает привязанные внешние идентичности
+// активного (не удалённого) пользователя.
+func (db *DB) FederatedIdentitiesByUser(ctx context.Context, userID int64) ([]store.FederatedIdentity, error) {
+	ctx, cancel := withTimeout(ctx)
+	defer cancel()
+	rows, err := juice.QueryListContext[store.FederatedIdentity](ctx, db.engine, stFederatedListByUser, struct{ UserID int64 }{userID})
+	if err != nil {
+		return nil, fmt.Errorf("postgres: federated identities by user: %w", mapErr(err))
+	}
+	if rows == nil {
+		return []store.FederatedIdentity{}, nil
+	}
+	return rows, nil
 }

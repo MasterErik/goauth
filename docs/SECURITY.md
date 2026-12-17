@@ -13,8 +13,9 @@
 | Refresh-токены | `auth.refresh_tokens`, только sha256-хэш | утечка БД бесполезна |
 | Cookie-сессии | `auth.sessions`, только sha256-хэш id | то же |
 | Ключи подписи RS256 | `auth.signing_keys`, приватный ключ в конверте | утечка БД + master-key |
-| Master-key (APP_MASTER_KEY) | env процесса | компромисс хоста = всё |
+| Master-key (`APP_MASTER_KEY`, `APP_MASTER_KEY_PREVIOUS`) | env процесса | компромисс хоста = всё; ротация через `APP_MASTER_KEY_PREVIOUS` (`key_id:key,...`) |
 | Браузерная сессия | `__Host-goauth-session` cookie | XSS/CSRF — mitigations ниже |
+| Доставка писем (`MAILER=smtp`) | TLS ≥ 1.2 + CR/LF-фильтр | header injection / MITM / утечка токена в логи |
 
 Границы: браузер ↔ web (TLS) ↔ процесс goauth ↔ PostgreSQL. Redis и
 другие стороны отсутствуют.
@@ -31,13 +32,28 @@
 аккаунта наружу не раскрывается (generic-ответы регистрации/сброса).
 
 ### Login CSRF / session fixation
-Форма логина принимает только POST с same-origin проверкой
-(CrossOriginProtection: Origin совпадает с Host/BaseURL, иначе 403).
-Session cookie ставится только сервером (`__Host-`: Secure, HttpOnly,
-SameSite=Lax, Path=/, без Domain); id сессии ротируется при каждом
-логине/смене пароля (новая строка БД, старая гасится). Аутентификация
-чужой сессией навязать нельзя — cookie не принимается из параметров
-запроса.
+Защита от межсайтовых POST-запросов построена на стандартном
+`http.CrossOriginProtection` (Go 1.27): разрешены `Sec-Fetch-Site:
+same-origin | none`, любые иные значения и дублирующиеся заголовки
+`Sec-Fetch-Site` на небезопасных методах отклоняются с `403`. При
+отсутствии `Sec-Fetch-Site` выполняется строгий fallback-чек `Origin`
+против `BaseURL`/`Host` (`sameOrigin`). При этом заголовок
+`Referrer-Policy: no-referrer` сохраняется полностью — POST-формы в
+Chromium с `Origin: null` и `Sec-Fetch-Site: same-origin` не получают
+ложных `403`.
+
+Session cookie ставится только сервером (`__Host-goauth-session`:
+Secure, HttpOnly, SameSite=Lax, Path=/, без Domain); id сессии ротируется
+при каждом логине, смене пароля и SSO session reuse (новая строка БД,
+старая гасится). Аутентификацию чужой сессией навязать нельзя — cookie
+не принимается из параметров запроса.
+
+На `/end_session` (`endSessionEndpoint` в `web/web.go`) браузерная
+сессия в БД и `__Host-goauth-session` очищаются ТОЛЬКО при одновременном
+выполнении условий: OP завершился `2xx/3xx` И запрос подтверждён
+непустым `id_token_hint` (валидируется OP) либо является `same-origin`
+`POST` (`isSameOriginPOST`). Анонимный cross-site `GET` без валидного
+`id_token_hint` сессию не сбрасывает (защита от logout CSRF DoS).
 
 ### Code reuse / refresh reuse
 Auth-коды: hash в `auth.oauth_codes`, TTL ≤ 60с, одноразовое погашение
@@ -59,8 +75,22 @@ Rate limiting (см. ниже), dummy-verify при отсутствии пол�
 ### Прочее
 - Идентификационные данные наружу: только `sub` (непрозрачный),
   `client_id`, `kid`; числовые id не покидают БД.
-- В логах нет паролей, токенов, TOTP-секретов и ссылок писем
-  (actionURL содержит токен — mailer без SMTP его не логирует).
+- В логах нет паролей, токенов, TOTP-секретов, `SMTP_PASS` и ссылок
+  писем (`actionURL` содержит токен — ни `logMailer`, ни `smtpMailer`, ни
+  ошибки конфигурации их не логируют). `MAILER=smtp` использует TLS ≥ 1.2
+  с проверкой `ServerName` (`starttls` или `smtps`), контекстные таймауты
+  и отклоняет `CR`/`LF`/`NUL` (`hasHeaderControl`) в хосте, адресах,
+  заголовках и `actionURL` (защита от SMTP header injection).
+- `EnsureSigningKey` при старте (`NewProvider`) сразу расшифровывает и
+  парсит активный ключ подписи (`parseSigningKey`): несоответствие
+  мастер-ключа даёт fail-fast отказ старта, а не `/healthz 200` +
+  `/oauth/token 500`. `APP_MASTER_KEY_PREVIOUS` добавляет старые
+  мастер-ключи (≥ 32 байт, уникальные `key_id` без коллизии с
+  `APP_MASTER_KEY_ID`) в мультиключевой `crypto.Keyring` для расшифровки
+  ранее зашифрованных конвертов при ротации.
+- Клиенты в `auth.clients` несут `application_type` (`'web'` | `'native'`,
+  CHECK `ck_clients_application_type`): custom URI scheme и динамические
+  loopback-порты по RFC 8252 разрешены только для `'native'`-клиентов.
 - MaxBytesReader 16 КиБ на POST своих страниц и `/oauth/token`
   (oversized → 413); вход валидируется на границе (длины, типы,
   допустимые значения) до бизнес-логики.
@@ -73,10 +103,37 @@ Rate limiting (см. ниже), dummy-verify при отсутствии пол�
 
 ### Поверхности SSO-брокера (внешние провайдеры)
 
-- `request_id` pending OIDC-запроса передаётся внутри зашифрованной
-  аутентифицированной state-cookie (`__Host-goauth-oauth-state`), не
-  отдельной cookie и не query-параметром — защита login-CSRF
-  сохраняется (state сверяется constant-time до обмена кода).
+- `request_id` pending OIDC-запроса и `LinkSub` (self-service привязки)
+  передаются внутри зашифрованной аутентифицированной state-cookie
+  (`__Host-goauth-oauth-state`), не в query-параметрах — защита
+  login-CSRF сохраняется (state сверяется constant-time до обмена кода).
+  В `oauthCallback` и `oauthBegin` cookie `__Host-goauth-oauth-state`
+  (`Path=/`) и маршрутный hint `goauth-oauth-link` (`Path=/oauth`)
+  очищаются безусловно до возврата ошибки или результата; в лог пишется
+  только безопасная категория `oauthErrorReason` без токенов/кодов/state.
+- `idp_hint` на `/authorize` (`authorizeEndpoint`): строго проверяется
+  по allowlist `OAuthProviders` (`allowedOAuthProvider`, неизвестные
+  значения игнорируются), вырезается из query до декодера OP и
+  пробрасывается только в `/login?request_id=...` (при отсутствии
+  `prompt=none` и неуспехе бесшовного SSO reuse). Редирект на upstream
+  использует только URL провайдера из конфига (open redirect исключён).
+- Self-service привязка `/profile/oauth/{provider}/link`: доступна только
+  через `POST` под `http.CrossOriginProtection`, `requireSession` и
+  `profileLimiter`. `BeginOAuthLinkFlow` и `HandleOAuthLinkCallback`
+  (`broker/oauth2.go`) требуют `FederatedIdentityStore`, активного
+  пользователя (`DeletedAt == nil`) и **`EmailVerified == true`**
+  (`ErrOAuthLinkingDenied` иначе). На callback `LinkSub` из AES-GCM
+  state-cookie сравнивается constant-time с `currentUserSub` активной
+  сессии; смешивание login- и link-cookie отклоняется до обмена кода
+  (`HandleOAuthCallback` отклоняет `LinkSub != ""` с `ErrOAuthFailed`,
+  `HandleOAuthLinkCallback` отклоняет пустой `LinkSub` с
+  `ErrOAuthStateInvalid`). Cookie `goauth-oauth-link` (`Path=/oauth`,
+  `HttpOnly`, `Secure`, `SameSite=Lax`) — только routing-hint, а не
+  граница доверия. Конфликт привязки к другому пользователю возвращает
+  `store.ErrConflict` (`409 Conflict`).
+- В `runtime_mapper.xml` (`federatedUser`, `federatedIdentitiesByUser`)
+  действует `AND u.deleted_at IS NULL` — soft-deleted пользователь не
+  может войти по старой федеративной привязке.
 - `OAUTH_SUBJECT_AS_SUB_PROVIDER_IDS` (`SubjectAsLocalSub`) делает `sub`
   предсказуемым для перечисленных провайдеров: subject известен
   upstream-провайдеру. Это осознанный компромисс интеграции
@@ -84,12 +141,12 @@ Rate limiting (см. ниже), dummy-verify при отсутствии пол�
   локальные аккаунты и провайдеры вне списка сохраняют случайный `sub`.
 - `OAUTH_TRUST_EMAIL_PROVIDER_IDS`: список доверенных для линковки
   провайдеров централизован на уровне goauth и fail-fast валидируется
-  при старте против `OAUTH_PROVIDER_IDS` (опечатка или несуществующий
-  id блокирует запуск). Безусловная защита `facebook` в `broker`
-  сохраняется: даже при указании `facebook` (в любом регистре/с
-  пробелами) в `OAUTH_TRUST_EMAIL_PROVIDER_IDS` `trustedForLinking`
-  всегда возвращает `false` — email от Facebook для линковки не
-  доверяется никогда.
+  при старте против `OAUTH_PROVIDER_IDS` (опечатка, несуществующий
+  id или `telegram` — по id либо `KIND=telegram` — блокирует запуск).
+  Безусловная защита `facebook` в `broker` сохраняется: даже при
+  указании `facebook` (в любом регистре/с пробелами) в
+  `OAUTH_TRUST_EMAIL_PROVIDER_IDS` `trustedForLinking` всегда возвращает
+  `false` — email от Facebook для линковки не доверяется никогда.
 - `EmailsURL` (`OAUTH_<ID>_EMAILS_URL`, например GitHub `/user/emails`):
   вызывается в `broker`, только если после `id_token`/`userinfo` email
   пуст или не подтверждён; запрос ограничен `UpstreamTimeout` (дефолт
@@ -101,8 +158,8 @@ Rate limiting (см. ниже), dummy-verify при отсутствии пол�
   `EmailVerified=false` — без явного подтверждения авто-линковка
   исключена.
 - OIDC Discovery (`resolveOIDCDiscovery` в `cmd/server/main.go`):
-  выполняется при старте для OIDC-провайдеров с пустым `AUTH_URL` или
-  `TOKEN_URL`. Запрос к `<ISSUER>/.well-known/openid-configuration`
+  выполняется при старте для OIDC-провайдеров с пустым `AUTH_URL`,
+  `TOKEN_URL` или `JWKS_URL`. Запрос к `<ISSUER>/.well-known/openid-configuration`
   ограничен `UPSTREAM_TIMEOUT` (дефолт 10с), тело ответа `200 OK`
   ограничено `io.LimitReader(..., 256<<10)` (256 КиБ; ошибки дренируются
   до 4 КиБ). Обязательны точное совпадение `doc.Issuer == p.Issuer`
@@ -110,9 +167,10 @@ Rate limiting (см. ниже), dummy-verify при отсутствии пол�
   для `authorization_endpoint`, `token_endpoint`, а также заполняемых
   из discovery `jwks_uri` и `userinfo_endpoint`.
 - Создание аккаунта без email запрещено для всех провайдеров:
-  `ErrOAuthEmailRequired`; Telegram/no-email идентичности только
-  входят в существующие (линковка — оператор/seed, self-service
-  endpoint отсутствует).
+  `ErrOAuthEmailRequired`; Telegram OIDC (`KIND=telegram`) и другие
+  no-email идентичности входят только в уже привязанные активные
+  аккаунты (привязка — через операторский seed или self-service
+  `/profile/oauth/{provider}/link` при `email_verified = true`).
 - Скрипт сидирования `scripts/seed-sso.sql` не пишет password-хэшей
   (`password_hash NULL`) — парольного входа у сидированных
   идентичностей нет.
@@ -123,8 +181,14 @@ Rate limiting (см. ниже), dummy-verify при отсутствии пол�
 
 ## 3. Rate limiting
 
-- `/login`, `/login/2fa`, `/register`, `/password-reset*` — 5/мин по IP
-  (IPv6 агрегируется в /64) и 5/мин по аккаунт/email (нормализация
+- Лимитеры IP (IPv6 агрегируется в /64) разделены по поверхностям:
+  `GET /login`, `GET /register`, `GET /password-reset` — `perFormIP`
+  (30/мин, burst 20, не расходует квоту сабмитов); `POST /login` —
+  `perLoginIP` (5/мин, burst 5); `POST /login/2fa` — `perTOTPIP`
+  (10/мин, burst 10 — чтобы серверный TOTP lockout в БД `5 / 15 мин`
+  срабатывал раньше IP-429); `POST /register`, `/password-reset*`,
+  `/confirm-email`, `/oauth/*`, `/profile/*` — 5/мин по IP;
+  дополнительно 5/мин по аккаунт/email (`perIdentity`, нормализация
   регистра/пробелов). Политика `X-Forwarded-For` (edge-overwrite /
   rightmost untrusted hop): заголовок учитывается только если `RemoteAddr`
   принадлежит доверенным прокси из конфига (`TRUSTED_PROXIES`); цепочка
@@ -157,6 +221,12 @@ Rate limiting (см. ниже), dummy-verify при отсутствии пол�
   дифференциации access/id токенов — различать по `aud`/`client_id` и
   introspection; при строгом требовании `at+jwt` — фильтр на шлюзе или
   форк zitadel/oidc.
+- Claims токенов: access JWT включает claim `"scope"` (RFC 9068 §2.2) из
+  `request.GetScopes()` (`GetPrivateClaimsFromRequest`, вызывается
+  только в `CreateJWT`, не для `id_token`). `id_token` включает `email` и
+  `email_verified` только при выданном `scope=email`
+  (`IDTokenUserinfoClaimsAssertion() == true`; `fillUserInfo` фильтрует
+  клеймы строго по granted scopes).
 
 ## 5. Рестарт процесса (семантика OIDC-состояния)
 
@@ -166,6 +236,12 @@ Runtime-состояние OP персистентно в `auth.oidc_runtime_sta
 
 - pending-логины (окно ≤10 минут) сохраняются — страница логина
   продолжает работать;
+- незавершённый 2FA-шаг внутри OIDC-флоу (`PasswordLogin` с
+  `TOTPRequired=true`) сохраняет только `password_user_sub` в
+  `authRequestPersist` (без секретов/токенов) и сбрасывает его при
+  завершении (`markDoneAndPersist`); после рестарта `TOTPLogin`
+  перепроверяет `u.DeletedAt == nil && u.TotpEnabled` через
+  `Users.UserBySub`.
 - выдача refresh-кода восстанавливается из `auth.oauth_codes`: при
   погашении кода после рестарта OP выпускает НОВУЮ refresh-семью и
   отзывает старую (revoke-by-family), поэтому обмен «до рестарта → после
@@ -208,15 +284,24 @@ rsc.io/qr (BSD-Go, не MIT, ~52 КиБ), tuotoo/qrcode (~3 МиБ) — ни о�
   исключается всегда, нормализация регистра/пробелов — «Facebook» не
   обходится). Несоответствие — `ErrOAuthLinkingDenied` (pre-hijacking).
 
-### pendingTOTP — memory-only (принятое ограничение, решение D2=i)
+### pendingTOTP — memory-only для прямого входа (решение D2=i)
 
-Незавершённый TOTP-логин (шаг «пароль принят, ждём второй фактор») живёт
-ТОЛЬКО в памяти процесса (`AuthService.pending` / тип `pendingTOTP` в
+Для прямого (non-OIDC) входа `/login` без `request_id` незавершённый
+TOTP-логин (шаг «пароль принят, ждём второй фактор») живёт ТОЛЬКО в
+памяти процесса (`AuthService.pending` / тип `pendingTOTP` в
 `broker/broker.go`): challenge TTL 5 минут, истёкшие вычищаются лениво при
-Begin/Complete (без тикеров).
-Рестарт процесса = повторный логин с нуля; состояние fail-closed — после
-рестарта завершить начатый логин невозможно. Это осознанное ограничение
-(в отличие от персистентного OIDC runtime-состояния, §5).
+Begin/Complete (без тикеров). Внутри OIDC-флоу (`request_id`) 2FA-шаг
+переживает рестарт за счёт `password_user_sub` в
+`auth.oidc_runtime_states` (§5).
+
+### Повторное использование SSO-сессии (SSO session reuse)
+
+При наличии валидной `__Host-goauth-session` на `/login?request_id=...`
+`loginPage` (`tryReuseSessionForRequest`) уважает `prompt=login`,
+`prompt=none` (ошибка OIDC `login_required`), `max_age` и `id_token_hint`
+(`Subject`), загружает только не удалённого пользователя
+(`CompleteSessionLogin`) и ротирует `__Host-goauth-session` (отзывая
+предыдущую строку в БД).
 
 ### AMR-семантика (id_token)
 
@@ -251,12 +336,19 @@ Begin/Complete (без тикеров).
 |---|---|---|
 | PHC argon2id + канальный семафор параллельных хэширований | `internal/crypto/password.go:128` (acquire), `:161` (Hash) | `internal/crypto/password_test.go`: TestPasswordSemaphoreLimit, TestPasswordSemaphoreContextCancel; PHC — TestPasswordRoundtrip, TestParsePasswordHashInvalid |
 | Конверт AES-256-GCM + HKDF-субключи по назначению | `internal/crypto/envelope.go:121` (DeriveKey), `:54` (NewRowAAD), `:63` (NewPurposeAAD) | `internal/crypto/password_test.go`: TestHKDFPurposeSeparation, TestEnvelopeAADSubstitutionFails, TestEnvelopeRoundtripAndKeyIDRotation |
-| Строгая линковка без Facebook | `broker/oauth2.go:770` (trustedForLinking) — нормализация `strings.ToLower(strings.TrimSpace(providerID))` исключает обход через регистр/пробелы | `broker/oauth2_test.go`: TestTrustedForLinkingFacebookNormalization, TestOAuthFacebookNotTrustedForLinking, TestOAuthPreHijackUnverifiedLocalDenied |
-| Upstream state-cookie (`__Host-goauth-oauth-state`, constant-time до обмена кода) | `broker/oauth2.go:33` (`OAuthStateCookieName`), `:342` (`constantTimeStringEqual`), `:371` (сравнение до `cfg.Exchange` на `:377`) | `broker/oauth2_test.go`: TestOAuthStateCookieCSRFAndTamper; `web/web_test.go`: TestOAuthBeginRedirectsAndSetsStateCookie |
-| Auth-коды / refresh-семьи (hash, TTL, grace, double-submit, reuse-отзыв) | `store/postgres` (интеграционные) + `oidc/storage.go:815` (`AuthRequestByCode`, `authCodeGrace` `:820, :836`), `oidc/oidc.go:86` (`defaultAuthCodeGrace`) | `store/postgres/integration_test.go`: TestAuthCodeConsumeAtomic, TestAuthCodeExpiredConsume, TestRefreshRotationGraceAndReuse, TestRefreshReuseOfRevokedRevokesSiblings, TestRuntimeStateLazyExpiryAndCleanup, TestCleanupAndLazyExpiryBoundaries; `oidc/oidc_test.go`: TestAuthCodeGraceWindowAndConcurrentSubmit; `oidc/integration_test.go`: TestPGRestartPendingAuthRequest |
-| `typ=JWT` вместо RFC 9068 `at+jwt` — известное отклонение zitadel, не «чинится» | `oidc/client.go:75` (AccessTokenType), `oidc/oidc.go:12` | `oidc/oidc_test.go` (TestAuthorizeTokenFlow: assert typ=JWT), e2e `cmd/server/e2e_test.go` (TestE2EFullFlow: end-to-end) |
-| `Cache-Control: no-store` на `/oauth/token`, `/profile`, TOTP-setup | `web/middleware.go:100` (opEndpoints), `:149` (noStore) | `web` unit-тесты (no-store incl. oversized 413) + e2e TestE2EFullFlow |
-| Rate limit `/oauth/token` по client_id (600/мин); пустой/невалидный client_id не обходит лимитер — fallback-бакет `client:unknown\|<IP>` | `web/web.go:41`, `web/middleware.go:127-136` | `web/web_ratelimit_token_test.go`: TestTokenRateLimitMissingClientID, TestTokenRateLimitIndependentBuckets, TestTokenRateLimitDistinctClients |
+| Строгая линковка без Facebook | `broker/oauth2.go:866` (`trustedForLinking`) — нормализация `strings.ToLower(strings.TrimSpace(providerID))` исключает обход через регистр/пробелы | `broker/oauth2_test.go`: TestTrustedForLinkingFacebookNormalization, TestOAuthFacebookNotTrustedForLinking, TestOAuthPreHijackUnverifiedLocalDenied |
+| Upstream state-cookie (`__Host-goauth-oauth-state`, constant-time до обмена кода) и очистка cookie | `broker/oauth2.go:33` (`OAuthStateCookieName`), `:366` (`constantTimeStringEqual`), `:405` (до `cfg.Exchange` `:415`); `web/handlers.go:760` | `broker/oauth2_test.go`: TestOAuthStateCookieCSRFAndTamper; `web/web_test.go`: TestOAuthBeginRedirectsAndSetsStateCookie, TestOAuthCallbackClearsStateCookieAndLogsSafeReason |
+| `http.CrossOriginProtection` (Go 1.27) при `Referrer-Policy: no-referrer` | `web/middleware.go:45` (`crossOriginProtection`), `web/web.go:196` | `web/web_test.go`: TestCrossOriginProtection, TestChromePostFormsWithReferrerPolicyNoReferrer |
+| Разделение rate limit (`perFormIP`/`perLoginIP`/`perTOTPIP`) и безопасная TOTP-cookie | `web/web.go:168-170`, `:198-200`, `:267-269`; `web/handlers.go:371` (`setTOTPChallengeCookie`) | `web/web_test.go`: TestRateLimitBucketsSplit, TestTOTPDBLockoutBeforeIPRateLimit, TestTOTPChallengeCookieSecure |
+| Прямой `idp_hint` allowlist на `/authorize` | `web/web.go:365` (`authorizeEndpoint`), `web/handlers.go:82` | `web/web_test.go`: TestAuthorizeIDPHintDispatch |
+| Условный сброс сессии на `/end_session` (защита от logout CSRF DoS) | `web/web.go:404` (`endSessionEndpoint`), `:444` (`isSameOriginPOST`) | `web/web_test.go`: TestEndSessionClearsSessionCookie |
+| Self-service `/profile/oauth/{provider}/link`, запрет для soft-deleted и `telegram` | `web/handlers.go:709`, `:807`; `broker/oauth2.go:215`, `:455`; `store/postgres/mappers/runtime_mapper.xml:66-82` (`u.deleted_at IS NULL`) | `broker/oauth2_test.go`: TestOAuthSelfServiceLinkFlow, TestOAuthTelegramOIDCMixedJWKS; `web/web_test.go`: TestProfileOAuthSelfServiceLink; `store/postgres/integration_test.go`: TestFederatedLinkAndLookup |
+| Ротация `APP_MASTER_KEY_PREVIOUS` и fail-fast `EnsureSigningKey` при старте | `oidc/keys.go:65`; `cmd/server/config.go:166`, `:559`; `cmd/server/main.go:266` (`buildKeyring`) | `oidc/keys_rotation_test.go`: TestEnsureSigningKeyFailFastOnUndecryptableActiveKey, TestEnsureSigningKeySucceedsWithPreviousMasterKey; `cmd/server/config_test.go`: TestLoadConfigMasterKeyPreviousValidAndBuildKeyring, TestLoadConfigMasterKeyPreviousInvalid |
+| `MAILER=smtp`: TLS ≥ 1.2 и запрет CR/LF header injection | `cmd/server/mailer_smtp.go:77` (`hasHeaderControl`), `:97` (`tlsConfigForHost`) | `cmd/server/mailer_smtp_test.go`: TestSMTPMailerSTARTTLSAndSMTPS, TestSMTPMailerHeaderInjectionRejected, TestSMTPMailerContextTimeoutAndErrors |
+| Auth-коды / refresh-семьи (hash, TTL, grace, double-submit, reuse-отзыв) | `store/postgres` (интеграционные) + `oidc/storage.go:820` (`AuthRequestByCode`, `authCodeGrace`), `oidc/oidc.go:86` (`defaultAuthCodeGrace`) | `store/postgres/integration_test.go`: TestAuthCodeConsumeAtomic, TestAuthCodeExpiredConsume, TestRefreshRotationGraceAndReuse, TestRefreshReuseOfRevokedRevokesSiblings, TestRuntimeStateLazyExpiryAndCleanup, TestCleanupAndLazyExpiryBoundaries; `oidc/oidc_test.go`: TestAuthCodeGraceWindowAndConcurrentSubmit; `oidc/integration_test.go`: TestPGRestartPendingAuthRequest |
+| `typ=JWT` вместо RFC 9068 `at+jwt` — известное отклонение zitadel, не «чинится»; claims `scope` и `email` | `oidc/client.go:81` (`AccessTokenType`), `:97` (`IDTokenUserinfoClaimsAssertion`), `oidc/storage.go:1279` (`GetPrivateClaimsFromRequest`) | `oidc/oidc_test.go`: TestAuthorizeTokenFlow, TestIDTokenEmailScopeFilteringAndAccessTokenScope, TestClientApplicationTypeAndNativeRedirects |
+| `Cache-Control: no-store` на `/oauth/token`, `/profile`, TOTP-setup | `web/middleware.go:110` (`opEndpoints`), `:159` (`noStore`) | `web/web_test.go`: TestTokenEndpointNoStore, TestProfileNoStore, TestTOTPSetupNoStore, TestTokenEndpointOversizedBody413; e2e TestE2EFullFlow |
+| Rate limit `/oauth/token` по client_id (600/мин); пустой/невалидный client_id не обходит лимитер — fallback-бакет `client:unknown\|<IP>` | `web/web.go:51`, `web/middleware.go:137-147` | `web/web_ratelimit_token_test.go`: TestTokenRateLimitMissingClientID, TestTokenRateLimitIndependentBuckets, TestTokenRateLimitDistinctClients |
 
 ## 9. Политика раскрытия уязвимостей
 

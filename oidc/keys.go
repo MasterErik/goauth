@@ -60,11 +60,17 @@ func signingKeyAAD(kid string) (AAD, error) {
 	return AAD(aad), nil
 }
 
-// EnsureSigningKey гарантирует наличие активного ключа подписи
-// (вызывается на старте из NewProvider).
+// EnsureSigningKey гарантирует наличие активного ключа подписи и проверяет
+// возможность его расшифровки текущим keyring (вызывается на старте из NewProvider).
 func (s *Storage) EnsureSigningKey(ctx context.Context) error {
-	_, err := s.ensureActiveSigningKey(ctx)
-	return err
+	key, err := s.ensureActiveSigningKey(ctx)
+	if err != nil {
+		return err
+	}
+	if _, err := s.parseSigningKey(key); err != nil {
+		return err
+	}
+	return nil
 }
 
 func (s *Storage) signingKeyRotationOverlap() time.Duration {

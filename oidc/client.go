@@ -1,8 +1,9 @@
-// Клиент OP из store.Client: схема auth.clients не имеет колонок
-// application_type/auth_method/secret/grant_types (публичные клиенты),
-// поэтому все клиенты — web/public с auth_method=none, только
-// authorization_code, PKCE обязателен (проверяется ещё жёстче в
-// CreateAuthRequest). Confidential-клиентов с секретами схема не выражает.
+// Клиент OP из store.Client: схема auth.clients задаёт application_type
+// (web/native), но не имеет колонок auth_method/secret/grant_types
+// (публичные клиенты), поэтому все клиенты имеют auth_method=none,
+// только authorization_code и refresh_token, PKCE обязателен
+// (проверяется ещё жёстче в CreateAuthRequest). Confidential-клиентов
+// с секретами схема не выражает.
 package oidc
 
 import (
@@ -50,7 +51,12 @@ func (c *opClient) PostLogoutRedirectURIs() []string {
 	return append([]string(nil), c.c.PostLogoutRedirectURIs...)
 }
 
-func (c *opClient) ApplicationType() op.ApplicationType { return op.ApplicationTypeWeb }
+func (c *opClient) ApplicationType() op.ApplicationType {
+	if c.c.ApplicationType == "native" {
+		return op.ApplicationTypeNative
+	}
+	return op.ApplicationTypeWeb
+}
 
 func (c *opClient) AuthMethod() oidc.AuthMethod { return oidc.AuthMethodNone }
 
@@ -88,6 +94,6 @@ func (c *opClient) RestrictAdditionalAccessTokenScopes() func(scopes []string) [
 
 func (c *opClient) IsScopeAllowed(scope string) bool { return c.allowedScopes[scope] }
 
-func (c *opClient) IDTokenUserinfoClaimsAssertion() bool { return false }
+func (c *opClient) IDTokenUserinfoClaimsAssertion() bool { return true }
 
 func (c *opClient) ClockSkew() time.Duration { return 0 }

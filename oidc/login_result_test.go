@@ -172,7 +172,7 @@ func TestCompleteLoginWithResultAMR(t *testing.T) {
 }
 
 // TestTOTPLoginAMRExact — native pwd+TOTP: amr ровно ["pwd","otp"],
-// persist ровно один раз.
+// persist 3 раза (создание + промежуточный PasswordUserSub при TOTPRequired + TOTPLogin finish).
 func TestTOTPLoginAMRExact(t *testing.T) {
 	env := setupEnv(t, 0)
 	ctx := context.Background()
@@ -201,9 +201,9 @@ func TestTOTPLoginAMRExact(t *testing.T) {
 	if _, err := env.storage.TOTPLogin(ctx, rid, code2); err != nil {
 		t.Fatalf("totp login: %v", err)
 	}
-	// 1 persist при создании + 1 на finish-путь (TOTPLogin).
-	if got := env.fake.authRequestPersists(); got != 2 {
-		t.Fatalf("auth request persists=%d, want 2", got)
+	// 1 persist при создании + 1 на PasswordLogin(TOTPRequired) для G-8 рестарта + 1 на finish-путь (TOTPLogin).
+	if got := env.fake.authRequestPersists(); got != 3 {
+		t.Fatalf("auth request persists=%d, want 3", got)
 	}
 	code := env.callbackCode(t, rid)
 	status, tr := env.exchangeCode(t, code, testVerifier)

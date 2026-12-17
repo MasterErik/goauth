@@ -4,12 +4,17 @@
 package web
 
 import (
+	"context"
 	"errors"
 	"log/slog"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 	"time"
+
+	zitoidc "github.com/zitadel/oidc/v3/pkg/oidc"
+	"github.com/zitadel/oidc/v3/pkg/op"
 
 	"github.com/mastererik/goauth/broker"
 	"github.com/mastererik/goauth/oidc"
@@ -58,6 +63,9 @@ func redirectSeeOther(w http.ResponseWriter, r *http.Request, path string) {
 // --- login ----------------------------------------------------------------------
 
 // loginPage: прямой логин или страница OIDC-флоу (request_id из /authorize).
+// При активной __Host-goauth-session завершает pending-запрос бесшовно
+// (с ротацией cookie сессии), если OIDC prompt/max_age/subject не требуют
+// повторного входа.
 func (s *Server) loginPage(w http.ResponseWriter, r *http.Request) {
 	data := pageData{Title: "Вход", OAuthProviders: s.cfg.cfg.OAuthProviders}
 	if rid := r.URL.Query().Get("request_id"); rid != "" {
@@ -68,11 +76,85 @@ func (s *Server) loginPage(w http.ResponseWriter, r *http.Request) {
 			})
 			return
 		}
+		if s.tryReuseSessionForRequest(w, r, rid, p) {
+			return
+		}
+		if idpHint, ok := s.allowedOAuthProvider(r.URL.Query().Get("idp_hint")); ok && !slices.Contains(p.Prompt, zitoidc.PromptNone) {
+			redirectSeeOther(w, r, "/oauth/"+url.PathEscape(idpHint)+"/begin?request_id="+url.QueryEscape(rid))
+			return
+		}
 		data.RequestID = rid
 		data.ClientID = p.ClientID
 		data.Scopes = strings.Join(p.Scopes, " ")
 	}
 	s.renderPage(w, http.StatusOK, "login.html", data)
+}
+
+func (s *Server) tryReuseSessionForRequest(w http.ResponseWriter, r *http.Request, rid string, p oidc.PendingAuthRequest) bool {
+	promptLogin := slices.Contains(p.Prompt, zitoidc.PromptLogin)
+	promptNone := slices.Contains(p.Prompt, zitoidc.PromptNone)
+
+	sc, hasSession := s.sessionFromRequest(r)
+	if !hasSession {
+		if _, cerr := r.Cookie(SessionCookieName); cerr == nil {
+			clearSessionCookie(w)
+		}
+		if promptNone {
+			s.promptNoneLoginRequired(w, r, rid)
+			return true
+		}
+		return false
+	}
+
+	maxAgeExceeded := p.MaxAge != nil && (*p.MaxAge == 0 || s.cfg.now().Sub(sc.Session.AuthTime) > *p.MaxAge)
+	subjectMismatch := p.Subject != "" && sc.Session.Sub != p.Subject
+	if promptLogin || maxAgeExceeded || subjectMismatch {
+		if promptNone {
+			s.promptNoneLoginRequired(w, r, rid)
+			return true
+		}
+		return false
+	}
+
+	res, err := s.cfg.cfg.Storage.CompleteSessionLogin(r.Context(), rid, sc.Session.Sub, nil)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			s.revokeSession(r.Context(), store.HashToken(sc.Token))
+			clearSessionCookie(w)
+			if promptNone {
+				s.promptNoneLoginRequired(w, r, rid)
+				return true
+			}
+			return false
+		}
+		s.completeResultError(w, err)
+		return true
+	}
+	// Ротация сессии: гасим предыдущий токен и ставим свежий.
+	s.revokeSession(r.Context(), store.HashToken(sc.Token))
+	setSessionCookie(w, res.SessionToken, res.SessionExpiry)
+	s.authCallbackRedirect(w, r, rid)
+	return true
+}
+
+func (s *Server) promptNoneLoginRequired(w http.ResponseWriter, r *http.Request, requestID string) {
+	p := s.cfg.cfg.Provider
+	if p != nil && p.Storage() != nil && p.Encoder() != nil {
+		if authReq, err := p.Storage().AuthRequestByID(r.Context(), requestID); err == nil {
+			var iss string
+			if cfg, ok := p.(op.AuthorizationResponseIssConfiguration); ok && cfg.AuthorizationResponseIssParameterSupported() {
+				iss = p.IssuerFromRequest(r)
+			}
+			if redir, rerr := op.TryErrorRedirectWithIssuer(r.Context(), authReq, zitoidc.ErrLoginRequired(), p.Encoder(), iss); rerr == nil {
+				_ = p.Storage().DeleteAuthRequest(r.Context(), requestID)
+				http.Redirect(w, r, redir.URL, http.StatusFound)
+				return
+			}
+		}
+	}
+	s.renderPage(w, http.StatusUnauthorized, "message.html", pageData{
+		Title: "Требуется вход", Text: "Активная сессия отсутствует или истекла.",
+	})
 }
 
 // loginSubmit: request_id => login-seam OP; иначе прямой broker.Login.
@@ -123,13 +205,7 @@ func (s *Server) loginSubmit(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if res.Status == broker.LoginTOTPRequired {
-		// Challenge — в одноразовой cookie (не __Host-: значение и так
-		// одноразовый случайный токен, страница 2FA на стендах без TLS).
-		http.SetCookie(w, &http.Cookie{
-			Name: totpChallengeCookieName, Value: res.TOTPChallenge,
-			Path: "/login", HttpOnly: true, SameSite: http.SameSiteLaxMode,
-			MaxAge: int(time.Duration(5 * time.Minute).Seconds()),
-		})
+		setTOTPChallengeCookie(w, res.TOTPChallenge)
 		s.renderPage(w, http.StatusOK, "login2fa.html", pageData{Title: "Второй фактор"})
 		return
 	}
@@ -292,10 +368,30 @@ func (s *Server) authCallbackRedirect(w http.ResponseWriter, r *http.Request, re
 	http.Redirect(w, r, cb+"?id="+url.QueryEscape(requestID), http.StatusSeeOther)
 }
 
+func setTOTPChallengeCookie(w http.ResponseWriter, challenge string) {
+	http.SetCookie(w, &http.Cookie{
+		Name:     totpChallengeCookieName,
+		Value:    challenge,
+		Path:     "/login",
+		HttpOnly: true,
+		Secure:   true,
+		SameSite: http.SameSiteLaxMode,
+		MaxAge:   int((5 * time.Minute).Seconds()),
+	})
+}
+
 // clearCookie удаляет cookie: path обязан совпадать с Path при set,
 // иначе (RFC 6265) Set-Cookie с другим Path не удаляет старый cookie.
 func clearCookie(w http.ResponseWriter, name, path string) {
-	http.SetCookie(w, &http.Cookie{Name: name, Value: "", Path: path, MaxAge: -1})
+	http.SetCookie(w, &http.Cookie{
+		Name:     name,
+		Value:    "",
+		Path:     path,
+		HttpOnly: true,
+		Secure:   true,
+		SameSite: http.SameSiteLaxMode,
+		MaxAge:   -1,
+	})
 }
 
 // --- register / confirm ----------------------------------------------------------
@@ -448,9 +544,36 @@ func (s *Server) profilePage(w http.ResponseWriter, r *http.Request) {
 	if user.EmailNormalized != nil {
 		email = *user.EmailNormalized
 	}
+	linkedMap := map[string]bool{}
+	var linkedViews []linkedIdentityView
+	if lister, ok := s.cfg.cfg.Users.(store.FederatedIdentityLister); ok {
+		identities, lerr := lister.FederatedIdentitiesByUser(r.Context(), user.ID)
+		if lerr != nil {
+			slog.Warn("profile federated identities lookup failed")
+		} else {
+			for _, id := range identities {
+				linkedMap[id.Provider] = true
+				linkedViews = append(linkedViews, linkedIdentityView{
+					Provider: id.Provider,
+					Label:    providerLabel(id.Provider),
+				})
+			}
+		}
+	}
+	flash := ""
+	if linkedProv, ok := s.allowedOAuthProvider(r.URL.Query().Get("linked")); ok {
+		flash = "Способ входа " + providerLabel(linkedProv) + " привязан."
+	}
 	noStore(w)
 	s.renderPage(w, http.StatusOK, "profile.html", pageData{
-		Title: "Профиль", Email: email, EmailVerified: user.EmailVerified, TotpEnabled: user.TotpEnabled,
+		Title:            "Профиль",
+		Flash:            flash,
+		Email:            email,
+		EmailVerified:    user.EmailVerified,
+		TotpEnabled:      user.TotpEnabled,
+		OAuthProviders:   s.cfg.cfg.OAuthProviders,
+		LinkedIdentities: linkedViews,
+		LinkedMap:        linkedMap,
 	})
 }
 
@@ -560,7 +683,58 @@ func (s *Server) oauthBegin(w http.ResponseWriter, r *http.Request) {
 		})
 		return
 	}
+	clearCookie(w, oauthLinkMarkerCookieName, "/oauth")
 	http.SetCookie(w, broker.NewOAuthStateCookie(cookieValue, s.stateCookieTTL()))
+	http.Redirect(w, r, authURL, http.StatusSeeOther)
+}
+
+func setOAuthLinkMarkerCookie(w http.ResponseWriter, ttl time.Duration) {
+	maxAge := int(ttl.Seconds())
+	if maxAge < 1 {
+		maxAge = 1
+	}
+	http.SetCookie(w, &http.Cookie{
+		Name:     oauthLinkMarkerCookieName,
+		Value:    "1",
+		Path:     "/oauth",
+		HttpOnly: true,
+		Secure:   true,
+		SameSite: http.SameSiteLaxMode,
+		MaxAge:   maxAge,
+	})
+}
+
+// profileOAuthLinkBegin стартует self-service привязку внешнего провайдера
+// к текущему пользователю (только для активной сессии с подтверждённым email).
+func (s *Server) profileOAuthLinkBegin(w http.ResponseWriter, r *http.Request) {
+	providerID := r.PathValue("provider")
+	linker, ok := s.cfg.cfg.Broker.(OAuthLinker)
+	if !ok {
+		s.renderPage(w, http.StatusNotImplemented, "message.html", pageData{
+			Title: "Привязка провайдера", Flash: "Привязка провайдеров не поддерживается.", FlashClass: "error",
+			Next: "/profile",
+		})
+		return
+	}
+	sc := sessionOf(r)
+	authURL, cookieValue, err := linker.BeginOAuthLinkFlow(r.Context(), providerID, sc.Session.Sub)
+	if err != nil {
+		slog.Warn("oauth link begin failed", "provider", providerID, "reason", oauthErrorReason(err))
+		if errors.Is(err, broker.ErrOAuthLinkingDenied) {
+			s.renderPage(w, http.StatusForbidden, "message.html", pageData{
+				Title: "Привязка провайдера", Flash: "Привязка доступна только после подтверждения email.", FlashClass: "error",
+				Next: "/profile",
+			})
+			return
+		}
+		s.renderPage(w, http.StatusBadRequest, "message.html", pageData{
+			Title: "Привязка провайдера", Flash: "Провайдер недоступен.", FlashClass: "error",
+			Next: "/profile",
+		})
+		return
+	}
+	http.SetCookie(w, broker.NewOAuthStateCookie(cookieValue, s.stateCookieTTL()))
+	setOAuthLinkMarkerCookie(w, s.stateCookieTTL())
 	http.Redirect(w, r, authURL, http.StatusSeeOther)
 }
 
@@ -573,28 +747,40 @@ func (s *Server) stateCookieTTL() time.Duration {
 	return defaultStateCookieTTL
 }
 
-// oauthCallback завершает федеративный вход (строгая линковка — брокер).
+// oauthCallback завершает федеративный вход (строгая линковка — брокер)
+// или self-service привязку в /profile (при наличии marker-cookie).
 func (s *Server) oauthCallback(w http.ResponseWriter, r *http.Request) {
 	providerID := r.PathValue("provider")
 	code := r.URL.Query().Get("code")
 	state := r.URL.Query().Get("state")
 	stateCookie := broker.OAuthStateCookieFromRequest(r)
+	linkCookie, linkErr := r.Cookie(oauthLinkMarkerCookieName)
+	isLinkFlow := linkErr == nil && linkCookie.Value == "1"
+
+	clearCookie(w, broker.OAuthStateCookieName, "/")
+	clearCookie(w, oauthLinkMarkerCookieName, "/oauth")
+
+	if isLinkFlow {
+		s.oauthLinkCallback(w, r, providerID, code, state, stateCookie)
+		return
+	}
+
 	res, err := s.cfg.cfg.Broker.HandleOAuthCallback(r.Context(), providerID, code, state, stateCookie)
 	if err != nil {
-		slog.Warn("oauth callback failed", "provider", providerID)
+		slog.Warn("oauth callback failed", "provider", providerID, "reason", oauthErrorReason(err))
+		flash := "Вход через провайдера не выполнен. Начните заново."
+		if errors.Is(err, broker.ErrOAuthEmailRequired) {
+			flash = "Аккаунт Telegram не привязан. Войдите по email или через Google/GitHub и привяжите Telegram в профиле."
+		}
 		s.renderPage(w, http.StatusForbidden, "message.html", pageData{
 			Title: "Вход через провайдера",
-			Flash: "Вход через провайдера не выполнен. Начните заново.", FlashClass: "error",
+			Flash: flash, FlashClass: "error",
 			Next: "/login",
 		})
 		return
 	}
 	if res.Status == broker.LoginTOTPRequired {
-		http.SetCookie(w, &http.Cookie{
-			Name: totpChallengeCookieName, Value: res.TOTPChallenge,
-			Path: "/login", HttpOnly: true, SameSite: http.SameSiteLaxMode,
-			MaxAge: int(time.Duration(5 * time.Minute).Seconds()),
-		})
+		setTOTPChallengeCookie(w, res.TOTPChallenge)
 		if res.OIDCRequestID != "" {
 			// Федеративный путь внутри OIDC-флоу: форма тащит request_id.
 			s.totpChallengePage(w, res.OIDCRequestID, res.TOTPChallenge)
@@ -616,4 +802,71 @@ func (s *Server) oauthCallback(w http.ResponseWriter, r *http.Request) {
 	}
 	setSessionCookie(w, res.SessionToken, res.SessionExpiry)
 	redirectSeeOther(w, r, "/profile")
+}
+
+func (s *Server) oauthLinkCallback(w http.ResponseWriter, r *http.Request, providerID, code, state, stateCookie string) {
+	linker, ok := s.cfg.cfg.Broker.(OAuthLinker)
+	if !ok {
+		s.renderPage(w, http.StatusNotImplemented, "message.html", pageData{
+			Title: "Привязка провайдера", Flash: "Привязка провайдеров не поддерживается.", FlashClass: "error",
+			Next: "/profile",
+		})
+		return
+	}
+	sc, ok := s.sessionFromRequest(r)
+	if !ok {
+		if _, cerr := r.Cookie(SessionCookieName); cerr == nil {
+			clearSessionCookie(w)
+		}
+		s.renderPage(w, http.StatusForbidden, "message.html", pageData{
+			Title: "Привязка не выполнена", Flash: "Для привязки способа входа войдите в аккаунт заново.", FlashClass: "error",
+			Next: "/login",
+		})
+		return
+	}
+	if err := linker.HandleOAuthLinkCallback(r.Context(), providerID, code, state, stateCookie, sc.Session.Sub); err != nil {
+		slog.Warn("oauth link callback failed", "provider", providerID, "reason", oauthErrorReason(err))
+		status := http.StatusForbidden
+		flash := "Не удалось привязать внешний способ входа. Попробуйте заново."
+		switch {
+		case errors.Is(err, store.ErrConflict):
+			status = http.StatusConflict
+			flash = "Этот внешний аккаунт уже привязан к другому пользователю."
+		case errors.Is(err, broker.ErrOAuthLinkingDenied):
+			flash = "Привязка отклонена: подтвердите email и используйте активную сессию."
+		}
+		s.renderPage(w, status, "message.html", pageData{
+			Title: "Привязка не выполнена", Flash: flash, FlashClass: "error",
+			Next: "/profile",
+		})
+		return
+	}
+	redirectSeeOther(w, r, "/profile?linked="+url.QueryEscape(providerID))
+}
+
+// oauthErrorReason маппит ошибку oauthCallback в безопасную категорию для логов
+// без утечки токенов, кодов, state или деталей upstream-ответов.
+func oauthErrorReason(err error) string {
+	switch {
+	case errors.Is(err, broker.ErrOAuthStateInvalid):
+		return "state_invalid"
+	case errors.Is(err, broker.ErrOAuthLinkingDenied):
+		return "linking_denied"
+	case errors.Is(err, broker.ErrOAuthEmailRequired):
+		return "email_required"
+	case errors.Is(err, store.ErrConflict):
+		return "conflict"
+	case errors.Is(err, broker.ErrFederatedStoreUnavailable):
+		return "store_unavailable"
+	case errors.Is(err, broker.ErrInvalidConfig):
+		return "invalid_config"
+	case errors.Is(err, context.DeadlineExceeded):
+		return "upstream_timeout"
+	case errors.Is(err, context.Canceled):
+		return "canceled"
+	case errors.Is(err, broker.ErrOAuthFailed):
+		return "oauth_failed"
+	default:
+		return "internal_error"
+	}
 }

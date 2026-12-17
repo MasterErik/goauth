@@ -104,10 +104,12 @@ CREATE TABLE "auth"."clients" (
   "client_id" text NOT NULL,
   "redirect_uris" text[] NOT NULL DEFAULT '{}',
   "post_logout_redirect_uris" text[] NOT NULL DEFAULT '{}',
+  "application_type" text NOT NULL DEFAULT 'web',
   "created_at" timestamptz NOT NULL DEFAULT now(),
   "updated_at" timestamptz NOT NULL DEFAULT now(),
   CONSTRAINT "pk_clients" PRIMARY KEY ("id"),
-  CONSTRAINT "uq_clients_client_id" UNIQUE ("client_id")
+  CONSTRAINT "uq_clients_client_id" UNIQUE ("client_id"),
+  CONSTRAINT "ck_clients_application_type" CHECK (application_type = ANY (ARRAY['web'::text, 'native'::text]))
 );
 -- Create "oauth_codes" table
 CREATE TABLE "auth"."oauth_codes" (

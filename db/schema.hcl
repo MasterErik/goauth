@@ -21,6 +21,11 @@ table "clients" {
     type    = sql("text[]")
     default = "{}"
   }
+  column "application_type" {
+    null    = false
+    type    = text
+    default = "web"
+  }
   column "created_at" {
     null    = false
     type    = timestamptz
@@ -33,6 +38,9 @@ table "clients" {
   }
   primary_key "pk_clients" {
     columns = [column.id]
+  }
+  check "ck_clients_application_type" {
+    expr = "(application_type = ANY (ARRAY['web'::text, 'native'::text]))"
   }
   unique "uq_clients_client_id" {
     columns = [column.client_id]

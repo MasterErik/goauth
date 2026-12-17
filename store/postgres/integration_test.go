@@ -520,6 +520,29 @@ func TestClientAndSigningKey(t *testing.T) {
 	if len(c.RedirectURIs) != 1 || c.RedirectURIs[0] != "https://app.example/cb" {
 		t.Errorf("redirect_uris = %v", c.RedirectURIs)
 	}
+	if c.ApplicationType != "web" {
+		t.Errorf("default application_type = %q, want %q", c.ApplicationType, "web")
+	}
+
+	nativeID := uniqueEmail("native-client")
+	if _, err := testDB.pool.Exec(ctx,
+		`INSERT INTO auth.clients (client_id, redirect_uris, application_type) VALUES ($1, $2, 'native')`,
+		nativeID, []string{"scoreomr://auth/callback"}); err != nil {
+		t.Fatalf("insert native client: %v", err)
+	}
+	nc, err := testDB.ClientByID(ctx, nativeID)
+	if err != nil {
+		t.Fatalf("native client by id: %v", err)
+	}
+	if nc.ApplicationType != "native" {
+		t.Errorf("native application_type = %q, want %q", nc.ApplicationType, "native")
+	}
+	if _, err := testDB.pool.Exec(ctx,
+		`INSERT INTO auth.clients (client_id, application_type) VALUES ($1, 'invalid')`,
+		uniqueEmail("bad-client")); err == nil || !errors.Is(mapErr(err), store.ErrInvalidInput) {
+		t.Errorf("invalid application_type err = %v, want ErrInvalidInput via mapErr", err)
+	}
+
 	if _, err := testDB.ClientByID(ctx, "missing"); !errors.Is(err, store.ErrNotFound) {
 		t.Errorf("missing client: got %v, want ErrNotFound", err)
 	}
@@ -848,6 +871,33 @@ func TestFederatedLinkAndLookup(t *testing.T) {
 	// к другому — конфликт.
 	if err := testDB.LinkFederatedIdentity(ctx, other.ID, "google", "g-sub-1"); !errors.Is(err, store.ErrConflict) {
 		t.Fatalf("link to other user: %v (want ErrConflict)", err)
+	}
+
+	// Перечисление привязанных идентичностей по пользователю.
+	if list, err := testDB.FederatedIdentitiesByUser(ctx, other.ID); err != nil || len(list) != 0 {
+		t.Fatalf("list for other = (%v, %v), want empty", list, err)
+	}
+	if err := testDB.LinkFederatedIdentity(ctx, u.ID, "telegram", "tg-123"); err != nil {
+		t.Fatalf("link telegram: %v", err)
+	}
+	list, err := testDB.FederatedIdentitiesByUser(ctx, u.ID)
+	if err != nil {
+		t.Fatalf("FederatedIdentitiesByUser: %v", err)
+	}
+	if len(list) != 2 || list[0].Provider != "google" || list[0].Subject != "g-sub-1" || list[0].CreatedAt.IsZero() ||
+		list[1].Provider != "telegram" || list[1].Subject != "tg-123" || list[1].CreatedAt.IsZero() {
+		t.Fatalf("unexpected federated identities list: %+v", list)
+	}
+
+	// Soft-deleted пользователь не может войти по федеративной привязке и не возвращается в списке.
+	if err := testDB.SoftDeleteUser(ctx, u.ID); err != nil {
+		t.Fatalf("soft delete: %v", err)
+	}
+	if _, err := testDB.UserByFederatedIdentity(ctx, "google", "g-sub-1"); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("deleted user lookup: got %v, want ErrNotFound", err)
+	}
+	if listAfterDel, err := testDB.FederatedIdentitiesByUser(ctx, u.ID); err != nil || len(listAfterDel) != 0 {
+		t.Fatalf("list for soft-deleted user = (%v, %v), want empty", listAfterDel, err)
 	}
 }
 

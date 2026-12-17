@@ -9,10 +9,16 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"net/url"
 )
 
 type templates struct {
 	tpl *template.Template
+}
+
+type linkedIdentityView struct {
+	Provider string
+	Label    string
 }
 
 type pageData struct {
@@ -37,9 +43,11 @@ type pageData struct {
 	Next string
 
 	// profile
-	Email         string
-	EmailVerified bool
-	TotpEnabled   bool
+	Email            string
+	EmailVerified    bool
+	TotpEnabled      bool
+	LinkedIdentities []linkedIdentityView
+	LinkedMap        map[string]bool
 
 	// totp
 	Secret      string
@@ -47,8 +55,35 @@ type pageData struct {
 	BackupCodes []string
 }
 
+func providerLabel(id string) string {
+	switch id {
+	case "google":
+		return "Google"
+	case "github":
+		return "GitHub"
+	case "telegram":
+		return "Telegram"
+	default:
+		return id
+	}
+}
+
+func providerClass(id string) string {
+	switch id {
+	case "google", "github", "telegram":
+		return id
+	default:
+		return "default"
+	}
+}
+
 func parseTemplates() (*templates, error) {
-	tpl, err := template.ParseFS(templateFS, "templates/*.html")
+	tpl, err := template.New("").Funcs(template.FuncMap{
+		"providerLabel": providerLabel,
+		"providerClass": providerClass,
+		"pathEscape":    url.PathEscape,
+		"queryEscape":   url.QueryEscape,
+	}).ParseFS(templateFS, "templates/*.html")
 	if err != nil {
 		return nil, fmt.Errorf("parse: %w", err)
 	}

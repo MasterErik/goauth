@@ -7,18 +7,19 @@
 ## Карта пакетов (фактическая)
 
 ```
-cmd/server/          # пример-приложение: env fail-fast, wiring, graceful shutdown
+cmd/server/          # пример-приложение: env fail-fast, wiring, MAILER=smtp (mailer_smtp.go), graceful shutdown
 internal/crypto/     # argon2id (PHC), keyring AES-GCM-конвертов, HKDF-субключи
 internal/totp/       # TOTP: policy, match ±1 шаг, anti-replay, backup-коды
 internal/ratelimit/  # реестр лимитеров (x/time/rate), ClientIP с доверенными прокси
-store/               # driver-free интерфейсы + модели (UserStore, SessionStore,
+store/               # driver-free интерфейсы + модели (UserStore, ClientStore, SessionStore,
                      #   RefreshStore, EphemeralStore, KeyStore, EmailTokenStore,
-                     #   TotpStore, OIDCRuntimeStore)
+                     #   TotpStore, OIDCRuntimeStore, FederatedIdentityStore,
+                     #   FederatedIdentityLister)
 store/postgres/      # реализация всех интерфейсов: pgxpool + database/sql + juice
-broker/              # AuthService: регистрация, логин, TOTP, refresh, OAuth-линковка
+broker/              # AuthService: регистрация, логин, TOTP, refresh, OAuth-линковка и self-service link
 oidc/                # OP на zitadel/oidc v3: storage-адаптер поверх store/*,
-                     #   login-seam (PasswordLogin/TOTPLogin/FinalizeLogin)
-web/                 # HTTP: страницы, cookie-сессии, headers, rate limits, Mount OP
+                     #   login-seam (PasswordLogin/TOTPLogin/FinalizeLogin/CompleteSessionLogin)
+web/                 # HTTP: страницы, cookie-сессии, headers, split rate limits, Mount OP, /favicon.ico
 db/schema.hcl        # схема auth (декларативная, источник истины;
                      #   db/schema.sql — сгенерированный артефакт)
 ```
@@ -38,7 +39,11 @@ POST /login ─ web.loginSubmit
   │    │     └─ broker.CompleteTOTPLogin (anti-replay по last_timestep, lockout)
   │    └─ LoginSuccess → сессия: случайный токен 32Б → __Host-cookie;
   │         в БД sha256(token); каждая регистрация/логин = НОВАЯ строка (ротация)
-  └─ request_id есть (OIDC-флоу): oidc.Storage.PasswordLogin/
+  └─ request_id есть (OIDC-флоу): при валидной __Host-goauth-session и
+       отсутствии prompt=login/истёкшего max_age — бесшовный SSO reuse
+       (oidc.Storage.CompleteSessionLogin + ротация cookie); иначе форма
+       или idp_hint → oidc.Storage.PasswordLogin (при TOTPRequired
+       password_user_sub персистится в auth.oidc_runtime_states) →
        TOTPLogin → FinalizeLogin → redirect в /authorize/callback zitadel
 ```
 
@@ -69,12 +74,31 @@ restart-семантика — `docs/SECURITY.md` §5.
 ## Провайдеры идентичности
 
 - Локальный (пароль + TOTP) — `broker`.
-- Федеративный OAuth2/OIDC (Google-класс): `broker.BeginOAuthFlow`
-  (state+verifier+nonce шифруются в `__Host-goauth-oauth-state` cookie,
-  не в БД) → upstream → `HandleOAuthCallback` → линковка только при
-  локально подтверждённом email и доверии провайдеру.
-- Telegram Login Widget: верификация HMAC подписи — `broker`, endpoint
-  в web пока не смонтирован (токен резервируется в конфиге).
+- Федеративный OAuth2/OIDC (Google / GitHub / generic OIDC / OAuth2):
+  `broker.BeginOAuthFlow` (state+verifier+nonce шифруются в
+  `__Host-goauth-oauth-state` cookie, не в БД) → upstream →
+  `HandleOAuthCallback` → линковка только при локально подтверждённом
+  email и доверии провайдеру.
+- Telegram OIDC (`KIND=telegram`, `https://oauth.telegram.org`, `PKCE S256`,
+  `RS256` из смешанного JWKS с выбором RSA-ключей, `scopes=openid,profile`):
+  не создаёт аккаунты без email (`ErrOAuthEmailRequired`) и входит только
+  в уже привязанные активные аккаунты (`AND u.deleted_at IS NULL` в
+  `runtime_mapper.xml`). Отдельно в `broker/telegram.go` сохраняется
+  HMAC-верификация Telegram Login Widget (HTTP-endpoint не смонтирован).
+- Self-service привязка в `/profile`: `POST /profile/oauth/{provider}/link`
+  (через опциональный потребительский интерфейс `web.OAuthLinker`) →
+  `BeginOAuthLinkFlow` (проверяет активного пользователя и `email_verified=true`)
+  → `__Host-goauth-oauth-state` (`LinkSub`) + маршрутный marker-cookie
+  `goauth-oauth-link` (`Path=/oauth`) → `HandleOAuthLinkCallback`. Список
+  привязанных способов читается через `store.FederatedIdentityLister`
+  (`FederatedIdentitiesByUser`).
+- Прямой проброс `idp_hint` и SSO reuse: обёртка `authorizeEndpoint`
+  пробрасывает активный `sub` в контекст (`oidc.WithSessionSubject`),
+  проверяет `?idp_hint=` по allowlist `OAuthProviders`, удаляет его перед
+  OP-декодером и добавляет в redirect `/login?request_id=...`. В `loginPage`
+  сначала выполняется `tryReuseSessionForRequest` (`CompleteSessionLogin`),
+  а при её невыполнении и отсутствии `prompt=none` валидный `idp_hint`
+  сразу перенаправляет на `/oauth/<provider>/begin?request_id=...`.
 - Федеративный callback внутри OIDC-флоу: после `HandleOAuthCallback`
   брокер возвращает `LoginResult.OIDCRequestID` (сквозная связка через
   state-cookie); web завершает pending-запрос через
@@ -88,22 +112,45 @@ restart-семантика — `docs/SECURITY.md` §5.
 
 `oidc.NewProvider` строит op.Provider; `web.Mount` регистрирует
 endpoints (`/authorize`, `/oauth/token`, discovery, JWKS, userinfo,
-introspection, revoke, end-session). Runtime-состояние OP
-(pending auth-requests, refresh-мета, tombstones кодов) — таблица
-`auth.oidc_runtime_states` (переживает рестарт). При рестарте до
-обмена кода на `/oauth/token` auth-request восстанавливается из
-`auth.oauth_codes`, но `amr` фиксируется в `["pwd"]` (двухфакторность
-уже выпущенного кода не восстанавливается, см. `docs/SECURITY.md` §5).
-Повторное предъявление кода в пределах `AuthCodeGrace` (по умолчанию
-10 с) отклоняется без отзыва refresh-семьи (защита от double-submit),
-после `AuthCodeGrace` — отзывает всю семью. Журнал ревизий Atlas
-живёт в отдельной схеме `atlas_schema_revisions` (не часть `auth`,
-не public — учёт в rollback, см. `docs/database.md`). Ключи подписи RS256 —
-`auth.signing_keys`, приватный ключ в AES-GCM конверте; JWKS отдаёт
-только публичные компоненты. Отклонение `typ=JWT` vs RFC 9068 —
-`docs/SECURITY.md` §4.
+introspection, revoke, end-session), а также `GET /favicon.ico`
+(`204 No Content`). При старте `EnsureSigningKey` сразу расшифровывает
+и парсит активный ключ подписи (`parseSigningKey`), а `cmd/server` может
+подключать предыдущие мастер-ключи (`APP_MASTER_KEY_PREVIOUS`) в
+мультиключевой `crypto.Keyring`. Клиенты в `auth.clients` несут
+`application_type` (`'web'` | `'native'`), который маппится в
+`opClient.ApplicationType()` (`op.ApplicationTypeNative` открывает
+custom schemes и RFC 8252 loopback). `IDTokenUserinfoClaimsAssertion()`
+возвращает `true` (`id_token` включает `email` и `email_verified` при
+`scope=email`), а `GetPrivateClaimsFromRequest` добавляет claim `"scope"`
+(RFC 9068 §2.2, из `request.GetScopes()`) в access JWT.
 
-## Сессии
+Обёртка `endSessionEndpoint` поверх `/end_session` отзывает сессию в БД
+и очищает `__Host-goauth-session`, только если OP вернул `2xx/3xx` и
+запрос содержит непустой `id_token_hint` или является `same-origin` POST.
+Runtime-состояние OP (pending auth-requests, refresh/access-мета,
+tombstones кодов) — таблица `auth.oidc_runtime_states` (переживает
+рестарт). При рестарте до обмена кода на `/oauth/token` auth-request
+восстанавливается из `auth.oauth_codes`, но `amr` фиксируется в `["pwd"]`
+(двухфакторность уже выпущенного кода не восстанавливается, см.
+`docs/SECURITY.md` §5). При рестарте между `PasswordLogin` (`TOTPRequired`)
+и `TOTPLogin` `password_user_sub` сохраняется в `auth.oidc_runtime_states`,
+поэтому OIDC 2FA шаг переживает рестарт. Повторное предъявление кода в
+пределах `AuthCodeGrace` (по умолчанию 10 с) отклоняется без отзыва
+refresh-семьи (защита от double-submit), после `AuthCodeGrace` — отзывает
+всю семью. Журнал ревизий Atlas живёт в отдельной схеме
+`atlas_schema_revisions` (не часть `auth`, не public — учёт в rollback,
+см. `docs/database.md`). Ключи подписи RS256 — `auth.signing_keys`,
+приватный ключ в AES-GCM конверте; JWKS отдаёт только публичные компоненты.
+Отклонение `typ=JWT` vs RFC 9068 — `docs/SECURITY.md` §4.
+
+## HTTP-лимитеры и сессии
+
+В `web.Server` лимитеры разделены по поверхностям: `perFormIP` для GET
+форм (`30/мин`, burst `20`), `perLoginIP` для `POST /login` (`5/мин`,
+burst `5`), `perTOTPIP` для `POST /login/2fa` (`10/мин`, burst `10` —
+чтобы серверный TOTP lockout БД `5/15м` срабатывал раньше IP-429),
+`perIdentity` (`5/мин`), `perProfileIP`/`perOAuthIP`/`perConfirmIP`/`perIP`
+и `perClientToken` (`600/мин`, burst `100` на `/oauth/token`).
 
 Stateful cookie `__Host-goauth-session`; в БД `auth.sessions` хранится
 sha256(token), auth_time, last_seen_at, expires_at. Idle 12ч

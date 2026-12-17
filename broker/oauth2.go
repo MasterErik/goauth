@@ -93,7 +93,10 @@ type oauthStatePayload struct {
 	// RequestID — непрозрачный ID запроса входа (BeginOAuthFlowForRequest),
 	// возвращается в LoginResult.OIDCRequestID после callback.
 	RequestID string `json:"request_id,omitempty"`
-	Exp       int64  `json:"exp"` // unix seconds
+	// LinkSub — sub локального пользователя для self-service привязки
+	// внешнего провайдера из /profile (BeginOAuthLinkFlow).
+	LinkSub string `json:"link_sub,omitempty"`
+	Exp     int64  `json:"exp"` // unix seconds
 }
 
 // NewOAuthStateCookie собирает __Host-cookie с обязательными атрибутами.
@@ -155,19 +158,7 @@ func (s *AuthService) decryptState(value string) (oauthStatePayload, error) {
 	return payload, nil
 }
 
-// BeginOAuthFlow стартует authorize-флоу без привязки к OIDC-запросу:
-// генерирует state/nonce/PKCE verifier, шифрует их в state-cookie
-// значение и возвращает URL редиректа провайдеру. Cookie ставит
-// HTTP-слой через NewOAuthStateCookie.
-func (s *AuthService) BeginOAuthFlow(_ context.Context, providerID string) (authURL, stateCookieValue string, err error) {
-	return s.BeginOAuthFlowForRequest(context.Background(), providerID, "")
-}
-
-// BeginOAuthFlowForRequest — то же, что BeginOAuthFlow, но payload
-// state-cookie дополнительно несёт requestID: он вернётся в
-// LoginResult.OIDCRequestID после HandleOAuthCallback (сквозная связка
-// OAuth-флоу с pending auth request на этапе 5).
-func (s *AuthService) BeginOAuthFlowForRequest(_ context.Context, providerID, requestID string) (authURL, stateCookieValue string, err error) {
+func (s *AuthService) beginOAuthState(providerID, requestID, linkSub string) (authURL, stateCookieValue string, err error) {
 	p, err := s.provider(providerID)
 	if err != nil {
 		return "", "", err
@@ -182,8 +173,12 @@ func (s *AuthService) BeginOAuthFlowForRequest(_ context.Context, providerID, re
 	}
 	verifier := oauth2.GenerateVerifier()
 	payload := oauthStatePayload{
-		State: state, Nonce: nonce, Verifier: verifier, Provider: providerID,
+		State:     state,
+		Nonce:     nonce,
+		Verifier:  verifier,
+		Provider:  providerID,
 		RequestID: requestID,
+		LinkSub:   linkSub,
 		Exp:       s.now().Add(s.cfg.StateCookieTTL).Unix(),
 	}
 	cookieValue, err := s.encryptState(payload)
@@ -196,6 +191,35 @@ func (s *AuthService) BeginOAuthFlowForRequest(_ context.Context, providerID, re
 		oauth2.SetAuthURLParam("nonce", nonce),
 	)
 	return u, cookieValue, nil
+}
+
+// BeginOAuthFlow стартует authorize-флоу без привязки к OIDC-запросу:
+// генерирует state/nonce/PKCE verifier, шифрует их в state-cookie
+// значение и возвращает URL редиректа провайдеру. Cookie ставит
+// HTTP-слой через NewOAuthStateCookie.
+func (s *AuthService) BeginOAuthFlow(_ context.Context, providerID string) (authURL, stateCookieValue string, err error) {
+	return s.beginOAuthState(providerID, "", "")
+}
+
+// BeginOAuthFlowForRequest — то же, что BeginOAuthFlow, но payload
+// state-cookie дополнительно несёт requestID: он вернётся в
+// LoginResult.OIDCRequestID после HandleOAuthCallback (сквозная связка
+// OAuth-флоу с pending auth request на этапе 5).
+func (s *AuthService) BeginOAuthFlowForRequest(_ context.Context, providerID, requestID string) (authURL, stateCookieValue string, err error) {
+	return s.beginOAuthState(providerID, requestID, "")
+}
+
+// BeginOAuthLinkFlow стартует authorize-флоу привязки внешнего провайдера
+// к текущему аутентифицированному пользователю (из /profile). Доступно
+// только активным пользователям с подтверждённым email.
+func (s *AuthService) BeginOAuthLinkFlow(ctx context.Context, providerID, userSub string) (authURL, cookieValue string, err error) {
+	if s.cfg.Federated == nil {
+		return "", "", ErrFederatedStoreUnavailable
+	}
+	if _, err := s.verifiedActiveUserBySub(ctx, userSub); err != nil {
+		return "", "", err
+	}
+	return s.beginOAuthState(providerID, "", userSub)
 }
 
 // upstreamClaims — email/subject у провайдера (id_token и/или userinfo).
@@ -346,6 +370,55 @@ func constantTimeStringEqual(a, b string) bool {
 	return subtle.ConstantTimeCompare([]byte(a), []byte(b)) == 1
 }
 
+func (s *AuthService) verifiedActiveUserBySub(ctx context.Context, userSub string) (store.User, error) {
+	if strings.TrimSpace(userSub) == "" {
+		return store.User{}, fmt.Errorf("%w: empty user sub", ErrOAuthLinkingDenied)
+	}
+	u, err := s.cfg.Users.UserBySub(ctx, userSub)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			return store.User{}, fmt.Errorf("%w: user not found", ErrOAuthLinkingDenied)
+		}
+		return store.User{}, fmt.Errorf("broker: oauth link user lookup: %w", err)
+	}
+	if u.DeletedAt != nil || !u.EmailVerified {
+		return store.User{}, fmt.Errorf("%w: email verification required", ErrOAuthLinkingDenied)
+	}
+	return u, nil
+}
+
+func (s *AuthService) validateOAuthState(providerID, code, stateParam, stateCookieValue string) (OAuthProvider, oauthStatePayload, error) {
+	p, err := s.provider(providerID)
+	if err != nil {
+		return OAuthProvider{}, oauthStatePayload{}, err
+	}
+	if strings.TrimSpace(code) == "" {
+		return OAuthProvider{}, oauthStatePayload{}, fmt.Errorf("%w: missing code", ErrOAuthFailed)
+	}
+	if stateCookieValue == "" {
+		return OAuthProvider{}, oauthStatePayload{}, fmt.Errorf("%w: missing state cookie", ErrOAuthStateInvalid)
+	}
+	payload, err := s.decryptState(stateCookieValue)
+	if err != nil {
+		return OAuthProvider{}, oauthStatePayload{}, err
+	}
+	if payload.Provider != providerID || !constantTimeStringEqual(payload.State, stateParam) {
+		return OAuthProvider{}, oauthStatePayload{}, fmt.Errorf("%w: state mismatch", ErrOAuthStateInvalid)
+	}
+	return p, payload, nil
+}
+
+func (s *AuthService) exchangeOAuthClaims(ctx context.Context, providerID string, p OAuthProvider, code string, payload oauthStatePayload) (upstreamClaims, error) {
+	cfg := s.oauthConfig(p)
+	exCtx, cancel := s.upstreamCtx(ctx)
+	defer cancel()
+	token, err := cfg.Exchange(s.exchangeCtx(exCtx), code, oauth2.VerifierOption(payload.Verifier))
+	if err != nil {
+		return upstreamClaims{}, fmt.Errorf("%w: token exchange: %w", ErrOAuthFailed, err)
+	}
+	return s.upstreamIdentity(ctx, providerID, p, token, payload.Nonce)
+}
+
 // HandleOAuthCallback завершает authorize-флоу:
 //  1. state-cookie расшифровывается и сверяется constant-time с state из
 //     callback (login-CSRF); при несовпадении провайдер даже не дёргается;
@@ -354,31 +427,14 @@ func constantTimeStringEqual(a, b string) bool {
 //     plain OAuth2: идентичность из userinfo;
 //  4. строгая линковка (см. resolveFederatedLogin) + 2FA-прерывание.
 func (s *AuthService) HandleOAuthCallback(ctx context.Context, providerID, code, stateParam, stateCookieValue string) (LoginResult, error) {
-	p, err := s.provider(providerID)
+	p, payload, err := s.validateOAuthState(providerID, code, stateParam, stateCookieValue)
 	if err != nil {
 		return LoginResult{}, err
 	}
-	if strings.TrimSpace(code) == "" {
-		return LoginResult{}, fmt.Errorf("%w: missing code", ErrOAuthFailed)
+	if payload.LinkSub != "" {
+		return LoginResult{}, fmt.Errorf("%w: link state cannot be used for login", ErrOAuthFailed)
 	}
-	if stateCookieValue == "" {
-		return LoginResult{}, fmt.Errorf("%w: missing state cookie", ErrOAuthStateInvalid)
-	}
-	payload, err := s.decryptState(stateCookieValue)
-	if err != nil {
-		return LoginResult{}, err
-	}
-	if payload.Provider != providerID || !constantTimeStringEqual(payload.State, stateParam) {
-		return LoginResult{}, fmt.Errorf("%w: state mismatch", ErrOAuthStateInvalid)
-	}
-	cfg := s.oauthConfig(p)
-	exCtx, cancel := s.upstreamCtx(ctx)
-	defer cancel()
-	token, err := cfg.Exchange(s.exchangeCtx(exCtx), code, oauth2.VerifierOption(payload.Verifier))
-	if err != nil {
-		return LoginResult{}, fmt.Errorf("%w: token exchange: %w", ErrOAuthFailed, err)
-	}
-	claims, err := s.upstreamIdentity(ctx, providerID, p, token, payload.Nonce)
+	claims, err := s.exchangeOAuthClaims(ctx, providerID, p, code, payload)
 	if err != nil {
 		return LoginResult{}, err
 	}
@@ -389,6 +445,46 @@ func (s *AuthService) HandleOAuthCallback(ctx context.Context, providerID, code,
 	// В том числе TOTP-ветка: результат finishLogin приходит отсюда.
 	res.OIDCRequestID = payload.RequestID
 	return res, nil
+}
+
+// HandleOAuthLinkCallback завершает self-service привязку внешнего провайдера
+// к текущему аутентифицированному пользователю: сверяет LinkSub в state-cookie
+// с currentUserSub constant-time, подтверждает активность и email_verified
+// пользователя и сохраняет привязку (работает и для email-less провайдеров
+// вроде Telegram).
+func (s *AuthService) HandleOAuthLinkCallback(ctx context.Context, providerID, code, state, stateCookie, currentUserSub string) error {
+	if s.cfg.Federated == nil {
+		return ErrFederatedStoreUnavailable
+	}
+	p, payload, err := s.validateOAuthState(providerID, code, state, stateCookie)
+	if err != nil {
+		return err
+	}
+	if payload.LinkSub == "" {
+		return fmt.Errorf("%w: missing link subject", ErrOAuthStateInvalid)
+	}
+	if currentUserSub == "" || !constantTimeStringEqual(payload.LinkSub, currentUserSub) {
+		return fmt.Errorf("%w: link session mismatch", ErrOAuthLinkingDenied)
+	}
+	local, err := s.verifiedActiveUserBySub(ctx, currentUserSub)
+	if err != nil {
+		return err
+	}
+	claims, err := s.exchangeOAuthClaims(ctx, providerID, p, code, payload)
+	if err != nil {
+		return err
+	}
+	if existing, err := s.cfg.Federated.UserByFederatedIdentity(ctx, providerID, claims.Subject); err == nil {
+		if existing.ID != local.ID {
+			return fmt.Errorf("broker: external identity already linked: %w", store.ErrConflict)
+		}
+	} else if !errors.Is(err, store.ErrNotFound) {
+		return fmt.Errorf("broker: federated lookup: %w", err)
+	}
+	if err := s.cfg.Federated.LinkFederatedIdentity(ctx, local.ID, providerID, claims.Subject); err != nil {
+		return fmt.Errorf("broker: link federated identity: %w", err)
+	}
+	return nil
 }
 
 func (s *AuthService) upstreamIdentity(ctx context.Context, providerID string, p OAuthProvider, token *oauth2.Token, expectedNonce string) (upstreamClaims, error) {

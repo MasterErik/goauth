@@ -26,7 +26,7 @@ import (
 
 // logMailer — Mailer без SMTP: письма не отправляются, факт регистрации/
 // сброса фиксируется в лог. Ссылки писем (содержат токен) в лог не
-// пишутся. Для продакшена подключите SMTP-реализацию broker.Mailer;
+// пишутся. Для продакшена используйте MAILER=smtp (mailer_smtp.go);
 // наружу страницы регистрации/сброса остаются generic в обоих случаях.
 type logMailer struct{}
 
@@ -95,10 +95,11 @@ func run() error {
 	slog.Info("config loaded",
 		"issuer", cfg.Issuer, "base_url", cfg.BaseURL,
 		"access_ttl", cfg.AccessTTL.String(), "session_idle_ttl", cfg.SessionIdleTTL.String(),
-		"trusted_proxies", len(cfg.TrustedProxies))
+		"trusted_proxies", len(cfg.TrustedProxies),
+		"mailer", cfg.Mailer.Kind)
 
 	// Ключи и хэширование.
-	kr, err := icrypto.NewKeyring(map[string][]byte{cfg.MasterKeyID: cfg.MasterKey}, cfg.MasterKeyID)
+	kr, err := buildKeyring(cfg)
 	if err != nil {
 		return fmt.Errorf("keyring: %w", err)
 	}
@@ -117,10 +118,15 @@ func run() error {
 	}
 	defer db.Close()
 
+	mailer, err := buildMailer(cfg)
+	if err != nil {
+		return fmt.Errorf("mailer: %w", err)
+	}
+
 	// Брокер: бизнес-логика + федеративный вход.
 	bcfg := broker.DefaultConfig()
 	bcfg.BaseURL = cfg.BaseURL
-	bcfg.Mailer = logMailer{}
+	bcfg.Mailer = mailer
 	bcfg.Users = db
 	bcfg.Sessions = db
 	bcfg.Refresh = db
@@ -135,7 +141,7 @@ func run() error {
 	bcfg.RefreshGrace = cfg.RefreshGrace
 	bcfg.TOTPIssuer = cfg.TOTPIssuer
 	bcfg.UpstreamTimeout = cfg.UpstreamTimeout
-	// Upstream OAuth-провайдеры: при пустом AuthURL или TokenURL у OIDC-провайдера
+	// Upstream OAuth-провайдеры: при пустом AuthURL, TokenURL или JWKSURL у OIDC-провайдера
 	// дотягиваем метаданные из /.well-known/openid-configuration.
 	if err := resolveOIDCDiscovery(context.Background(), &cfg); err != nil {
 		return fmt.Errorf("oidc discovery: %w", err)
@@ -246,6 +252,29 @@ func run() error {
 	return nil
 }
 
+func buildMailer(cfg Config) (broker.Mailer, error) {
+	switch cfg.Mailer.Kind {
+	case "", "log":
+		return logMailer{}, nil
+	case "smtp":
+		return newSMTPMailer(cfg.Mailer, cfg.UpstreamTimeout)
+	default:
+		return nil, fmt.Errorf("unknown mailer %q", cfg.Mailer.Kind)
+	}
+}
+
+func buildKeyring(cfg Config) (*icrypto.Keyring, error) {
+	keys := make(map[string][]byte, 1+len(cfg.PreviousMasterKeys))
+	for id, key := range cfg.PreviousMasterKeys {
+		if id == cfg.MasterKeyID {
+			return nil, fmt.Errorf("previous master key_id %q collides with active key_id", id)
+		}
+		keys[id] = key
+	}
+	keys[cfg.MasterKeyID] = cfg.MasterKey
+	return icrypto.NewKeyring(keys, cfg.MasterKeyID)
+}
+
 type oidcDiscoveryDocument struct {
 	Issuer      string `json:"issuer"`
 	AuthURL     string `json:"authorization_endpoint"`
@@ -254,7 +283,7 @@ type oidcDiscoveryDocument struct {
 	UserInfoURL string `json:"userinfo_endpoint"`
 }
 
-// resolveOIDCDiscovery для OIDC-провайдеров с пустым AuthURL или TokenURL
+// resolveOIDCDiscovery для OIDC-провайдеров с пустым AuthURL, TokenURL или JWKSURL
 // запрашивает <ISSUER>/.well-known/openid-configuration (лимит 256 KiB),
 // проверяет doc.Issuer == p.Issuer и валидность http(s) URL, заполняя
 // пустые AuthURL, TokenURL, JWKSURL, UserInfoURL до вызова broker.NewAuthService.
@@ -266,7 +295,7 @@ func resolveOIDCDiscovery(ctx context.Context, cfg *Config) error {
 	client := &http.Client{Timeout: timeout}
 	for i := range cfg.OAuthProviders {
 		p := &cfg.OAuthProviders[i]
-		if !p.OIDC || (p.AuthURL != "" && p.TokenURL != "") {
+		if !p.OIDC || (p.AuthURL != "" && p.TokenURL != "" && p.JWKSURL != "") {
 			continue
 		}
 		if p.Issuer == "" {

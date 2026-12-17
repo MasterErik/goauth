@@ -1,7 +1,8 @@
 // Middleware: security headers (CSP без inline, frame-ancestors 'none',
-// Referrer-Policy no-referrer), origin-проверка POST (cross-origin
-// protection), rate limiting (IP+identity для login-путей; /token по
-// client_id), no-store.
+// Referrer-Policy no-referrer), cross-origin protection (Go 1.27
+// http.CrossOriginProtection + строгий fallback Origin против BaseURL/Host
+// при отсутствии Sec-Fetch-Site), rate limiting (IP+identity для login-путей;
+// /token по client_id), no-store.
 package web
 
 import (
@@ -17,8 +18,12 @@ type securityHeadersMiddleware struct {
 	next http.Handler
 }
 
+// Намеренно без form-action 'self': в CSP Level 3 Chromium применяет form-action
+// ко всей цепочке редиректов после POST-формы и блокирует редирект на RP redirect_uri
+// (после /login и /login/2fa), post_logout_redirect_uri и внешний OAuth IdP (/profile/oauth/*/link).
+// Защита от CSRF на всех POST обеспечивается http.CrossOriginProtection и SameSite=Lax cookie.
 const contentSecurityPolicy = "default-src 'none'; style-src 'self'; img-src 'self'; " +
-	"form-action 'self'; base-uri 'none'; frame-ancestors 'none'"
+	"base-uri 'none'; frame-ancestors 'none'"
 
 func (m securityHeadersMiddleware) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	h := w.Header()
@@ -36,21 +41,43 @@ func (s *Server) securityHeaders(next http.Handler) http.Handler {
 	return s.crossOriginProtection(h)
 }
 
-// crossOriginProtection отклоняет POST из чужого Origin (CSRF):
-// Origin обязан отсутствовать (same-origin браузеры посылают его на
-// cross-origin POST; curl/серверные клиенты — нет) или совпадать по
-// хосту с BaseURL. Cookies SameSite=Lax — второй рубеж.
+// crossOriginProtection использует Go 1.27 http.CrossOriginProtection
+// (Sec-Fetch-Site same-origin/none => allow, прочие непустые значения => 403),
+// сохраняя Referrer-Policy: no-referrer для Chrome (Origin: null +
+// Sec-Fetch-Site: same-origin). При отсутствии Sec-Fetch-Site (старые
+// браузеры) выполняется строгий Origin-чек против BaseURL/Host.
 func (s *Server) crossOriginProtection(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method == http.MethodPost {
-			origin := r.Header.Get("Origin")
-			if origin != "" && !s.sameOrigin(origin, r.Host) {
+		if !isSafeHTTPMethod(r.Method) && len(r.Header.Values("Sec-Fetch-Site")) > 1 {
+			http.Error(w, "cross-origin request rejected", http.StatusForbidden)
+			return
+		}
+		cop := s.cop
+		if cop == nil {
+			cop = &http.CrossOriginProtection{}
+		}
+		if err := cop.Check(r); err != nil {
+			if r.Header.Get("Sec-Fetch-Site") == "" {
+				if origin := r.Header.Get("Origin"); origin != "" && s.sameOrigin(origin, r.Host) {
+					next.ServeHTTP(w, r)
+					return
+				}
+			}
+			http.Error(w, "cross-origin request rejected", http.StatusForbidden)
+			return
+		}
+		if !isSafeHTTPMethod(r.Method) && r.Header.Get("Sec-Fetch-Site") == "" {
+			if origin := r.Header.Get("Origin"); origin != "" && !s.sameOrigin(origin, r.Host) {
 				http.Error(w, "cross-origin request rejected", http.StatusForbidden)
 				return
 			}
 		}
 		next.ServeHTTP(w, r)
 	})
+}
+
+func isSafeHTTPMethod(method string) bool {
+	return method == http.MethodGet || method == http.MethodHead || method == http.MethodOptions
 }
 
 func (s *Server) sameOrigin(origin, host string) bool {
@@ -65,19 +92,6 @@ func (s *Server) sameOrigin(origin, host string) bool {
 		return strings.EqualFold(u.Scheme, base.Scheme) && strings.EqualFold(u.Host, base.Host)
 	}
 	return host != "" && strings.EqualFold(u.Host, host)
-}
-
-// rateLimitLogin: лимит по IP (5/мин) до хендлера; лимит по identity
-// (email из формы) проверяется в хендлере через allowIdentity.
-func (s *Server) rateLimitLogin(next http.Handler) http.Handler {
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		ip := ratelimit.ClientIP(r, s.cfg.cfg.TrustedProxies)
-		if !s.perIP.Allow("ip:" + ip) {
-			retryAfter(w)
-			return
-		}
-		next.ServeHTTP(w, r)
-	})
 }
 
 // allowIdentity — per-аккаунт/email лимит (5/мин); вызывается хендлером

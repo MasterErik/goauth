@@ -141,13 +141,14 @@ type accessMeta struct {
 // --- персистентные payload'ы (JSON без секретов) ------------------------------
 
 type authRequestPersist struct {
-	Request   oidc.AuthRequest `json:"request"`
-	Subject   string           `json:"subject"`
-	Done      bool             `json:"done"`
-	AuthTime  time.Time        `json:"auth_time"`
-	CreatedAt time.Time        `json:"created_at"`
-	AMR       []string         `json:"amr,omitempty"`
-	Audience  []string         `json:"audience,omitempty"`
+	Request         oidc.AuthRequest `json:"request"`
+	Subject         string           `json:"subject"`
+	Done            bool             `json:"done"`
+	AuthTime        time.Time        `json:"auth_time"`
+	CreatedAt       time.Time        `json:"created_at"`
+	AMR             []string         `json:"amr,omitempty"`
+	Audience        []string         `json:"audience,omitempty"`
+	PasswordUserSub string           `json:"password_user_sub,omitempty"`
 }
 
 type refreshMetaPersist struct {
@@ -200,10 +201,11 @@ type authRequestState struct {
 	amr       []string
 	audience  []string
 
-	login        *broker.LoginResult // результат FinalizeLogin (сырой refresh одноразовый)
-	passwordUser *broker.AuthenticatedUser
-	codeHash     []byte
-	codeConsumed bool
+	login           *broker.LoginResult // результат FinalizeLogin (сырой refresh одноразовый)
+	passwordUser    *broker.AuthenticatedUser
+	passwordUserSub string
+	codeHash        []byte
+	codeConsumed    bool
 	// codeFamilyID — семья из строки oauth_codes (реконструкция после
 	// рестарта: login-результат потерян, семья минтится заново).
 	codeFamilyID string
@@ -395,13 +397,14 @@ func (s *Storage) persistAuthRequest(ctx context.Context, st *authRequestState) 
 	}
 	st.mu.Lock()
 	payload := authRequestPersist{
-		Request:   st.req,
-		Subject:   st.subject,
-		Done:      st.done,
-		AuthTime:  st.authTime,
-		CreatedAt: st.createdAt,
-		AMR:       append([]string(nil), st.amr...),
-		Audience:  append([]string(nil), st.audience...),
+		Request:         st.req,
+		Subject:         st.subject,
+		Done:            st.done,
+		AuthTime:        st.authTime,
+		CreatedAt:       st.createdAt,
+		AMR:             append([]string(nil), st.amr...),
+		Audience:        append([]string(nil), st.audience...),
+		PasswordUserSub: st.passwordUserSub,
 	}
 	st.mu.Unlock()
 	raw, err := json.Marshal(payload)
@@ -447,14 +450,15 @@ func (s *Storage) hydrateAuthRequest(ctx context.Context, id string) (*authReque
 	// Результат логина сознательно не персистится: рестарт между логином
 	// и выдачей кода покрывается реконструкцией из строки oauth_codes.
 	return &authRequestState{
-		id:        id,
-		req:       payload.Request,
-		subject:   payload.Subject,
-		done:      payload.Done,
-		authTime:  payload.AuthTime,
-		createdAt: payload.CreatedAt,
-		amr:       payload.AMR,
-		audience:  payload.Audience,
+		id:              id,
+		req:             payload.Request,
+		subject:         payload.Subject,
+		done:            payload.Done,
+		authTime:        payload.AuthTime,
+		createdAt:       payload.CreatedAt,
+		amr:             payload.AMR,
+		audience:        payload.Audience,
+		passwordUserSub: payload.PasswordUserSub,
 	}, nil
 }
 
@@ -725,7 +729,8 @@ func (s *Storage) CreateAuthRequest(ctx context.Context, authReq *oidc.AuthReque
 	if !slices.Contains([]string(authReq.Scopes), oidc.ScopeOpenID) {
 		return nil, oidc.ErrInvalidScope().WithDescription("openid scope is required")
 	}
-	if len(authReq.Prompt) == 1 && authReq.Prompt[0] == oidc.PromptNone && userID == "" {
+	sessionSub, _ := ctx.Value(authSessionKey{}).(string)
+	if len(authReq.Prompt) == 1 && authReq.Prompt[0] == oidc.PromptNone && userID == "" && sessionSub == "" {
 		return nil, oidc.ErrLoginRequired()
 	}
 	id, err := crypto.RandomToken(32)
@@ -1267,8 +1272,19 @@ func (s *Storage) GetPrivateClaimsFromScopes(ctx context.Context, userID, client
 	return nil, nil
 }
 
+// GetPrivateClaimsFromRequest возвращает клейм scope по RFC 9068 §2.2
+// для access-токенов (zitadel вызывает этот метод только в CreateJWT).
+// Читаем request.GetScopes() напрямую, т. к. из restrictedScopes
+// библиотека предварительно вырезает openid/email/profile.
 func (s *Storage) GetPrivateClaimsFromRequest(ctx context.Context, request op.TokenRequest, restrictedScopes []string) (map[string]any, error) {
-	return nil, nil
+	if request == nil {
+		return nil, nil
+	}
+	joined := strings.Join(request.GetScopes(), " ")
+	if joined == "" {
+		return nil, nil
+	}
+	return map[string]any{"scope": joined}, nil
 }
 
 // GetKeyByIDAndClientID — private_key_jwt не поддержан (AuthMethodPost/
