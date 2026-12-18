@@ -87,6 +87,9 @@ type OAuthProviderConfig struct {
 	OIDC                 bool
 	TrustEmailForLinking bool
 	SubjectAsSub         bool
+	// SignupWithoutEmail — создавать аккаунт при первом входе, если
+	// провайдер не отдаёт email; включено для kind=telegram.
+	SignupWithoutEmail bool
 }
 
 // Дефолты (prelude): access 15м, refresh 30д, grace 10с, сессия
@@ -488,6 +491,7 @@ func oauthProviderEnv(ec *errConfig, getenv func(string) string, baseURL, id str
 		}
 		defaultScopes = []string{"openid", "profile"}
 		defaultOIDC = true
+		p.SignupWithoutEmail = true
 	case "oidc":
 		defaultScopes = []string{"openid", "profile", "email"}
 		defaultOIDC = true

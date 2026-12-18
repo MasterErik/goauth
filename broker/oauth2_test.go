@@ -2310,3 +2310,31 @@ func TestOAuthSelfServiceLinkFlow(t *testing.T) {
 		}
 	})
 }
+
+// Провайдер без email (Telegram) с AllowSignupWithoutEmail: первый вход создаёт
+// аккаунт без email, повторный возвращает тот же аккаунт.
+func TestOAuthSignupWithoutEmail(t *testing.T) {
+	key := testRSAKey(t)
+	clock := &testClock{t: time.Unix(1_700_000_000, 0).UTC()}
+	prov := newFakeProvider(t, key, clock.Now)
+	prov.email = ""
+	e := oauthEnv(t, prov, clock)
+	g := e.svc.cfg.Providers["google"]
+	g.AllowSignupWithoutEmail = true
+	e.svc.cfg.Providers["google"] = g
+
+	res, _, _, err := beginAndCallback(t, e, prov, "google")
+	if err != nil {
+		t.Fatalf("first login without email: %v", err)
+	}
+	if res.Status != LoginSuccess || res.User.EmailNormalized != "" {
+		t.Fatalf("res=%+v, want success with empty email", res)
+	}
+	if len(e.fake.links) != 1 {
+		t.Fatalf("link must be written: %v", e.fake.links)
+	}
+	res2, _, _, err := beginAndCallback(t, e, prov, "google")
+	if err != nil || res2.User.UserID != res.User.UserID {
+		t.Fatalf("returning login: err=%v res=%+v, want same user %d", err, res2, res.User.UserID)
+	}
+}

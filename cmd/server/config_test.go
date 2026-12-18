@@ -907,6 +907,8 @@ func TestLoadConfigOAuthPresets(t *testing.T) {
 				Scopes:       []string{"openid", "profile"},
 				OIDC:         true,
 				SubjectAsSub: true,
+
+				SignupWithoutEmail: true,
 			},
 		},
 		{
@@ -929,6 +931,8 @@ func TestLoadConfigOAuthPresets(t *testing.T) {
 				RedirectURL:  "https://auth.example.com/oauth/tg/callback",
 				Scopes:       []string{"openid", "profile"},
 				OIDC:         true,
+
+				SignupWithoutEmail: true,
 			},
 		},
 	}

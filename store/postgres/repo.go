@@ -72,7 +72,12 @@ func (db *DB) CreateUser(ctx context.Context, u store.NewUser) (store.User, erro
 		Sub             string
 		EmailNormalized *string
 		PasswordHash    *string
-	}{Sub: sub, EmailNormalized: &u.EmailNormalized, PasswordHash: &u.PasswordHash}
+	}{Sub: sub, PasswordHash: &u.PasswordHash}
+	// Пустой email => NULL (аккаунт без email, например Telegram); пустая
+	// строка нарушила бы partial unique index для второго такого аккаунта.
+	if u.EmailNormalized != "" {
+		param.EmailNormalized = &u.EmailNormalized
+	}
 	user, err := query[store.User](ctx, db.engine, stCreateUser, param)
 	if err != nil {
 		return store.User{}, fmt.Errorf("postgres: create user: %w", err)

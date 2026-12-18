@@ -179,11 +179,16 @@ Rate limiting (см. ниже), dummy-verify при отсутствии пол�
   (защита от подмены метаданных) и валидация абсолютного `http(s)` URL
   для `authorization_endpoint`, `token_endpoint`, а также заполняемых
   из discovery `jwks_uri` и `userinfo_endpoint`.
-- Создание аккаунта без email запрещено для всех провайдеров:
-  `ErrOAuthEmailRequired`; Telegram OIDC (`KIND=telegram`) и другие
-  no-email идентичности входят только в уже привязанные активные
-  аккаунты (привязка — через операторский seed или self-service
-  `/profile/oauth/{provider}/link` при `email_verified = true`).
+- Создание аккаунта без email запрещено по умолчанию
+  (`ErrOAuthEmailRequired`) и разрешено только провайдеру с
+  `AllowSignupWithoutEmail` (для `KIND=telegram` включено автоматически).
+  Такой аккаунт имеет `email_normalized = NULL`, случайный пароль-заглушка и
+  единственный ключ входа `(provider, subject)`; по email он не линкуется,
+  угнать его pre-hijacking нельзя. Существующие привязки продолжают работать;
+  привязка к email-аккаунту — по-прежнему через operator seed или self-service
+  `/profile/oauth/{provider}/link` при `email_verified = true`. Побочный
+  эффект: человек, входивший и через Telegram, и через Google, получит два
+  отдельных аккаунта, пока не привяжет Telegram в профиле email-аккаунта.
 - Скрипт сидирования `scripts/seed-sso.sql` не пишет password-хэшей
   (`password_hash NULL`) — парольного входа у сидированных
   идентичностей нет.

@@ -55,6 +55,11 @@ type OAuthProvider struct {
 	// upstream-провайдера (вместо случайного). Конфликт subject'а с
 	// существующим sub всплывает как обычная ошибка CreateUser (wrapped).
 	SubjectAsLocalSub bool
+	// AllowSignupWithoutEmail разрешает создать новый аккаунт без email
+	// при первом входе, если провайдер email не отдаёт (Telegram). Такой
+	// аккаунт не линкуется по email и не может быть угнан через pre-hijacking:
+	// единственный ключ — (provider, subject).
+	AllowSignupWithoutEmail bool
 }
 
 // FederatedIdentityStore — алиас store.FederatedIdentityStore для обратной совместимости.
@@ -900,9 +905,9 @@ func (s *AuthService) resolveFederatedLogin(ctx context.Context, providerID stri
 		}
 	}
 
-	// Новый аккаунт: email обязателен (CreateUser требует email_normalized;
-	// federated-only без email store на HEAD не умеет).
-	if claims.Email == "" {
+	// Новый аккаунт: без email — только для провайдеров с
+	// AllowSignupWithoutEmail (Telegram); email_normalized тогда NULL.
+	if claims.Email == "" && !p.AllowSignupWithoutEmail {
 		return LoginResult{}, ErrOAuthEmailRequired
 	}
 	// Placeholder-пароль: случайный секрет, хэшируется и выбрасывается —
@@ -922,7 +927,7 @@ func (s *AuthService) resolveFederatedLogin(ctx context.Context, providerID stri
 	}
 	user, err := s.cfg.Users.CreateUser(ctx, newUser)
 	if err != nil {
-		if errors.Is(err, store.ErrEmailExists) {
+		if claims.Email != "" && errors.Is(err, store.ErrEmailExists) {
 			// Гонка создания: перепроверяем линковку однократно.
 			if local, lerr := s.cfg.Users.UserByEmail(ctx, claims.Email); lerr == nil {
 				return s.linkLocalAccount(ctx, local, providerID, claims, trusted, requestID)

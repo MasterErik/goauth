@@ -164,6 +164,8 @@ func run() error {
 				OIDC:                 p.OIDC,
 				TrustEmailForLinking: p.TrustEmailForLinking,
 				SubjectAsLocalSub:    p.SubjectAsSub,
+
+				AllowSignupWithoutEmail: p.SignupWithoutEmail,
 			}
 			oauthIDs = append(oauthIDs, p.ID)
 		}

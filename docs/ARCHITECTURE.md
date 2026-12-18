@@ -82,9 +82,10 @@ restart-семантика — `docs/SECURITY.md` §5.
   пароля и отзыв сессий, см. `linkLocalAccount`).
 - Telegram OIDC (`KIND=telegram`, `https://oauth.telegram.org`, `PKCE S256`,
   `RS256` из смешанного JWKS с выбором RSA-ключей, `scopes=openid,profile`):
-  не создаёт аккаунты без email (`ErrOAuthEmailRequired`) и входит только
-  в уже привязанные активные аккаунты (`AND u.deleted_at IS NULL` в
-  `runtime_mapper.xml`). Отдельно в `broker/telegram.go` сохраняется
+  email не отдаёт: при первом входе создаётся аккаунт без email
+  (`email_normalized` NULL; `OAuthProvider.AllowSignupWithoutEmail`, включено для
+  `KIND=telegram`), ключ — `(provider, subject)`; повторный вход возвращает тот
+  же активный аккаунт (`AND u.deleted_at IS NULL` в `runtime_mapper.xml`). Отдельно в `broker/telegram.go` сохраняется
   HMAC-верификация Telegram Login Widget (HTTP-endpoint не смонтирован).
 - Self-service привязка в `/profile`: `POST /profile/oauth/{provider}/link`
   (через опциональный потребительский интерфейс `web.OAuthLinker`) →
