@@ -1383,3 +1383,20 @@ func TestCleanupExpiredEmailTokens(t *testing.T) {
 		t.Errorf("live email token must survive cleanup, rows = %d", n)
 	}
 }
+
+// TestCreateUserWithoutEmail: пустой email сохраняется как NULL, поэтому
+// несколько аккаунтов без email (Telegram) не конфликтуют по partial unique.
+func TestCreateUserWithoutEmail(t *testing.T) {
+	ctx := context.Background()
+	a, err := testDB.CreateUser(ctx, store.NewUser{PasswordHash: "x"})
+	if err != nil {
+		t.Fatalf("create user without email: %v", err)
+	}
+	b, err := testDB.CreateUser(ctx, store.NewUser{PasswordHash: "x"})
+	if err != nil {
+		t.Fatalf("second user without email must not conflict: %v", err)
+	}
+	if a.EmailNormalized != nil || b.EmailNormalized != nil {
+		t.Fatalf("email must be NULL, got %v %v", a.EmailNormalized, b.EmailNormalized)
+	}
+}

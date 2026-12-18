@@ -546,7 +546,7 @@ func TestOAuthLinkHappyPath(t *testing.T) {
 	}
 }
 
-func TestOAuthPreHijackUnverifiedLocalDenied(t *testing.T) {
+func TestOAuthLinkUnverifiedLocalResetsCredentials(t *testing.T) {
 	key := testRSAKey(t)
 	clock := &testClock{t: time.Unix(1_700_000_000, 0).UTC()}
 	prov := newFakeProvider(t, key, clock.Now)
@@ -558,15 +558,23 @@ func TestOAuthPreHijackUnverifiedLocalDenied(t *testing.T) {
 		t.Fatalf("register: %v", err)
 	}
 
+	// Владелец ящика входит через доверенного провайдера (email_verified=true):
+	// привязка разрешена, но пароль атакующего сброшен, сессии отозваны.
 	res, _, _, err := beginAndCallback(t, e, prov, "google")
-	if !errors.Is(err, ErrOAuthLinkingDenied) {
-		t.Fatalf("callback: res=%+v err=%v, want ErrOAuthLinkingDenied", res, err)
+	if err != nil {
+		t.Fatalf("callback: %v", err)
 	}
-	if len(e.fake.links) != 0 {
-		t.Fatalf("no link may be written: %v", e.fake.links)
+	if !res.User.EmailVerified {
+		t.Fatal("email must become verified after provider-confirmed link")
 	}
-	if e.fake.sessionCount() != 0 {
-		t.Fatal("no session may be created on denied linking")
+	if len(e.fake.links) != 1 {
+		t.Fatalf("link must be written: %v", e.fake.links)
+	}
+	if len(e.fake.revokedSessions) == 0 || len(e.fake.revokedRefresh) == 0 {
+		t.Fatal("pre-existing sessions and refresh families must be revoked")
+	}
+	if _, err := e.svc.Login(ctx, "hijack@example.com", "attacker-password"); err == nil {
+		t.Fatal("attacker password must no longer work")
 	}
 }
 
@@ -1423,14 +1431,16 @@ func TestOAuthEmailsURL(t *testing.T) {
 			expectLinkedOnly: true,
 		},
 		{
-			name:            "github refuses linking unconfirmed local account",
-			providerID:      "github",
-			userinfoBody:    `{"id":110}`,
-			emailsBody:      `[{"email":"unconfirmed@example.com","primary":true,"verified":true}]`,
-			preCreateLocal:  "unconfirmed@example.com",
-			localConfirmed:  false,
-			wantEmailsCalls: 1,
-			wantErr:         ErrOAuthLinkingDenied,
+			name:             "github links unconfirmed local account when provider confirms email",
+			providerID:       "github",
+			userinfoBody:     `{"id":110}`,
+			emailsBody:       `[{"email":"unconfirmed@example.com","primary":true,"verified":true}]`,
+			preCreateLocal:   "unconfirmed@example.com",
+			localConfirmed:   false,
+			wantEmail:        "unconfirmed@example.com",
+			wantVerified:     true,
+			wantEmailsCalls:  1,
+			expectLinkedOnly: true,
 		},
 		{
 			name:            "facebook guard denies linking even with emails url",
@@ -2299,4 +2309,32 @@ func TestOAuthSelfServiceLinkFlow(t *testing.T) {
 			t.Fatalf("nil federated callback = %v, want ErrFederatedStoreUnavailable", err)
 		}
 	})
+}
+
+// Провайдер без email (Telegram) с AllowSignupWithoutEmail: первый вход создаёт
+// аккаунт без email, повторный возвращает тот же аккаунт.
+func TestOAuthSignupWithoutEmail(t *testing.T) {
+	key := testRSAKey(t)
+	clock := &testClock{t: time.Unix(1_700_000_000, 0).UTC()}
+	prov := newFakeProvider(t, key, clock.Now)
+	prov.email = ""
+	e := oauthEnv(t, prov, clock)
+	g := e.svc.cfg.Providers["google"]
+	g.AllowSignupWithoutEmail = true
+	e.svc.cfg.Providers["google"] = g
+
+	res, _, _, err := beginAndCallback(t, e, prov, "google")
+	if err != nil {
+		t.Fatalf("first login without email: %v", err)
+	}
+	if res.Status != LoginSuccess || res.User.EmailNormalized != "" {
+		t.Fatalf("res=%+v, want success with empty email", res)
+	}
+	if len(e.fake.links) != 1 {
+		t.Fatalf("link must be written: %v", e.fake.links)
+	}
+	res2, _, _, err := beginAndCallback(t, e, prov, "google")
+	if err != nil || res2.User.UserID != res.User.UserID {
+		t.Fatalf("returning login: err=%v res=%+v, want same user %d", err, res2, res.User.UserID)
+	}
 }

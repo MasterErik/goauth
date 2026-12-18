@@ -22,12 +22,25 @@
 
 ## 2. Модель угроз (ключевые векторы)
 
+### Отключение парольной модели (`PASSWORD_AUTH_DISABLED`)
+При `PASSWORD_AUTH_DISABLED=true` `/register`, `/confirm-email`, `/password-reset*`
+и `/profile/change-password` отвечают 404; `POST /login` принимает только email
+из `PASSWORD_LOGIN_EMAILS` (остальным — тот же ответ, что при неверном пароле, без
+раскрытия allowlist). Rate limit по IP и аккаунту сохраняется. Внешний вход и
+TOTP-шаг после него не затрагиваются.
+
 ### Pre-hijacking / линковка федеративных аккаунтов
 Атака: противник заранее регистрирует локальный аккаунт на email жертвы
 (или наоборот), рассчитывая на автолинку. Защита: линковка федеративной
-идентичности разрешена только при `email_verified = true` ЛОКАЛЬНО у
-существующего пользователя и провайдер входит в доверенный список
-(`TrustEmailForLinking`); провайдеры без верифицированного email
+идентичности разрешена только при `email_verified = true` у ПРОВАЙДЕРА и
+если провайдер входит в доверенный список (`TrustEmailForLinking`). Если
+локальный email не подтверждён (аккаунт мог завести противник), перед
+привязкой пароль заменяется неизвестным случайным, а сессии и refresh-семьи
+отзываются, затем локальный email помечается подтверждённым — доступ остаётся
+только у владельца ящика (`broker.linkLocalAccount`). Причина: парольная
+регистрация упраздняется, подтвердить email письмом существующим аккаунтам
+больше нельзя, строгое требование локального `email_verified` закрывало вход;
+провайдеры без верифицированного email
 (Facebook-класс) не используются для линковки вообще. Существование
 аккаунта наружу не раскрывается (generic-ответы регистрации/сброса).
 
@@ -166,11 +179,16 @@ Rate limiting (см. ниже), dummy-verify при отсутствии пол�
   (защита от подмены метаданных) и валидация абсолютного `http(s)` URL
   для `authorization_endpoint`, `token_endpoint`, а также заполняемых
   из discovery `jwks_uri` и `userinfo_endpoint`.
-- Создание аккаунта без email запрещено для всех провайдеров:
-  `ErrOAuthEmailRequired`; Telegram OIDC (`KIND=telegram`) и другие
-  no-email идентичности входят только в уже привязанные активные
-  аккаунты (привязка — через операторский seed или self-service
-  `/profile/oauth/{provider}/link` при `email_verified = true`).
+- Создание аккаунта без email запрещено по умолчанию
+  (`ErrOAuthEmailRequired`) и разрешено только провайдеру с
+  `AllowSignupWithoutEmail` (для `KIND=telegram` включено автоматически).
+  Такой аккаунт имеет `email_normalized = NULL`, случайный пароль-заглушка и
+  единственный ключ входа `(provider, subject)`; по email он не линкуется,
+  угнать его pre-hijacking нельзя. Существующие привязки продолжают работать;
+  привязка к email-аккаунту — по-прежнему через operator seed или self-service
+  `/profile/oauth/{provider}/link` при `email_verified = true`. Побочный
+  эффект: человек, входивший и через Telegram, и через Google, получит два
+  отдельных аккаунта, пока не привяжет Telegram в профиле email-аккаунта.
 - Скрипт сидирования `scripts/seed-sso.sql` не пишет password-хэшей
   (`password_hash NULL`) — парольного входа у сидированных
   идентичностей нет.
@@ -277,8 +295,10 @@ rsc.io/qr (BSD-Go, не MIT, ~52 КиБ), tuotoo/qrcode (~3 МиБ) — ни о�
   email в id_token — непустой email из id_token userinfo-значением не
   перезаписывается.
 - Граница траста: `email_verified` от провайдера само по себе НЕ даёт
-  линковку. Линковка существующего локального аккаунта разрешена только при
-  `local.EmailVerified && providerVerified && trustedForLinking(providerID, p)`;
+  линковку. Линковка существующего локального аккаунта разрешена при
+  `providerVerified && trustedForLinking(providerID, p)`; если
+  `!local.EmailVerified`, пароль сбрасывается, сессии/refresh отзываются
+  (`linkLocalAccount`);
   `trustedForLinking` = провайдер разрешён конфигом
   (`OAUTH_TRUST_EMAIL_PROVIDER_IDS`) И это не facebook (последний
   исключается всегда, нормализация регистра/пробелов — «Facebook» не

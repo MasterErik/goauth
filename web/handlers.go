@@ -83,6 +83,13 @@ func (s *Server) loginPage(w http.ResponseWriter, r *http.Request) {
 			redirectSeeOther(w, r, "/oauth/"+url.PathEscape(idpHint)+"/begin?request_id="+url.QueryEscape(rid))
 			return
 		}
+		// Один провайдер: страница выбора не нужна — сразу на его begin
+		// (providers-first, как на ветке dieza). Страница /login остаётся
+		// для нескольких провайдеров и как прямой запасной вход.
+		if len(s.cfg.cfg.OAuthProviders) == 1 && !slices.Contains(p.Prompt, zitoidc.PromptNone) {
+			redirectSeeOther(w, r, "/oauth/"+url.PathEscape(s.cfg.cfg.OAuthProviders[0])+"/begin?request_id="+url.QueryEscape(rid))
+			return
+		}
 		data.RequestID = rid
 		data.ClientID = p.ClientID
 		data.Scopes = strings.Join(p.Scopes, " ")
@@ -171,6 +178,12 @@ func (s *Server) loginSubmit(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ctx := r.Context()
+
+	if !s.passwordLoginAllowed(email) {
+		// Тот же ответ, что и при неверном пароле: без утечки состава allowlist.
+		s.loginFailed(w, r, requestID, email)
+		return
+	}
 
 	if requestID != "" {
 		out, err := s.cfg.cfg.Storage.PasswordLogin(ctx, requestID, email, password)

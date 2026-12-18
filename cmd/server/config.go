@@ -48,6 +48,12 @@ type Config struct {
 	IdleTimeout       time.Duration
 	ShutdownTimeout   time.Duration
 
+	// PasswordAuthDisabled (PASSWORD_AUTH_DISABLED=true) закрывает регистрацию,
+	// сброс/смену пароля и парольный вход для всех, кроме PASSWORD_LOGIN_EMAILS
+	// (список через запятую).
+	PasswordAuthDisabled bool
+	PasswordLoginEmails  map[string]bool
+
 	OAuthProviders []OAuthProviderConfig // порядок из OAUTH_PROVIDER_IDS
 	Mailer         MailerConfig
 }
@@ -81,6 +87,9 @@ type OAuthProviderConfig struct {
 	OIDC                 bool
 	TrustEmailForLinking bool
 	SubjectAsSub         bool
+	// SignupWithoutEmail — создавать аккаунт при первом входе, если
+	// провайдер не отдаёт email; включено для kind=telegram.
+	SignupWithoutEmail bool
 }
 
 // Дефолты (prelude): access 15м, refresh 30д, grace 10с, сессия
@@ -213,6 +222,13 @@ func loadConfig(getenv func(string) string) (Config, error) {
 	cfg.IdleTimeout = durationEnv(ec, getenv, "HTTP_IDLE_TIMEOUT", 2*time.Minute)
 	cfg.ShutdownTimeout = durationEnv(ec, getenv, "HTTP_SHUTDOWN_TIMEOUT", 10*time.Second)
 
+	cfg.PasswordAuthDisabled = boolEnv(ec, getenv, "PASSWORD_AUTH_DISABLED", false)
+	cfg.PasswordLoginEmails = map[string]bool{}
+	for _, item := range strings.Split(getenv("PASSWORD_LOGIN_EMAILS"), ",") {
+		if e := strings.ToLower(strings.TrimSpace(item)); e != "" {
+			cfg.PasswordLoginEmails[e] = true
+		}
+	}
 	cfg.OAuthProviders = oauthProvidersEnv(ec, getenv, cfg.BaseURL)
 	cfg.Mailer = mailerEnv(ec, getenv)
 
@@ -475,6 +491,7 @@ func oauthProviderEnv(ec *errConfig, getenv func(string) string, baseURL, id str
 		}
 		defaultScopes = []string{"openid", "profile"}
 		defaultOIDC = true
+		p.SignupWithoutEmail = true
 	case "oidc":
 		defaultScopes = []string{"openid", "profile", "email"}
 		defaultOIDC = true

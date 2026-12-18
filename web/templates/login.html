@@ -1,18 +1,18 @@
 {{template "head" .}}
-<form method="post" action="/login">
+{{if .PasswordLogin}}<form method="post" action="/login">
 <input type="hidden" name="request_id" value="{{.RequestID}}">
 <label>Email <input type="email" name="email" required maxlength="254" autocomplete="username"></label>
 <label>Пароль <input type="password" name="password" required maxlength="1024" autocomplete="current-password"></label>
 <button type="submit">Войти</button>
-</form>
+</form>{{end}}
 {{if .RequestID}}<p class="hint">Вход выполняется по запросу приложения {{.ClientID}} (области: {{.Scopes}}).</p>{{end}}
 {{if .OAuthProviders}}
-<div class="sep"><span>или</span></div>
+{{if .PasswordLogin}}<div class="sep"><span>или</span></div>{{end}}
 <div class="oauth">
 {{range .OAuthProviders}}<a class="btn {{providerClass .}}" href="/oauth/{{pathEscape .}}/begin{{if $.RequestID}}?request_id={{queryEscape $.RequestID}}{{end}}">{{template "provider-icon" .}}<span>Войти через {{providerLabel .}}</span></a>{{end}}
 </div>
 {{end}}
-<p class="links"><a href="/register">Регистрация</a> · <a href="/password-reset">Забыли пароль?</a></p>
+{{if .PasswordOpen}}<p class="links"><a href="/register">Регистрация</a> · <a href="/password-reset">Забыли пароль?</a></p>{{end}}
 {{template "foot"}}
 {{define "provider-icon"}}
 {{- if eq . "google" -}}

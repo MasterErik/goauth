@@ -22,12 +22,12 @@
 <p class="hint">Подтвердите email, чтобы привязать Google, GitHub или Telegram.</p>
 {{end}}
 {{end}}
-<h2>Смена пароля</h2>
+{{if .PasswordOpen}}<h2>Смена пароля</h2>
 <form method="post" action="/profile/change-password">
 <label>Текущий пароль <input type="password" name="current" required maxlength="1024" autocomplete="current-password"></label>
 <label>Новый пароль <input type="password" name="new" required minlength="8" maxlength="1024" autocomplete="new-password"></label>
 <button type="submit">Сменить пароль</button>
-</form>
+</form>{{end}}
 <h2>Двухфакторная аутентификация</h2>
 {{if .TotpEnabled}}
 <p>2FA включена. Для повторной настройки сначала отключите её администратором.</p>
