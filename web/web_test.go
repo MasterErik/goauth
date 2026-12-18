@@ -2639,3 +2639,59 @@ func TestLoginSingleProviderAutoRedirects(t *testing.T) {
 	_ = bodyOf(t, rLogin2)
 	mustStatus(t, rLogin2, http.StatusOK, "two providers render choice page")
 }
+
+// PASSWORD_AUTH_DISABLED: регистрация/сброс/смена пароля закрыты (404),
+// парольный вход остаётся только у email из allowlist.
+func TestPasswordAuthDisabledAllowlist(t *testing.T) {
+	env := newWebEnvWebOpt(t, nil, func(c *Config) {
+		c.PasswordAuthDisabled = true
+		c.PasswordLoginEmails = map[string]bool{wEmail: true}
+	})
+	// Аккаунт создаём напрямую через брокер (регистрация по HTTP закрыта).
+	if err := env.broker.Register(context.Background(), wEmail, wPassword); err != nil {
+		t.Fatalf("register via broker: %v", err)
+	}
+	if err := env.fake.SetEmailVerified(context.Background(), env.userByEmail(t).ID); err != nil {
+		t.Fatalf("verify: %v", err)
+	}
+
+	for _, path := range []string{"/register", "/password-reset", "/password-reset/confirm?token=x", "/confirm-email?token=x"} {
+		resp := env.get(t, path)
+		bodyOf(t, resp)
+		mustStatus(t, resp, http.StatusNotFound, "GET "+path)
+	}
+	for _, path := range []string{"/register", "/password-reset", "/password-reset/confirm"} {
+		resp := env.postForm(t, path, url.Values{"email": {"new@example.com"}, "password": {wPassword}})
+		bodyOf(t, resp)
+		mustStatus(t, resp, http.StatusNotFound, "POST "+path)
+	}
+
+	// Не из allowlist: пароль верный, но вход закрыт тем же ответом, что и неверный пароль.
+	other := "other@example.com"
+	resp := env.postForm(t, "/login", url.Values{"email": {other}, "password": {wPassword}})
+	body := bodyOf(t, resp)
+	if resp.StatusCode == http.StatusSeeOther || !strings.Contains(body, "Неверный email или пароль") {
+		t.Fatalf("non-allowlisted login: status=%d", resp.StatusCode)
+	}
+
+	// Из allowlist (с разным регистром): вход работает.
+	resp = env.postForm(t, "/login", url.Values{"email": {strings.ToUpper(wEmail)}, "password": {wPassword}})
+	bodyOf(t, resp)
+	mustStatus(t, resp, http.StatusSeeOther, "allowlisted login")
+
+	// Страница входа: форма есть, ссылок на регистрацию/сброс нет.
+	resp = env.get(t, "/login")
+	body = bodyOf(t, resp)
+	if !strings.Contains(body, `name="password"`) || strings.Contains(body, "/register") || strings.Contains(body, "/password-reset") {
+		t.Fatalf("login page must keep password form and hide register/reset links")
+	}
+}
+
+func TestPasswordAuthDisabledNoAllowlistHidesForm(t *testing.T) {
+	env := newWebEnvWebOpt(t, nil, func(c *Config) { c.PasswordAuthDisabled = true })
+	resp := env.get(t, "/login")
+	body := bodyOf(t, resp)
+	if strings.Contains(body, `name="password"`) {
+		t.Fatal("password form must be hidden when nobody is allowlisted")
+	}
+}

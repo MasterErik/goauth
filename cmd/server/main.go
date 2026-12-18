@@ -205,6 +205,9 @@ func run() error {
 		StateCookieTTL: bcfg.StateCookieTTL,
 		TrustedProxies: cfg.TrustedProxies,
 		OAuthProviders: oauthIDs,
+
+		PasswordAuthDisabled: cfg.PasswordAuthDisabled,
+		PasswordLoginEmails:  cfg.PasswordLoginEmails,
 	})
 	if err != nil {
 		return fmt.Errorf("web server: %w", err)

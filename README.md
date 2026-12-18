@@ -246,6 +246,8 @@ Atlas применённые так миграции не знает, для к�
 | `ARGON_MEMORY_KIB` / `ARGON_ITERATIONS` / `ARGON_PARALLELISM` | нет | 19456/2/1 | параметры argon2id |
 | `PASSWORD_SEMAPHORE_CAP` | нет | `2` | предел параллельных хэширований |
 | `OAUTH_PROVIDER_IDS` | нет | пусто | список id внешних провайдеров через запятую (порядок сохраняется); префиксы id (`OAUTH_<PREFIX>_`) обязаны быть уникальными (`Google,google` — ошибка при старте) |
+| `PASSWORD_AUTH_DISABLED` | нет | `false` | `true` закрывает регистрацию, подтверждение email, сброс и смену пароля (404) и парольный вход для всех, кроме `PASSWORD_LOGIN_EMAILS`; внешние провайдеры и TOTP после них работают |
+| `PASSWORD_LOGIN_EMAILS` | нет | пусто | email через запятую, у которых при `PASSWORD_AUTH_DISABLED=true` остаётся парольный вход (админ на время миграции сайтов); пусто — форма пароля скрыта полностью |
 | `OAUTH_TRUST_EMAIL_PROVIDER_IDS` | нет | пусто | список id из `OAUTH_PROVIDER_IDS` через запятую, которым разрешена линковка по подтверждённому email (fail-fast на неизвестный id или `telegram`; для `facebook` игнорируется) |
 | `OAUTH_SUBJECT_AS_SUB_PROVIDER_IDS` | нет | пусто | список id из `OAUTH_PROVIDER_IDS` через запятую, для новых аккаунтов которых `sub` = upstream `subject` (fail-fast на неизвестный id) |
 | `OAUTH_<ID>_*` | `CLIENT_ID` — да; `AUTH_URL`/`TOKEN_URL` — для non-OIDC | см. `docs/INTEGRATION.md` | переменные провайдера `<ID>`: `KIND` (`google`/`github`/`telegram`/`oidc`/`oauth2`), `ISSUER`, `AUTH_URL`, `TOKEN_URL`, `JWKS_URL`, `USERINFO_URL`, `EMAILS_URL`, `SCOPES`, `OIDC`; для OIDC с `ISSUER` пустые `AUTH_URL`/`TOKEN_URL`/`JWKS_URL` дотягиваются через discovery; callback всегда `BASE_URL/oauth/<id>/callback` |

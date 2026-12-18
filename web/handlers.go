@@ -179,6 +179,12 @@ func (s *Server) loginSubmit(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx := r.Context()
 
+	if !s.passwordLoginAllowed(email) {
+		// Тот же ответ, что и при неверном пароле: без утечки состава allowlist.
+		s.loginFailed(w, r, requestID, email)
+		return
+	}
+
 	if requestID != "" {
 		out, err := s.cfg.cfg.Storage.PasswordLogin(ctx, requestID, email, password)
 		switch {

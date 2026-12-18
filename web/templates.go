@@ -26,6 +26,11 @@ type pageData struct {
 	Flash      string
 	FlashClass string
 
+	// PasswordOpen — регистрация/сброс/смена пароля доступны;
+	// PasswordLogin — показывать форму входа по паролю.
+	PasswordOpen  bool
+	PasswordLogin bool
+
 	// login
 	RequestID      string
 	ClientID       string
@@ -96,6 +101,8 @@ func (t *templates) render(w io.Writer, name string, data pageData) error {
 }
 
 func (s *Server) renderPage(w http.ResponseWriter, status int, name string, data pageData) {
+	data.PasswordOpen = !s.cfg.cfg.PasswordAuthDisabled
+	data.PasswordLogin = !s.cfg.cfg.PasswordAuthDisabled || len(s.cfg.cfg.PasswordLoginEmails) > 0
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.WriteHeader(status)
 	if err := s.tpl.render(w, name, data); err != nil {

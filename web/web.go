@@ -91,6 +91,16 @@ type Config struct {
 	TokenRatePerMinute int
 	TokenRateBurst     int
 
+	// PasswordAuthDisabled закрывает регистрацию, подтверждение email,
+	// сброс и смену пароля (404, формы скрыты) и вход по паролю для всех,
+	// кроме email из PasswordLoginEmails. Внешние провайдеры и TOTP-шаг
+	// после них не затрагиваются.
+	PasswordAuthDisabled bool
+	// PasswordLoginEmails — нормализованные (lower-case) email, которым
+	// остаётся вход по паролю при PasswordAuthDisabled (админ на время
+	// миграции сайтов). Пусто => парольный вход закрыт полностью.
+	PasswordLoginEmails map[string]bool
+
 	// OAuthProviders — id провайдеров для кнопок входа (ключи broker.Config.Providers).
 	OAuthProviders []string
 
@@ -280,19 +290,19 @@ func (s *Server) Mount(mux *http.ServeMux) {
 	mux.Handle("GET /login", formLimiter(sec(http.HandlerFunc(s.loginPage))))
 	mux.Handle("POST /login", loginSubmitLimiter(sec(http.HandlerFunc(s.loginSubmit))))
 	mux.Handle("POST /login/2fa", totpSubmitLimiter(sec(http.HandlerFunc(s.login2FA))))
-	mux.Handle("GET /register", formLimiter(sec(http.HandlerFunc(s.registerPage))))
-	mux.Handle("POST /register", authLimiter(sec(http.HandlerFunc(s.registerSubmit))))
-	mux.Handle("GET /confirm-email", confirmLimiter(sec(http.HandlerFunc(s.confirmEmailPage))))
-	mux.Handle("POST /confirm-email", confirmLimiter(sec(http.HandlerFunc(s.confirmEmailPage))))
-	mux.Handle("GET /password-reset", formLimiter(sec(http.HandlerFunc(s.resetRequestPage))))
-	mux.Handle("POST /password-reset", authLimiter(sec(http.HandlerFunc(s.resetRequestSubmit))))
-	mux.Handle("GET /password-reset/confirm", sec(http.HandlerFunc(s.resetConfirmPage)))
-	mux.Handle("POST /password-reset/confirm", authLimiter(sec(http.HandlerFunc(s.resetConfirmSubmit))))
+	mux.Handle("GET /register", s.passwordOnly(formLimiter(sec(http.HandlerFunc(s.registerPage)))))
+	mux.Handle("POST /register", s.passwordOnly(authLimiter(sec(http.HandlerFunc(s.registerSubmit)))))
+	mux.Handle("GET /confirm-email", s.passwordOnly(confirmLimiter(sec(http.HandlerFunc(s.confirmEmailPage)))))
+	mux.Handle("POST /confirm-email", s.passwordOnly(confirmLimiter(sec(http.HandlerFunc(s.confirmEmailPage)))))
+	mux.Handle("GET /password-reset", s.passwordOnly(formLimiter(sec(http.HandlerFunc(s.resetRequestPage)))))
+	mux.Handle("POST /password-reset", s.passwordOnly(authLimiter(sec(http.HandlerFunc(s.resetRequestSubmit)))))
+	mux.Handle("GET /password-reset/confirm", s.passwordOnly(sec(http.HandlerFunc(s.resetConfirmPage))))
+	mux.Handle("POST /password-reset/confirm", s.passwordOnly(authLimiter(sec(http.HandlerFunc(s.resetConfirmSubmit)))))
 
 	// Авторизованные (cookie-сессия).
 	mux.Handle("GET /{$}", sec(s.requireSession(s.homeRedirect)))
 	mux.Handle("GET /profile", sec(s.requireSession(s.profilePage)))
-	mux.Handle("POST /profile/change-password", profileLimiter(sec(s.requireSession(s.changePasswordSubmit))))
+	mux.Handle("POST /profile/change-password", s.passwordOnly(profileLimiter(sec(s.requireSession(s.changePasswordSubmit)))))
 	mux.Handle("GET /profile/totp/setup", profileLimiter(sec(s.requireSession(s.totpSetupPage))))
 	mux.Handle("POST /profile/totp/confirm", profileLimiter(sec(s.requireSession(s.totpConfirmSubmit))))
 	mux.Handle("POST /profile/oauth/{provider}/link", profileLimiter(sec(s.requireSession(s.profileOAuthLinkBegin))))
@@ -504,4 +514,21 @@ func (s *Server) rateLimitWith(reg *ratelimit.Registry) func(http.Handler) http.
 			next.ServeHTTP(w, r)
 		})
 	}
+}
+
+// passwordOnly оборачивает маршруты парольной модели (регистрация, сброс,
+// подтверждение email, смена пароля): при PasswordAuthDisabled — 404.
+func (s *Server) passwordOnly(h http.Handler) http.Handler {
+	if !s.cfg.cfg.PasswordAuthDisabled {
+		return h
+	}
+	return http.HandlerFunc(s.notFound)
+}
+
+// passwordLoginAllowed — разрешён ли вход по паролю для email.
+func (s *Server) passwordLoginAllowed(email string) bool {
+	if !s.cfg.cfg.PasswordAuthDisabled {
+		return true
+	}
+	return s.cfg.cfg.PasswordLoginEmails[strings.ToLower(strings.TrimSpace(email))]
 }
