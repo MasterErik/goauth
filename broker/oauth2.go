@@ -874,8 +874,9 @@ func trustedForLinking(providerID string, p OAuthProvider) bool {
 //
 //  1. привязка (provider,subject) уже есть -> тот пользователь (email не нужен);
 //  2. нет привязки, email есть и локальный пользователь существует:
-//     линковка только при local.EmailVerified && providerVerified &&
-//     trustedForLinking; иначе ErrOAuthLinkingDenied (pre-hijacking);
+//     линковка только при providerVerified && trustedForLinking (см.
+//     linkLocalAccount; локальный email_verified не требуется, но тогда
+//     пароль сбрасывается, а сессии отзываются); иначе ErrOAuthLinkingDenied;
 //  3. нет привязки и нет локального: новый аккаунт (email обязателен),
 //     email_verified локально := providerVerified && trustedForLinking.
 //
@@ -893,14 +894,7 @@ func (s *AuthService) resolveFederatedLogin(ctx context.Context, providerID stri
 	trusted := trustedForLinking(providerID, p)
 	if claims.Email != "" {
 		if local, err := s.cfg.Users.UserByEmail(ctx, claims.Email); err == nil {
-			if !local.EmailVerified || !claims.EmailVerified || !trusted {
-				return LoginResult{}, fmt.Errorf("%w: local_verified=%v provider_verified=%v trusted=%v",
-					ErrOAuthLinkingDenied, local.EmailVerified, claims.EmailVerified, trusted)
-			}
-			if err := s.cfg.Federated.LinkFederatedIdentity(ctx, local.ID, providerID, claims.Subject); err != nil {
-				return LoginResult{}, fmt.Errorf("broker: link federated identity: %w", err)
-			}
-			return s.finishLogin(ctx, authUserFromStore(local), requestID)
+			return s.linkLocalAccount(ctx, local, providerID, claims, trusted, requestID)
 		} else if !errors.Is(err, store.ErrNotFound) {
 			return LoginResult{}, fmt.Errorf("broker: lookup local user: %w", err)
 		}
@@ -931,13 +925,7 @@ func (s *AuthService) resolveFederatedLogin(ctx context.Context, providerID stri
 		if errors.Is(err, store.ErrEmailExists) {
 			// Гонка создания: перепроверяем линковку однократно.
 			if local, lerr := s.cfg.Users.UserByEmail(ctx, claims.Email); lerr == nil {
-				if !local.EmailVerified || !claims.EmailVerified || !trusted {
-					return LoginResult{}, fmt.Errorf("%w: race recheck denied", ErrOAuthLinkingDenied)
-				}
-				if lerr := s.cfg.Federated.LinkFederatedIdentity(ctx, local.ID, providerID, claims.Subject); lerr != nil {
-					return LoginResult{}, fmt.Errorf("broker: link federated identity: %w", lerr)
-				}
-				return s.finishLogin(ctx, authUserFromStore(local), requestID)
+				return s.linkLocalAccount(ctx, local, providerID, claims, trusted, requestID)
 			}
 		}
 		return LoginResult{}, fmt.Errorf("broker: create oauth user: %w", err)
@@ -954,6 +942,46 @@ func (s *AuthService) resolveFederatedLogin(ctx context.Context, providerID stri
 		user.EmailVerified = true
 	}
 	return s.finishLogin(ctx, authUserFromStore(user), requestID)
+}
+
+// linkLocalAccount привязывает внешнюю идентичность к существующему
+// локальному аккаунту с тем же email. Владение email доказывает
+// доверенный провайдер (email_verified=true). Если локальный email НЕ
+// подтверждён, аккаунт мог быть заведён злоумышленником заранее (pre-hijacking):
+// перед привязкой пароль заменяется неизвестным случайным, а сессии и
+// refresh-семьи отзываются — доступ остаётся только у владельца ящика.
+// Парольный вход упразднён, поэтому для честных пользователей это ничего не ломает.
+func (s *AuthService) linkLocalAccount(ctx context.Context, local store.User, providerID string, claims upstreamClaims, trusted bool, requestID string) (LoginResult, error) {
+	if !claims.EmailVerified || !trusted {
+		return LoginResult{}, fmt.Errorf("%w: local_verified=%v provider_verified=%v trusted=%v",
+			ErrOAuthLinkingDenied, local.EmailVerified, claims.EmailVerified, trusted)
+	}
+	if !local.EmailVerified {
+		placeholder, err := crypto.RandomToken(32)
+		if err != nil {
+			return LoginResult{}, fmt.Errorf("broker: reset unverified account password: %w", err)
+		}
+		phc, err := s.hasher.Hash(ctx, placeholder)
+		if err != nil {
+			return LoginResult{}, fmt.Errorf("broker: reset unverified account password: %w", err)
+		}
+		if err := s.cfg.Users.UpdatePasswordHash(ctx, local.ID, phc); err != nil {
+			return LoginResult{}, fmt.Errorf("broker: reset unverified account password: %w", err)
+		}
+		if err := s.revokeAll(ctx, local.ID); err != nil {
+			return LoginResult{}, err
+		}
+	}
+	if err := s.cfg.Federated.LinkFederatedIdentity(ctx, local.ID, providerID, claims.Subject); err != nil {
+		return LoginResult{}, fmt.Errorf("broker: link federated identity: %w", err)
+	}
+	if !local.EmailVerified {
+		if err := s.cfg.Users.SetEmailVerified(ctx, local.ID); err != nil {
+			return LoginResult{}, fmt.Errorf("broker: mark linked email verified: %w", err)
+		}
+		local.EmailVerified = true
+	}
+	return s.finishLogin(ctx, authUserFromStore(local), requestID)
 }
 
 // OAuthStateCookieFromRequest достаёт значение state-cookie из запроса

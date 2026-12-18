@@ -77,8 +77,9 @@ restart-семантика — `docs/SECURITY.md` §5.
 - Федеративный OAuth2/OIDC (Google / GitHub / generic OIDC / OAuth2):
   `broker.BeginOAuthFlow` (state+verifier+nonce шифруются в
   `__Host-goauth-oauth-state` cookie, не в БД) → upstream →
-  `HandleOAuthCallback` → линковка только при локально подтверждённом
-  email и доверии провайдеру.
+  `HandleOAuthCallback` → линковка при подтверждённом провайдером
+  email и доверии провайдеру (неподтверждённый локальный аккаунт: сброс
+  пароля и отзыв сессий, см. `linkLocalAccount`).
 - Telegram OIDC (`KIND=telegram`, `https://oauth.telegram.org`, `PKCE S256`,
   `RS256` из смешанного JWKS с выбором RSA-ключей, `scopes=openid,profile`):
   не создаёт аккаунты без email (`ErrOAuthEmailRequired`) и входит только
