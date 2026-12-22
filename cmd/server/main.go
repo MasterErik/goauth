@@ -111,7 +111,12 @@ func run() error {
 	// Хранилище (postgres: пользователи, сессии, токены, OIDC-runtime,
 	// федеративные идентичности — один *DB реализует все интерфейсы).
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-	db, err := postgres.Open(ctx, cfg.DatabaseURL, postgres.PoolConfig{})
+	db, err := postgres.Open(ctx, cfg.DatabaseURL, postgres.PoolConfig{
+		MaxConns:          cfg.DBMaxConns,
+		MinConns:          cfg.DBMinConns,
+		MaxConnIdleTime:   cfg.DBMaxConnIdleTime,
+		HealthCheckPeriod: cfg.DBHealthCheckPeriod,
+	})
 	cancel()
 	if err != nil {
 		return fmt.Errorf("postgres: %w", err)
@@ -205,6 +210,7 @@ func run() error {
 		StateCookieTTL: bcfg.StateCookieTTL,
 		TrustedProxies: cfg.TrustedProxies,
 		OAuthProviders: oauthIDs,
+		HealthCheck:    db.Ping,
 	})
 	if err != nil {
 		return fmt.Errorf("web server: %w", err)

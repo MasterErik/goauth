@@ -10,6 +10,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -37,15 +38,17 @@ const (
 // captureMailer перехватывает письма: токены подтверждения/сброса достаём
 // из actionURL («register/reset via captured mail»).
 type captureMailer struct {
-	mu         sync.Mutex
-	confirmURL string
-	resetURL   string
+	mu           sync.Mutex
+	confirmURL   string
+	confirmCalls int
+	resetURL     string
 }
 
 func (m *captureMailer) SendEmailConfirmation(_ context.Context, _, actionURL string) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.confirmURL = actionURL
+	m.confirmCalls++
 	return nil
 }
 
@@ -56,9 +59,25 @@ func (m *captureMailer) SendPasswordReset(_ context.Context, _, actionURL string
 	return nil
 }
 
-func (m *captureMailer) tokenFrom(rawURL string) string {
+func (m *captureMailer) getConfirmURL() string {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	return m.confirmURL
+}
+
+func (m *captureMailer) confirmCount() int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.confirmCalls
+}
+
+func (m *captureMailer) getResetURL() string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.resetURL
+}
+
+func (m *captureMailer) tokenFrom(rawURL string) string {
 	u, err := url.Parse(rawURL)
 	if err != nil {
 		return ""
@@ -292,9 +311,9 @@ func (e *webEnv) registerAndConfirm(t *testing.T) {
 		"email": {wEmail}, "password": {wPassword}, "password2": {wPassword},
 	})
 	mustStatus(t, resp, http.StatusOK, "register")
-	token := e.mailer.tokenFrom(e.mailer.confirmURL)
+	token := e.mailer.tokenFrom(e.mailer.getConfirmURL())
 	if token == "" {
-		t.Fatalf("no confirm token in captured mail (url %q)", e.mailer.confirmURL)
+		t.Fatalf("no confirm token in captured mail (url %q)", e.mailer.getConfirmURL())
 	}
 	resp = e.get(t, "/confirm-email?token="+url.QueryEscape(token))
 	mustStatus(t, resp, http.StatusOK, "confirm")
@@ -351,17 +370,23 @@ func TestPasswordResetFlowViaCapturedMail(t *testing.T) {
 	resp := env.postForm(t, "/password-reset", url.Values{"email": {wEmail}})
 	bodyOf(t, resp)
 	mustStatus(t, resp, http.StatusOK, "reset request")
-	token := env.mailer.tokenFrom(env.mailer.resetURL)
+	rawResetURL := env.mailer.getResetURL()
+	resetU, err := url.Parse(rawResetURL)
+	if err != nil {
+		t.Fatalf("parse captured reset URL %q: %v", rawResetURL, err)
+	}
+	token := resetU.Query().Get("token")
 	if token == "" {
-		t.Fatalf("no reset token in captured mail (url %q)", env.mailer.resetURL)
+		t.Fatalf("no reset token in captured mail (url %q)", rawResetURL)
 	}
 
-	resp = env.get(t, "/password-reset/confirm?token="+url.QueryEscape(token))
+	// Переходим по фактическому пути + query из письма (ловит рассинхрон маршрутов broker/web).
+	resp = env.get(t, resetU.RequestURI())
 	bodyOf(t, resp)
-	mustStatus(t, resp, http.StatusOK, "reset confirm page")
+	mustStatus(t, resp, http.StatusOK, "reset confirm page via captured url")
 
 	newPass := "a new strong password 7"
-	resp = env.postForm(t, "/password-reset/confirm", url.Values{
+	resp = env.postForm(t, resetU.Path, url.Values{
 		"token": {token}, "password": {newPass}, "password2": {newPass},
 	})
 	bodyOf(t, resp)
@@ -643,6 +668,9 @@ func TestTOTPSetupNoStore(t *testing.T) {
 	}
 	if !strings.Contains(body, "otpauth://") {
 		t.Fatalf("totp setup fallback: no otpauth URI in page")
+	}
+	if strings.Contains(body, "отчёт этапа") {
+		t.Fatalf("totp setup contains internal report reference")
 	}
 }
 
@@ -2855,4 +2883,271 @@ func TestOAuthEmailRequiredFlashByProvider(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestAuthorizeRateLimitPerIP(t *testing.T) {
+	t.Run("default burst 30 enforces 429 on 31st and isolates login bucket", func(t *testing.T) {
+		env := newWebEnv(t)
+		for i := 0; i < defaultAuthorizeRateBurst; i++ {
+			_, resp := authorizeStartRequest(t, env, nil)
+			_ = bodyOf(t, resp)
+			if resp.StatusCode == http.StatusTooManyRequests {
+				t.Fatalf("/authorize #%d hit 429 too early", i+1)
+			}
+		}
+		_, resp := authorizeStartRequest(t, env, nil)
+		_ = bodyOf(t, resp)
+		if resp.StatusCode != http.StatusTooManyRequests {
+			t.Fatalf("/authorize #%d status = %d, want 429", defaultAuthorizeRateBurst+1, resp.StatusCode)
+		}
+		if ra := resp.Header.Get("Retry-After"); ra != "60" {
+			t.Fatalf("Retry-After = %q, want 60", ra)
+		}
+
+		// Отдельный реестр perAuthorizeIP не истощает POST /login.
+		rLogin := env.postForm(t, "/login", url.Values{"email": {wEmail}, "password": {"wrong-pass"}})
+		_ = bodyOf(t, rLogin)
+		if rLogin.StatusCode == http.StatusTooManyRequests {
+			t.Fatalf("POST /login affected by /authorize limiter")
+		}
+	})
+
+	t.Run("custom AuthorizeRatePerMinute and AuthorizeRateBurst", func(t *testing.T) {
+		env := newWebEnvWebOpt(t, nil, func(cfg *Config) {
+			cfg.AuthorizeRatePerMinute = 2
+			cfg.AuthorizeRateBurst = 2
+		})
+		for i := 0; i < 2; i++ {
+			_, resp := authorizeStartRequest(t, env, nil)
+			_ = bodyOf(t, resp)
+			if resp.StatusCode == http.StatusTooManyRequests {
+				t.Fatalf("custom /authorize #%d hit 429 too early", i+1)
+			}
+		}
+		_, resp := authorizeStartRequest(t, env, nil)
+		_ = bodyOf(t, resp)
+		if resp.StatusCode != http.StatusTooManyRequests {
+			t.Fatalf("custom /authorize #3 status = %d, want 429", resp.StatusCode)
+		}
+	})
+}
+
+func TestRegisterAntiEnumerationAndResendConfirmation(t *testing.T) {
+	t.Run("duplicate register returns identical 200 OK without sending second mail", func(t *testing.T) {
+		env := newWebEnv(t)
+
+		r1 := env.postForm(t, "/register", url.Values{
+			"email": {wEmail}, "password": {wPassword}, "password2": {wPassword},
+		})
+		body1 := bodyOf(t, r1)
+		mustStatus(t, r1, http.StatusOK, "first register")
+		if env.mailer.confirmCount() != 1 {
+			t.Fatalf("confirm mail count after 1st register = %d, want 1", env.mailer.confirmCount())
+		}
+
+		r2 := env.postForm(t, "/register", url.Values{
+			"email": {wEmail}, "password": {"another strong password 99"}, "password2": {"another strong password 99"},
+		})
+		body2 := bodyOf(t, r2)
+		mustStatus(t, r2, http.StatusOK, "duplicate register")
+		if body2 != body1 {
+			t.Fatalf("duplicate register response differs from fresh register:\nfirst:\n%s\nduplicate:\n%s", body1, body2)
+		}
+		if env.mailer.confirmCount() != 1 {
+			t.Fatalf("duplicate register must not send confirmation mail: count = %d", env.mailer.confirmCount())
+		}
+
+		// Невалидный email и короткий пароль (<8) по-прежнему дают 400 Bad Request.
+		rBadEmail := env.postForm(t, "/register", url.Values{
+			"email": {"not-an-email"}, "password": {wPassword}, "password2": {wPassword},
+		})
+		_ = bodyOf(t, rBadEmail)
+		mustStatus(t, rBadEmail, http.StatusBadRequest, "invalid email register")
+
+		rShortPass := env.postForm(t, "/register", url.Values{
+			"email": {"other@example.com"}, "password": {"short77"}, "password2": {"short77"},
+		})
+		_ = bodyOf(t, rShortPass)
+		mustStatus(t, rShortPass, http.StatusBadRequest, "short password register")
+	})
+
+	t.Run("resend confirmation page and anti-enumeration POST", func(t *testing.T) {
+		env := newWebEnv(t)
+
+		rPage := env.get(t, "/resend-confirmation")
+		pageBody := bodyOf(t, rPage)
+		mustStatus(t, rPage, http.StatusOK, "GET /resend-confirmation")
+		if !strings.Contains(pageBody, `action="/resend-confirmation"`) {
+			t.Fatalf("resend confirmation page missing form action")
+		}
+
+		// Регистрируем неподтверждённого пользователя.
+		rReg := env.postForm(t, "/register", url.Values{
+			"email": {wEmail}, "password": {wPassword}, "password2": {wPassword},
+		})
+		_ = bodyOf(t, rReg)
+		mustStatus(t, rReg, http.StatusOK, "register unverified")
+		if env.mailer.confirmCount() != 1 {
+			t.Fatalf("confirmCount = %d, want 1", env.mailer.confirmCount())
+		}
+
+		// Повторная отправка для неподтверждённого — 200 OK и новое письмо.
+		rResend1 := env.postForm(t, "/resend-confirmation", url.Values{"email": {wEmail}})
+		bodyUnverified := bodyOf(t, rResend1)
+		mustStatus(t, rResend1, http.StatusOK, "resend unverified")
+		if env.mailer.confirmCount() != 2 {
+			t.Fatalf("confirmCount after resend = %d, want 2", env.mailer.confirmCount())
+		}
+
+		// Подтверждаем по свежему токену.
+		confirmU, err := url.Parse(env.mailer.getConfirmURL())
+		if err != nil {
+			t.Fatalf("parse confirm url: %v", err)
+		}
+		rConfirm := env.get(t, confirmU.RequestURI())
+		_ = bodyOf(t, rConfirm)
+		mustStatus(t, rConfirm, http.StatusOK, "confirm email via resent link")
+		if !env.userByEmail(t).EmailVerified {
+			t.Fatal("user email not verified after resent confirmation")
+		}
+
+		// Для уже подтверждённого и несуществующего — идентичный 200 OK, писем нет.
+		rResendVerified := env.postForm(t, "/resend-confirmation", url.Values{"email": {wEmail}})
+		bodyVerified := bodyOf(t, rResendVerified)
+		mustStatus(t, rResendVerified, http.StatusOK, "resend verified")
+
+		rResendUnknown := env.postForm(t, "/resend-confirmation", url.Values{"email": {"nobody@example.com"}})
+		bodyUnknown := bodyOf(t, rResendUnknown)
+		mustStatus(t, rResendUnknown, http.StatusOK, "resend unknown")
+
+		if bodyVerified != bodyUnverified || bodyUnknown != bodyUnverified {
+			t.Fatalf("resend responses differ across account states")
+		}
+		if env.mailer.confirmCount() != 2 {
+			t.Fatalf("resend for verified/unknown sent extra mail: count = %d", env.mailer.confirmCount())
+		}
+	})
+}
+
+func TestPasswordSpacesPreserved(t *testing.T) {
+	t.Run("register and login preserve leading and trailing spaces", func(t *testing.T) {
+		env := newWebEnv(t)
+		spacedPass := "  pass with spaces  "
+		rReg := env.postForm(t, "/register", url.Values{
+			"email": {wEmail}, "password": {spacedPass}, "password2": {spacedPass},
+		})
+		_ = bodyOf(t, rReg)
+		mustStatus(t, rReg, http.StatusOK, "register spaced password")
+
+		confirmU, err := url.Parse(env.mailer.getConfirmURL())
+		if err != nil {
+			t.Fatalf("parse confirm url: %v", err)
+		}
+		rConf := env.get(t, confirmU.RequestURI())
+		_ = bodyOf(t, rConf)
+		mustStatus(t, rConf, http.StatusOK, "confirm")
+
+		// Обрезанный пароль не подходит.
+		rTrim := env.postForm(t, "/login", url.Values{"email": {wEmail}, "password": {strings.TrimSpace(spacedPass)}})
+		_ = bodyOf(t, rTrim)
+		mustStatus(t, rTrim, http.StatusUnauthorized, "login trimmed password")
+
+		// Полный пароль с крайними пробелами подходит.
+		rExact := env.postForm(t, "/login", url.Values{"email": {wEmail}, "password": {spacedPass}})
+		_ = bodyOf(t, rExact)
+		mustStatus(t, rExact, http.StatusSeeOther, "login spaced password")
+	})
+
+	t.Run("change password preserves leading and trailing spaces", func(t *testing.T) {
+		env := newWebEnv(t)
+		env.registerAndConfirm(t)
+		env.loginDirect(t)
+
+		newSpaced := " new spaced pass "
+		rChg := env.postForm(t, "/profile/change-password", url.Values{
+			"current": {wPassword}, "new": {newSpaced},
+		})
+		_ = bodyOf(t, rChg)
+		mustStatus(t, rChg, http.StatusOK, "change to spaced password")
+
+		rTrim := env.postForm(t, "/login", url.Values{"email": {wEmail}, "password": {strings.TrimSpace(newSpaced)}})
+		_ = bodyOf(t, rTrim)
+		mustStatus(t, rTrim, http.StatusUnauthorized, "login trimmed after change")
+
+		rExact := env.postForm(t, "/login", url.Values{"email": {wEmail}, "password": {newSpaced}})
+		_ = bodyOf(t, rExact)
+		mustStatus(t, rExact, http.StatusSeeOther, "login exact after change")
+	})
+
+	t.Run("password reset confirm preserves leading and trailing spaces", func(t *testing.T) {
+		env := newWebEnv(t)
+		env.registerAndConfirm(t)
+
+		rReq := env.postForm(t, "/password-reset", url.Values{"email": {wEmail}})
+		_ = bodyOf(t, rReq)
+		mustStatus(t, rReq, http.StatusOK, "reset request")
+
+		resetU, err := url.Parse(env.mailer.getResetURL())
+		if err != nil {
+			t.Fatalf("parse reset url: %v", err)
+		}
+		resetSpaced := " reset spaced pw "
+		rSub := env.postForm(t, resetU.Path, url.Values{
+			"token":     {resetU.Query().Get("token")},
+			"password":  {resetSpaced},
+			"password2": {resetSpaced},
+		})
+		_ = bodyOf(t, rSub)
+		mustStatus(t, rSub, http.StatusOK, "reset submit spaced")
+
+		rTrim := env.postForm(t, "/login", url.Values{"email": {wEmail}, "password": {strings.TrimSpace(resetSpaced)}})
+		_ = bodyOf(t, rTrim)
+		mustStatus(t, rTrim, http.StatusUnauthorized, "login trimmed after reset")
+
+		rExact := env.postForm(t, "/login", url.Values{"email": {wEmail}, "password": {resetSpaced}})
+		_ = bodyOf(t, rExact)
+		mustStatus(t, rExact, http.StatusSeeOther, "login exact after reset")
+	})
+}
+
+func TestHealthzWithHealthCheck(t *testing.T) {
+	t.Run("ok when HealthCheck succeeds with 2s deadline", func(t *testing.T) {
+		var sawDeadline bool
+		var remaining time.Duration
+		env := newWebEnvWebOpt(t, nil, func(cfg *Config) {
+			cfg.HealthCheck = func(ctx context.Context) error {
+				if dl, ok := ctx.Deadline(); ok {
+					sawDeadline = true
+					remaining = time.Until(dl)
+				}
+				return nil
+			}
+		})
+		resp := env.get(t, "/healthz")
+		body := bodyOf(t, resp)
+		mustStatus(t, resp, http.StatusOK, "healthz ok")
+		if body != "ok" {
+			t.Fatalf("healthz body = %q, want ok", body)
+		}
+		if !sawDeadline || remaining <= 0 || remaining > 2500*time.Millisecond {
+			t.Fatalf("healthz deadline: saw=%v remaining=%s", sawDeadline, remaining)
+		}
+	})
+
+	t.Run("503 unavailable when HealthCheck fails without leaking internal error", func(t *testing.T) {
+		env := newWebEnvWebOpt(t, nil, func(cfg *Config) {
+			cfg.HealthCheck = func(context.Context) error {
+				return errors.New("pg: secret db detail")
+			}
+		})
+		resp := env.get(t, "/healthz")
+		body := bodyOf(t, resp)
+		mustStatus(t, resp, http.StatusServiceUnavailable, "healthz failed")
+		if body != "unavailable" {
+			t.Fatalf("healthz body = %q, want unavailable", body)
+		}
+		if strings.Contains(body, "secret") {
+			t.Fatalf("healthz leaked internal error: %q", body)
+		}
+	})
 }

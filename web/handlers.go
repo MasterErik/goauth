@@ -35,6 +35,16 @@ func formString(r *http.Request, name string, maxLen int) string {
 	return v
 }
 
+// formPassword извлекает поле пароля без обрезки пробелов (пробелы могут
+// быть частью пароля/парольной фразы).
+func formPassword(r *http.Request, name string, maxLen int) string {
+	v := r.PostFormValue(name)
+	if len(v) > maxLen {
+		return v[:maxLen]
+	}
+	return v
+}
+
 // isMaxBytesError — тело превысило лимит MaxBytesReader.
 func isMaxBytesError(err error) bool {
 	var maxErr *http.MaxBytesError
@@ -163,7 +173,7 @@ func (s *Server) loginSubmit(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	email := formString(r, "email", 254)
-	password := formString(r, "password", 1024)
+	password := formPassword(r, "password", 1024)
 	requestID := formString(r, "request_id", 256)
 
 	if !s.allowIdentity(email) {
@@ -406,8 +416,8 @@ func (s *Server) registerSubmit(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	email := formString(r, "email", 254)
-	password := formString(r, "password", 1024)
-	password2 := formString(r, "password2", 1024)
+	password := formPassword(r, "password", 1024)
+	password2 := formPassword(r, "password2", 1024)
 	if !s.allowIdentity(email) {
 		retryAfter(w)
 		return
@@ -419,17 +429,45 @@ func (s *Server) registerSubmit(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := s.cfg.cfg.Broker.Register(r.Context(), email, password); err != nil {
-		// Generic (stage-4 verifier: наружу generic-текст для дубля email):
-		// не раскрываем существование аккаунта.
-		slog.Warn("register failed")
-		s.renderPage(w, http.StatusBadRequest, "register.html", pageData{
-			Title: "Регистрация", Flash: "Регистрация не удалась: проверьте email и пароль.", FlashClass: "error",
-		})
-		return
+		if !errors.Is(err, broker.ErrEmailExists) {
+			slog.Warn("register failed")
+			s.renderPage(w, http.StatusBadRequest, "register.html", pageData{
+				Title: "Регистрация", Flash: "Регистрация не удалась: проверьте email и пароль.", FlashClass: "error",
+			})
+			return
+		}
+		// Anti-enumeration: дубль email отвечает точно тем же 200 OK,
+		// что и успешная регистрация (без раскрытия существования аккаунта).
+		slog.Warn("register: duplicate email")
 	}
 	s.renderPage(w, http.StatusOK, "message.html", pageData{
 		Title: "Проверьте почту",
 		Text:  "Если адрес корректен, письмо с подтверждением отправлено. Подтвердите email и войдите.",
+		Next:  "/login",
+	})
+}
+
+func (s *Server) resendConfirmationPage(w http.ResponseWriter, r *http.Request) {
+	s.renderPage(w, http.StatusOK, "resend_confirmation.html", pageData{Title: "Подтверждение email"})
+}
+
+func (s *Server) resendConfirmationSubmit(w http.ResponseWriter, r *http.Request) {
+	if !parsePost(w, r) {
+		return
+	}
+	email := formString(r, "email", 254)
+	if !s.allowIdentity(email) {
+		retryAfter(w)
+		return
+	}
+	if resender, ok := s.cfg.cfg.Broker.(EmailConfirmationResender); ok {
+		if err := resender.ResendEmailConfirmation(r.Context(), email); err != nil {
+			slog.Error("resend email confirmation failed", "err", err)
+		}
+	}
+	s.renderPage(w, http.StatusOK, "message.html", pageData{
+		Title: "Проверьте почту",
+		Text:  "Если адрес корректен и ещё не подтверждён, письмо с подтверждением отправлено.",
 		Next:  "/login",
 	})
 }
@@ -503,8 +541,8 @@ func (s *Server) resetConfirmSubmit(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	token := formString(r, "token", maxTokenLen)
-	password := formString(r, "password", 1024)
-	password2 := formString(r, "password2", 1024)
+	password := formPassword(r, "password", 1024)
+	password2 := formPassword(r, "password2", 1024)
 	if password == "" || password != password2 {
 		s.renderPage(w, http.StatusBadRequest, "reset_confirm.html", pageData{
 			Title: "Новый пароль", Token: token, Flash: "Пароли не совпадают.", FlashClass: "error",
@@ -584,8 +622,8 @@ func (s *Server) changePasswordSubmit(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	sc := sessionOf(r)
-	current := formString(r, "current", 1024)
-	newPassword := formString(r, "new", 1024)
+	current := formPassword(r, "current", 1024)
+	newPassword := formPassword(r, "new", 1024)
 	res, err := s.cfg.cfg.Broker.ChangePassword(r.Context(), sc.Session.Sub, current, newPassword)
 	if err != nil {
 		slog.Warn("change password failed")

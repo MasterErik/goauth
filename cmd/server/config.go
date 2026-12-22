@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"math"
 	"net"
 	"net/mail"
 	"net/url"
@@ -20,10 +21,14 @@ import (
 
 // Config — окружение сервера после валидации.
 type Config struct {
-	DatabaseURL string
-	Issuer      string
-	BaseURL     string
-	HTTPAddr    string
+	DatabaseURL         string
+	DBMaxConns          int32
+	DBMinConns          int32
+	DBMaxConnIdleTime   time.Duration
+	DBHealthCheckPeriod time.Duration
+	Issuer              string
+	BaseURL             string
+	HTTPAddr            string
 
 	MasterKey          []byte
 	MasterKeyID        string
@@ -86,14 +91,18 @@ type OAuthProviderConfig struct {
 // Дефолты (prelude): access 15м, refresh 30д, grace 10с, сессия
 // absolute 24ч / idle 12ч.
 const (
-	defaultAccessTTL          = 15 * time.Minute
-	defaultRefreshTTL         = 30 * 24 * time.Hour
-	defaultRefreshGrace       = 10 * time.Second
-	defaultSessionAbsoluteTTL = 24 * time.Hour
-	defaultSessionIdleTTL     = 12 * time.Hour
-	defaultUpstreamTimeout    = 10 * time.Second
-	defaultSemaphoreCap       = 2
-	defaultSMTPPort           = 587
+	defaultAccessTTL           = 15 * time.Minute
+	defaultRefreshTTL          = 30 * 24 * time.Hour
+	defaultRefreshGrace        = 10 * time.Second
+	defaultSessionAbsoluteTTL  = 24 * time.Hour
+	defaultSessionIdleTTL      = 12 * time.Hour
+	defaultUpstreamTimeout     = 10 * time.Second
+	defaultSemaphoreCap        = 2
+	defaultSMTPPort            = 587
+	defaultDBMaxConns          = 3
+	defaultDBMinConns          = 0
+	defaultDBMaxConnIdleTime   = time.Minute
+	defaultDBHealthCheckPeriod = 5 * time.Minute
 )
 
 // errConfig — конвейер ошибок конфигурации (все ошибки собираются
@@ -119,6 +128,22 @@ func loadConfig(getenv func(string) string) (Config, error) {
 		ec.addf("DATABASE_URL is required")
 	} else if _, err := url.Parse(cfg.DatabaseURL); err != nil {
 		ec.addf("DATABASE_URL: %w", err)
+	}
+
+	cfg.DBMaxConns = defaultDBMaxConns
+	cfg.DBMinConns = defaultDBMinConns
+	intRangeEnv(ec, getenv, "DB_MAX_CONNS", 1, math.MaxInt32, func(v int) { cfg.DBMaxConns = int32(v) })
+	intRangeEnv(ec, getenv, "DB_MIN_CONNS", 0, math.MaxInt32, func(v int) { cfg.DBMinConns = int32(v) })
+	if cfg.DBMinConns > cfg.DBMaxConns {
+		ec.addf("DB_MIN_CONNS (%d) must not exceed DB_MAX_CONNS (%d)", cfg.DBMinConns, cfg.DBMaxConns)
+	}
+	cfg.DBMaxConnIdleTime = durationEnv(ec, getenv, "DB_MAX_CONN_IDLE_TIME", defaultDBMaxConnIdleTime)
+	if cfg.DBMaxConnIdleTime <= 0 {
+		ec.addf("DB_MAX_CONN_IDLE_TIME must be positive (got %s)", cfg.DBMaxConnIdleTime)
+	}
+	cfg.DBHealthCheckPeriod = durationEnv(ec, getenv, "DB_HEALTH_CHECK_PERIOD", defaultDBHealthCheckPeriod)
+	if cfg.DBHealthCheckPeriod <= 0 {
+		ec.addf("DB_HEALTH_CHECK_PERIOD must be positive (got %s)", cfg.DBHealthCheckPeriod)
 	}
 
 	cfg.Issuer = strings.TrimSpace(getenv("ISSUER"))

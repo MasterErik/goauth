@@ -38,7 +38,12 @@ func (f *fakeTotpStore) RegisterTOTPFailure(_ context.Context, _ int64, maxAttem
 	if f.locked != nil && f.locked.After(now) {
 		return true, nil
 	}
-	f.failures++
+	if f.locked != nil {
+		f.failures = 1
+		f.locked = nil
+	} else {
+		f.failures++
+	}
 	if f.failures >= maxAttempts {
 		u := now.Add(lockout)
 		f.locked = &u
@@ -228,12 +233,46 @@ func TestFailureNextPure(t *testing.T) {
 	if !locked2 || s2.FailedAttempts != 5 {
 		t.Fatalf("under lockout: %+v %v", s2, locked2)
 	}
-	// После истечения lockout снова растёт (и снова лочится на 5-й след.).
+	// После истечения lockout (включая точную границу LockedUntil == now):
+	// счётчик сбрасывается в 1, LockedUntil в nil, начинается новый цикл.
+	if s.Locked(testNow.Add(15 * time.Minute)) {
+		t.Fatal("lockout must expire at exact boundary")
+	}
 	if s.Locked(testNow.Add(16 * time.Minute)) {
 		t.Fatal("lockout must expire")
 	}
 	if !s.Locked(testNow) || !s.Locked(testNow.Add(14*time.Minute)) {
 		t.Fatal("lockout must be active")
+	}
+	afterExpiry := testNow.Add(15 * time.Minute)
+	s3, locked3 := FailureNext(s, afterExpiry, p)
+	if locked3 || s3.FailedAttempts != 1 || s3.LockedUntil != nil {
+		t.Fatalf("first failure after lockout expiry: %+v locked=%v, want attempts=1 lockedUntil=nil locked=false", s3, locked3)
+	}
+	// Следующие 3 неудачи доводят до 4 без блокировки, 5-я снова блокирует.
+	cur := s3
+	for i := 2; i <= 4; i++ {
+		var l bool
+		cur, l = FailureNext(cur, afterExpiry, p)
+		if l || cur.FailedAttempts != i || cur.LockedUntil != nil {
+			t.Fatalf("second cycle i=%d: %+v locked=%v", i, cur, l)
+		}
+	}
+	cur, lockedFinal := FailureNext(cur, afterExpiry, p)
+	if !lockedFinal || cur.FailedAttempts != 5 || cur.LockedUntil == nil || !cur.LockedUntil.Equal(afterExpiry.Add(15*time.Minute)) {
+		t.Fatalf("second cycle 5th failure: %+v locked=%v", cur, lockedFinal)
+	}
+
+	// Граничный случай MaxFailedAttempts <= 1: после истечения сразу новая блокировка.
+	p1 := Policy{MaxFailedAttempts: 1, Lockout: 5 * time.Minute}
+	one, l1 := FailureNext(State{}, testNow, p1)
+	if !l1 || one.FailedAttempts != 1 || one.LockedUntil == nil {
+		t.Fatalf("maxAttempts=1 initial: %+v locked=%v", one, l1)
+	}
+	t2 := testNow.Add(5 * time.Minute)
+	oneAfter, l2 := FailureNext(one, t2, p1)
+	if !l2 || oneAfter.FailedAttempts != 1 || oneAfter.LockedUntil == nil || !oneAfter.LockedUntil.Equal(t2.Add(5*time.Minute)) {
+		t.Fatalf("maxAttempts=1 after expiry: %+v locked=%v", oneAfter, l2)
 	}
 }
 

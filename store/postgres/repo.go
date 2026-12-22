@@ -68,11 +68,15 @@ func (db *DB) CreateUser(ctx context.Context, u store.NewUser) (store.User, erro
 			return store.User{}, err
 		}
 	}
+	var passwordHash *string
+	if u.PasswordHash != "" {
+		passwordHash = &u.PasswordHash
+	}
 	param := struct {
 		Sub             string
 		EmailNormalized *string
 		PasswordHash    *string
-	}{Sub: sub, EmailNormalized: &u.EmailNormalized, PasswordHash: &u.PasswordHash}
+	}{Sub: sub, EmailNormalized: &u.EmailNormalized, PasswordHash: passwordHash}
 	user, err := query[store.User](ctx, db.engine, stCreateUser, param)
 	if err != nil {
 		return store.User{}, fmt.Errorf("postgres: create user: %w", err)

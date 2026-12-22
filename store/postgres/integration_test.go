@@ -179,6 +179,15 @@ func TestUserCRUDAndSoftDelete(t *testing.T) {
 	if reborn.ID == u.ID {
 		t.Error("reborn user must be a new row")
 	}
+
+	// Создание пользователя без пароля (OAuth): в БД сохраняется NULL, не "".
+	oauthUser, err := testDB.CreateUser(ctx, store.NewUser{EmailNormalized: uniqueEmail("oauth-null-pw")})
+	if err != nil {
+		t.Fatalf("create oauth user without password: %v", err)
+	}
+	if oauthUser.PasswordHash != nil {
+		t.Errorf("oauth user password_hash = %q, want nil", *oauthUser.PasswordHash)
+	}
 }
 
 // --- Сессии ------------------------------------------------------------------
@@ -601,6 +610,30 @@ func TestTOTPState(t *testing.T) {
 	}
 	if locked {
 		t.Error("must be unlocked after ClearTOTPFailures")
+	}
+
+	// Истёкшая блокировка сбрасывает счётчик в новый цикл (1, locked_until=NULL).
+	if _, err := testDB.pool.Exec(ctx,
+		`UPDATE auth.users SET totp_failed_attempts = 3, totp_locked_until = now() - interval '1 second' WHERE id = $1`,
+		u.ID); err != nil {
+		t.Fatalf("expire totp lock: %v", err)
+	}
+	locked, err = testDB.RegisterTOTPFailure(ctx, u.ID, 3, time.Minute)
+	if err != nil {
+		t.Fatalf("failure after expired lock: %v", err)
+	}
+	if locked {
+		t.Error("must not relock immediately on 1st failure after expired lockout")
+	}
+	afterExp, err := testDB.UserByID(ctx, u.ID)
+	if err != nil {
+		t.Fatalf("reload after expired lock: %v", err)
+	}
+	if afterExp.TotpFailedAttempts != 1 || afterExp.TotpLockedUntil != nil {
+		t.Errorf("after expired lock: attempts=%d locked_until=%v, want 1 and nil", afterExp.TotpFailedAttempts, afterExp.TotpLockedUntil)
+	}
+	if err := testDB.ClearTOTPFailures(ctx, u.ID); err != nil {
+		t.Fatalf("clear after expired lock check: %v", err)
 	}
 
 	// Anti-replay по timestep.
@@ -1137,6 +1170,21 @@ func TestSessionTouchAndRevoke(t *testing.T) {
 	// идемпотентно.
 	if err := testDB.RevokeSessionByTokenHash(ctx, store.HashToken(token)); err != nil {
 		t.Fatalf("revoke twice: %v", err)
+	}
+
+	// Отзыв сессии с auth_time в будущем (clock skew / мгновенный отзыв) не нарушает CHECK.
+	skewTok := "sess-skew-" + uniqueEmail("t")
+	if _, err := testDB.CreateSession(ctx, store.NewSession{
+		TokenHash: store.HashToken(skewTok), Sub: u.Sub,
+		AuthTime: time.Now().Add(time.Minute), ExpiresAt: time.Now().Add(time.Hour),
+	}); err != nil {
+		t.Fatalf("create skew session: %v", err)
+	}
+	if err := testDB.RevokeSessionByTokenHash(ctx, store.HashToken(skewTok)); err != nil {
+		t.Fatalf("revoke skew session: %v", err)
+	}
+	if _, err := testDB.SessionByTokenHash(ctx, store.HashToken(skewTok)); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("skew session after revoke: %v (want ErrNotFound)", err)
 	}
 }
 

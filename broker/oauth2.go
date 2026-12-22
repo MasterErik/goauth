@@ -911,18 +911,11 @@ func (s *AuthService) resolveFederatedLogin(ctx context.Context, providerID stri
 	if claims.Email == "" {
 		return LoginResult{}, ErrOAuthEmailRequired
 	}
-	// Placeholder-пароль: случайный секрет, хэшируется и выбрасывается —
-	// парольный логин для OAuth-созданного аккаунта недоступен, пока
+	// Пароль не задаём (PasswordHash == "" сохраняется как NULL в БД):
+	// лишний Argon2id не выполняется, а парольный логин для OAuth-созданного
+	// аккаунта недоступен (VerifyPassword делает dummy-verify), пока
 	// пользователь не задаст пароль через reset (подтверждает ящик).
-	placeholder, err := crypto.RandomToken(32)
-	if err != nil {
-		return LoginResult{}, fmt.Errorf("broker: oauth placeholder password: %w", err)
-	}
-	phc, err := s.hasher.Hash(ctx, placeholder)
-	if err != nil {
-		return LoginResult{}, fmt.Errorf("broker: oauth placeholder password: %w", err)
-	}
-	newUser := store.NewUser{EmailNormalized: claims.Email, PasswordHash: phc}
+	newUser := store.NewUser{EmailNormalized: claims.Email}
 	if p.SubjectAsLocalSub {
 		newUser.Sub = claims.Subject
 	}

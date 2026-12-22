@@ -5,8 +5,6 @@ package postgres
 
 import (
 	"context"
-	"database/sql"
-	"errors"
 	"fmt"
 	"time"
 
@@ -156,15 +154,13 @@ func (db *DB) TouchSessionLastSeen(ctx context.Context, tokenHash []byte, now ti
 	return nil
 }
 
-// RevokeSessionByTokenHash гасит одну сессию (idle-истёкшая или logout).
+// RevokeSessionByTokenHash удаляет одну сессию (idle-истёкшая или logout).
+// Идемпотентно: отсутствие строки не считается ошибкой.
 func (db *DB) RevokeSessionByTokenHash(ctx context.Context, tokenHash []byte) error {
 	param := struct{ Hash []byte }{tokenHash}
 	ctx, cancel := withTimeout(ctx)
 	defer cancel()
 	if _, err := juice.ExecContext(ctx, db.engine, stSessionRevokeByHash, param); err != nil {
-		if errors.Is(err, sql.ErrNoRows) {
-			return nil // идемпотентно
-		}
 		return fmt.Errorf("postgres: revoke session: %w", mapErr(err))
 	}
 	return nil

@@ -316,7 +316,7 @@ func TestSMTPMailerSTARTTLSAndSMTPS(t *testing.T) {
 			actionURL := "https://auth.example.com/confirm-email?token=secret-tok-123"
 			secretToken := "secret-tok-123"
 			if tc.reset {
-				actionURL = "https://auth.example.com/reset-password?token=secret-rst-456"
+				actionURL = "https://auth.example.com/password-reset/confirm?token=secret-rst-456"
 				secretToken = "secret-rst-456"
 				err = m.SendPasswordReset(context.Background(), "user@example.com", actionURL)
 			} else {
@@ -390,7 +390,7 @@ func TestSMTPMailerUniqueMessageIDAndEntropyError(t *testing.T) {
 		if err := m.SendEmailConfirmation(context.Background(), "user@example.com", "https://auth.example.com/confirm-email?token="+tok1); err != nil {
 			t.Fatalf("send 1: %v", err)
 		}
-		if err := m.SendPasswordReset(context.Background(), "user@example.com", "https://auth.example.com/reset-password?token="+tok2); err != nil {
+		if err := m.SendPasswordReset(context.Background(), "user@example.com", "https://auth.example.com/password-reset/confirm?token="+tok2); err != nil {
 			t.Fatalf("send 2: %v", err)
 		}
 
@@ -524,7 +524,7 @@ func TestSMTPMailerContextTimeoutAndErrors(t *testing.T) {
 		defer cancel()
 
 		start := time.Now()
-		err = m.SendPasswordReset(ctx, "user@example.com", "https://auth.example.com/reset-password?token=tok-secret")
+		err = m.SendPasswordReset(ctx, "user@example.com", "https://auth.example.com/password-reset/confirm?token=tok-secret")
 		if err == nil {
 			t.Fatal("expected timeout error")
 		}

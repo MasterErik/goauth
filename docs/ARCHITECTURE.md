@@ -158,29 +158,41 @@ refresh-семьи (защита от double-submit), после `AuthCodeGrace`
 
 ## HTTP-лимитеры и сессии
 
-В `web.Server` лимитеры разделены по поверхностям: `perFormIP` для GET
-форм (`30/мин`, burst `20`), `perLoginIP` для `POST /login` (`5/мин`,
-burst `5`), `perTOTPIP` для `POST /login/2fa` (`10/мин`, burst `10` —
-чтобы серверный TOTP lockout БД `5/15м` срабатывал раньше IP-429),
-`perIdentity` (`5/мин`), `perProfileIP`/`perOAuthIP`/`perConfirmIP`/`perIP`
-и `perClientToken` (`600/мин`, burst `100` на `/oauth/token`).
+В `web.Server` лимитеры разделены по поверхностям: `perAuthorizeIP` для
+`GET /authorize` (`60/мин`, burst `30`, настраивается в `web.Config`),
+`perFormIP` для GET-форм (`/login`, `/register`, `/password-reset`,
+`/resend-confirmation`, `30/мин`, burst `20`), `perLoginIP` для
+`POST /login` (`5/мин`, burst `5`), `perTOTPIP` для `POST /login/2fa`
+(`10/мин`, burst `10` — чтобы серверный TOTP lockout БД `5/15м`
+срабатывал раньше IP-429), `perIdentity` (`5/мин`),
+`perProfileIP`/`perOAuthIP`/`perConfirmIP`/`perIP` и `perClientToken`
+(`600/мин`, burst `100` на `/oauth/token`). Эндпоинт `/healthz` при
+заданном `web.Config.HealthCheck` (`db.Ping` в `cmd/server`) проверяет
+БД с таймаутом 2с и возвращает `503 unavailable` при ошибке.
 
 Stateful cookie `__Host-goauth-session`; в БД `auth.sessions` хранится
 sha256(token), auth_time, last_seen_at, expires_at. Idle 12ч
-(last_seen + touch), absolute 24ч. Idle-истёкшая сессия гасится
-по одиночной записи (TouchSessionLastSeen/RevokeSessionByTokenHash —
-потребительский интерфейс web, реализация postgres).
+(last_seen + touch), absolute 24ч. Idle-истёкшая сессия удаляется
+по одиночной записи (`DELETE FROM auth.sessions WHERE id_hash = ...`
+через `TouchSessionLastSeen`/`RevokeSessionByTokenHash` — потребительский
+интерфейс `web`, реализация `postgres`).
 
 ## Остановка
 
 SIGINT/SIGTERM → `signal.NotifyContext` → `http.Server.Shutdown`
 (drain активных запросов, таймаут из конфига) → закрытие pgxpool.
+На обёртке `database/sql` поверх `pgxpool` выставляется `SetMaxIdleConns(0)`
+(возврат соединений напрямую в `pgxpool`, где действуют `DB_MAX_CONNS`,
+`DB_MIN_CONNS`, `DB_MAX_CONN_IDLE_TIME`, `DB_HEALTH_CHECK_PERIOD`).
 Собственных фоновых горутин и тикеров нет: очистка истёкших записей
 (`email_tokens`, `oauth_codes`, `oauth_ephemeral_states`,
 `oidc_runtime_states`, `refresh_tokens`) выполняется лениво
 (`oidc.Storage.maybeCleanupRuntime` с троттлингом не чаще раза в 10 мин
-и вызовами `CleanupExpired*`), лимитеры — без тикеров; health-check
-pgxpool — библиотечный.
+и вызовами `CleanupExpired*`), in-memory карты состояния (`authReqStore`,
+`refreshMetaStore`, `accessMetaStore`, `usedCodeStore`,
+`AuthService.pending`) имеют жёсткие лимиты с ленивым purge и вытеснением
+самой старой записи, лимитеры — без тикеров; health-check pgxpool —
+библиотечный.
 
 ## Конфигурация
 

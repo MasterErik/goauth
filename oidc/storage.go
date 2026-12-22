@@ -486,13 +486,13 @@ func (s *Storage) lookupPending(ctx context.Context, id string) (*authRequestSta
 	if err != nil {
 		return nil, err
 	}
-	return s.authReqs.putIfAbsent(st), nil
+	return s.authReqs.putIfAbsent(st, s.cfg.now(), s.cfg.authReqTTL), nil
 }
 
 // --- refresh/access-мета: write-through/read-through память+БД ----------------
 
 func (s *Storage) putRefreshMeta(ctx context.Context, h string, m *refreshMeta) error {
-	s.refresh.put(h, m)
+	s.refresh.put(h, m, s.cfg.now())
 	rt := s.runtime()
 	if rt == nil {
 		return nil
@@ -535,7 +535,7 @@ func (s *Storage) getRefreshMeta(ctx context.Context, h string) *refreshMeta {
 		scopes: p.Scopes, audience: p.Audience, amr: p.AMR,
 		authTime: p.AuthTime, expiresAt: p.ExpiresAt,
 	}
-	return s.refresh.putIfAbsent(h, m)
+	return s.refresh.putIfAbsent(h, m, s.cfg.now())
 }
 
 func (s *Storage) deleteRefreshMeta(ctx context.Context, h string) {
@@ -546,7 +546,7 @@ func (s *Storage) deleteRefreshMeta(ctx context.Context, h string) {
 }
 
 func (s *Storage) putAccessMeta(ctx context.Context, jti string, m *accessMeta) error {
-	s.access.put(jti, m)
+	s.access.put(jti, m, s.cfg.now())
 	rt := s.runtime()
 	if rt == nil {
 		return nil
@@ -587,7 +587,7 @@ func (s *Storage) getAccessMeta(ctx context.Context, jti string) *accessMeta {
 		subject: p.Subject, clientID: p.ClientID, scopes: p.Scopes,
 		audience: p.Audience, expiresAt: p.ExpiresAt,
 	}
-	return s.access.putIfAbsent(jti, m)
+	return s.access.putIfAbsent(jti, m, s.cfg.now())
 }
 
 func (s *Storage) deleteAccessMeta(ctx context.Context, jti string) {
@@ -615,14 +615,14 @@ func (s *Storage) lookupUsedCode(ctx context.Context, h string) *usedCode {
 		return nil
 	}
 	u := usedCode{familyID: p.FamilyID, subject: p.Subject, usedAt: p.UsedAt, expiresAt: rs.ExpiresAt}
-	s.usedCodes.put(h, u)
+	s.usedCodes.put(h, u, s.cfg.now())
 	return &u
 }
 
 func (s *Storage) saveUsedCode(ctx context.Context, h string, familyID, subject string, codeExpiresAt time.Time) error {
 	now := s.cfg.now()
 	u := usedCode{familyID: familyID, subject: subject, usedAt: now, expiresAt: codeExpiresAt.Add(usedCodeTombstoneTTL)}
-	s.usedCodes.put(h, u)
+	s.usedCodes.put(h, u, now)
 	rt := s.runtime()
 	if rt == nil {
 		return nil
@@ -746,7 +746,7 @@ func (s *Storage) CreateAuthRequest(ctx context.Context, authReq *oidc.AuthReque
 		audience:  []string{s.cfg.audience},
 	}
 	s.purgeExpired(now)
-	s.authReqs.add(st)
+	s.authReqs.add(st, now, s.cfg.authReqTTL)
 	s.maybeCleanupRuntime(ctx)
 	if err := s.persistAuthRequest(ctx, st); err != nil {
 		s.authReqs.removeForRollback(id)
@@ -895,6 +895,7 @@ func (s *Storage) DeleteAuthRequest(ctx context.Context, id string) error {
 // CreateAccessToken — stateless JWT (jti+exp в мета); для code flow без
 // offline_access refresh-семья логина не выдаётся клиенту и отзывается.
 func (s *Storage) CreateAccessToken(ctx context.Context, request op.TokenRequest) (string, time.Time, error) {
+	s.access.purgeExpired(s.cfg.now())
 	s.maybeCleanupRuntime(ctx)
 	if st, ok := request.(*authRequestState); ok {
 		st.mu.Lock()

@@ -2,7 +2,7 @@
 // Referrer-Policy no-referrer), cross-origin protection (Go 1.27
 // http.CrossOriginProtection + строгий fallback Origin против BaseURL/Host
 // при отсутствии Sec-Fetch-Site), rate limiting (IP+identity для login-путей;
-// /token по client_id), no-store.
+// IP для /authorize; /token по client_id), no-store.
 package web
 
 import (

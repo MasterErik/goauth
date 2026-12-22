@@ -146,9 +146,11 @@ var (
 )
 
 // Open поднимает pgxpool по DSN и создаёт juice-движок с XML-мапперами.
-// Соединения выделяются из pgxpool; database/sql-пул сверху настраивается
-// по плану: SetMaxOpenConns = MaxConns пула, MaxIdleConns низкий,
-// ConnMaxIdleTime не задаём (idle-соединения закрывает pgxpool).
+// Соединения выделяются из pgxpool; stdlib.GetPoolConnector(pool) вызывает
+// pool.Acquire в Connect() и pconn.Release() только в (*Conn).Close(),
+// поэтому SetMaxIdleConns(0) немедленно возвращает соединение обратно в
+// pgxpool, позволяя MinConns: 0, MaxConnIdleTime: 1m и HealthCheckPeriod: 5m
+// работать корректно.
 func Open(ctx context.Context, dsn string, cfg PoolConfig) (*DB, error) {
 	cfg = cfg.withDefaults()
 
@@ -178,7 +180,7 @@ func Open(ctx context.Context, dsn string, cfg PoolConfig) (*DB, error) {
 		return nil, fmt.Errorf("postgres: create engine: %w", err)
 	}
 	engine.DB().SetMaxOpenConns(int(cfg.MaxConns))
-	engine.DB().SetMaxIdleConns(1)
+	engine.DB().SetMaxIdleConns(0)
 
 	return &DB{pool: pool, engine: engine}, nil
 }

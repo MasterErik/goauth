@@ -40,16 +40,18 @@ const (
 
 // Дефолты.
 const (
-	defaultSessionIdleTTL     = 12 * time.Hour // prelude: idle 12ч
-	defaultTouchThreshold     = time.Minute    // как часто обновлять last_seen
-	defaultLoginRatePerMin    = 5              // prelude: 5/мин на IP и на аккаунт/email
-	defaultLoginRateBurst     = 5
-	defaultFormRatePerMin     = 30 // мягкий лимит на рендер GET-форм
-	defaultFormRateBurst      = 20 // не отнимает квоту у POST /login и POST /login/2fa
-	defaultTOTPRatePerMin     = 10 // > 5, чтобы DB TOTP lockout (5/15m) срабатывал раньше IP 429
-	defaultTOTPRateBurst      = 10
-	defaultTokenRatePerMinute = 600 // /token: высокая квота по client_id, не по IP
-	defaultTokenRateBurst     = 100
+	defaultSessionIdleTTL      = 12 * time.Hour // prelude: idle 12ч
+	defaultTouchThreshold      = time.Minute    // как часто обновлять last_seen
+	defaultLoginRatePerMin     = 5              // prelude: 5/мин на IP и на аккаунт/email
+	defaultLoginRateBurst      = 5
+	defaultFormRatePerMin      = 30 // мягкий лимит на рендер GET-форм
+	defaultFormRateBurst       = 20 // не отнимает квоту у POST /login и POST /login/2fa
+	defaultTOTPRatePerMin      = 10 // > 5, чтобы DB TOTP lockout (5/15m) срабатывал раньше IP 429
+	defaultTOTPRateBurst       = 10
+	defaultTokenRatePerMinute  = 600 // /token: высокая квота по client_id, не по IP
+	defaultTokenRateBurst      = 100
+	defaultAuthorizeRatePerMin = 60 // /authorize: IP-лимит от флуда auth-requests
+	defaultAuthorizeRateBurst  = 30
 	// defaultStateCookieTTL — дефолт TTL OAuth state-cookie; совпадает с
 	// дефолтом broker.Config.StateCookieTTL (единый источник — broker).
 	defaultStateCookieTTL = 10 * time.Minute
@@ -86,10 +88,12 @@ type Config struct {
 	TrustedProxies map[string]bool
 
 	// Rate-параметры (0 => дефолты).
-	LoginRatePerMinute int
-	LoginRateBurst     int
-	TokenRatePerMinute int
-	TokenRateBurst     int
+	LoginRatePerMinute     int
+	LoginRateBurst         int
+	TokenRatePerMinute     int
+	TokenRateBurst         int
+	AuthorizeRatePerMinute int
+	AuthorizeRateBurst     int
 
 	// OAuthProviders — id провайдеров для кнопок входа (ключи broker.Config.Providers).
 	OAuthProviders []string
@@ -99,6 +103,10 @@ type Config struct {
 	// проверяется только по last_seen_at строки (без touch) и одиночный
 	// отзыв недоступен — logout тогда полагается на absolute TTL.
 	SessionToucher SessionToucher
+
+	// HealthCheck — опциональная проверка готовности зависимостей (например
+	// db.Ping) для GET /healthz (вызывается с таймаутом 2с; при ошибке — 503).
+	HealthCheck func(context.Context) error
 
 	Now func() time.Time
 }
@@ -141,6 +149,12 @@ type OAuthLinker interface {
 	HandleOAuthLinkCallback(ctx context.Context, providerID, code, stateParam, stateCookieValue, currentUserSub string) error
 }
 
+// EmailConfirmationResender — опциональный потребительский интерфейс повторной
+// отправки письма подтверждения email (/resend-confirmation). Реализуется *broker.AuthService.
+type EmailConfirmationResender interface {
+	ResendEmailConfirmation(ctx context.Context, email string) error
+}
+
 // LoginSeam — потребительский интерфейс web над login-seam OP:
 // методы по фактическим вызовам handlers.go. Реализуется *oidc.Storage.
 type LoginSeam interface {
@@ -154,9 +168,10 @@ type LoginSeam interface {
 // Compile-time проверки: конкретные типы wiring'а реализуют интерфейсы
 // (cmd/server присваивает их полям Config без изменений).
 var (
-	_ BrokerService = (*broker.AuthService)(nil)
-	_ OAuthLinker   = (*broker.AuthService)(nil)
-	_ LoginSeam     = (*oidc.Storage)(nil)
+	_ BrokerService             = (*broker.AuthService)(nil)
+	_ OAuthLinker               = (*broker.AuthService)(nil)
+	_ EmailConfirmationResender = (*broker.AuthService)(nil)
+	_ LoginSeam                 = (*oidc.Storage)(nil)
 )
 
 // Server — HTTP-сервер приложения (handlers + монтаж OP).
@@ -171,6 +186,7 @@ type Server struct {
 	perConfirmIP   *ratelimit.Registry
 	perOAuthIP     *ratelimit.Registry
 	perProfileIP   *ratelimit.Registry
+	perAuthorizeIP *ratelimit.Registry
 	perIdentity    *ratelimit.Registry
 	perClientToken *ratelimit.Registry
 }
@@ -201,21 +217,24 @@ func New(cfg Config) (*Server, error) {
 		perConfirmIP:   ratelimit.NewRegistry(float64(loginRate), nc.loginRateBurst),
 		perOAuthIP:     ratelimit.NewRegistry(float64(loginRate), nc.loginRateBurst),
 		perProfileIP:   ratelimit.NewRegistry(float64(loginRate), nc.loginRateBurst),
+		perAuthorizeIP: ratelimit.NewRegistry(float64(nc.authorizeRatePerMin), nc.authorizeRateBurst),
 		perIdentity:    ratelimit.NewRegistry(float64(loginRate), nc.loginRateBurst),
 		perClientToken: ratelimit.NewRegistry(float64(nc.tokenRatePerMin), nc.tokenRateBurst),
 	}, nil
 }
 
 type normalizedConfig struct {
-	cfg             Config
-	basePath        string
-	sessionIdleTTL  time.Duration
-	touchThreshold  time.Duration
-	loginRatePerMin int
-	loginRateBurst  int
-	tokenRatePerMin int
-	tokenRateBurst  int
-	now             func() time.Time
+	cfg                 Config
+	basePath            string
+	sessionIdleTTL      time.Duration
+	touchThreshold      time.Duration
+	loginRatePerMin     int
+	loginRateBurst      int
+	tokenRatePerMin     int
+	tokenRateBurst      int
+	authorizeRatePerMin int
+	authorizeRateBurst  int
+	now                 func() time.Time
 }
 
 func normalizeConfig(cfg Config) (normalizedConfig, error) {
@@ -250,6 +269,14 @@ func normalizeConfig(cfg Config) (normalizedConfig, error) {
 	if nc.tokenRateBurst == 0 {
 		nc.tokenRateBurst = defaultTokenRateBurst
 	}
+	nc.authorizeRatePerMin = cfg.AuthorizeRatePerMinute
+	if nc.authorizeRatePerMin == 0 {
+		nc.authorizeRatePerMin = defaultAuthorizeRatePerMin
+	}
+	nc.authorizeRateBurst = cfg.AuthorizeRateBurst
+	if nc.authorizeRateBurst == 0 {
+		nc.authorizeRateBurst = defaultAuthorizeRateBurst
+	}
 	nc.now = cfg.Now
 	if nc.now == nil {
 		nc.now = time.Now
@@ -271,6 +298,7 @@ func (s *Server) Mount(mux *http.ServeMux) {
 	confirmLimiter := s.rateLimitWith(s.perConfirmIP)
 	oauthLimiter := s.rateLimitWith(s.perOAuthIP)
 	profileLimiter := s.rateLimitWith(s.perProfileIP)
+	authorizeLimiter := s.rateLimitWith(s.perAuthorizeIP)
 
 	mux.HandleFunc("GET /assets/style.css", s.assetStylesheet)
 	mux.HandleFunc("GET /favicon.ico", s.favicon)
@@ -284,6 +312,8 @@ func (s *Server) Mount(mux *http.ServeMux) {
 	mux.Handle("POST /register", authLimiter(sec(http.HandlerFunc(s.registerSubmit))))
 	mux.Handle("GET /confirm-email", confirmLimiter(sec(http.HandlerFunc(s.confirmEmailPage))))
 	mux.Handle("POST /confirm-email", confirmLimiter(sec(http.HandlerFunc(s.confirmEmailPage))))
+	mux.Handle("GET /resend-confirmation", formLimiter(sec(http.HandlerFunc(s.resendConfirmationPage))))
+	mux.Handle("POST /resend-confirmation", authLimiter(sec(http.HandlerFunc(s.resendConfirmationSubmit))))
 	mux.Handle("GET /password-reset", formLimiter(sec(http.HandlerFunc(s.resetRequestPage))))
 	mux.Handle("POST /password-reset", authLimiter(sec(http.HandlerFunc(s.resetRequestSubmit))))
 	mux.Handle("GET /password-reset/confirm", sec(http.HandlerFunc(s.resetConfirmPage)))
@@ -326,7 +356,7 @@ func (s *Server) Mount(mux *http.ServeMux) {
 		h := s.opEndpoints(opHandler)
 		switch p {
 		case authzPath:
-			h = s.authorizeEndpoint(h)
+			h = authorizeLimiter(s.authorizeEndpoint(h))
 		case endSessionPath:
 			h = s.endSessionEndpoint(h)
 		}

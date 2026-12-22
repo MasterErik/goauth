@@ -12,7 +12,7 @@
 {{range .OAuthProviders}}<a class="btn {{providerClass .}}" href="/oauth/{{pathEscape .}}/begin{{if $.RequestID}}?request_id={{queryEscape $.RequestID}}{{end}}">{{template "provider-icon" .}}<span>Войти через {{providerLabel .}}</span></a>{{end}}
 </div>
 {{end}}
-<p class="links"><a href="/register">Регистрация</a> · <a href="/password-reset">Забыли пароль?</a></p>
+<p class="links"><a href="/register">Регистрация</a> · <a href="/password-reset">Забыли пароль?</a> · <a href="/resend-confirmation">Подтвердить email</a></p>
 {{template "foot"}}
 {{define "provider-icon"}}
 {{- if eq . "google" -}}

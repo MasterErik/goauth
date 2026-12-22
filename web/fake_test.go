@@ -126,10 +126,14 @@ func (f *fakeStore) CreateUser(_ context.Context, u store.NewUser) (store.User, 
 	}
 	f.nextID++
 	email := u.EmailNormalized
-	phc := u.PasswordHash
+	var phc *string
+	if u.PasswordHash != "" {
+		h := u.PasswordHash
+		phc = &h
+	}
 	user := store.User{
 		ID: f.nextID, Sub: fmt.Sprintf("sub-%d-%s", f.nextID, fakeRandToken("")),
-		EmailNormalized: &email, PasswordHash: &phc,
+		EmailNormalized: &email, PasswordHash: phc,
 		CreatedAt: time.Now(), UpdatedAt: time.Now(),
 	}
 	f.users[user.ID] = user

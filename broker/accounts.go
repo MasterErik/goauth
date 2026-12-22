@@ -53,6 +53,9 @@ func (s *AuthService) ResetPassword(ctx context.Context, token, newPassword stri
 	if strings.TrimSpace(token) == "" {
 		return ErrInvalidToken
 	}
+	if err := validateNewPassword(newPassword); err != nil {
+		return err
+	}
 	phc, err := s.hasher.Hash(ctx, newPassword)
 	if err != nil {
 		if cerr := ctxErr(err); cerr != nil {
@@ -122,6 +125,9 @@ func (s *AuthService) ChangePassword(ctx context.Context, sub, currentPassword, 
 	}
 	if !ok {
 		return LoginResult{}, ErrInvalidCredentials
+	}
+	if err := validateNewPassword(newPassword); err != nil {
+		return LoginResult{}, err
 	}
 	phc, err := s.hasher.Hash(ctx, newPassword)
 	if err != nil {

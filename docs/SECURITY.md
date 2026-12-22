@@ -29,7 +29,13 @@
 существующего пользователя и провайдер входит в доверенный список
 (`TrustEmailForLinking`); провайдеры без верифицированного email
 (Facebook-класс) не используются для линковки вообще. Существование
-аккаунта наружу не раскрывается (generic-ответы регистрации/сброса).
+аккаунта наружу не раскрывается: `POST /register` при дублирующемся email
+(`broker.ErrEmailExists`) возвращает точно такой же `200 OK` с `message.html`,
+что и при новой регистрации (без повторного письма); `POST /password-reset`
+и `POST /resend-confirmation` (`broker.ResendEmailConfirmation`) также
+всегда отвечают одинаково и отправляют письмо только для подходящего
+активного аккаунта. При создании нового OAuth-пользователя
+`password_hash` хранится как `NULL` без фиктивного хэширования Argon2id.
 
 ### Login CSRF / session fixation
 Защита от межсайтовых POST-запросов построена на стандартном
@@ -80,8 +86,13 @@ Auth-коды: hash в `auth.oauth_codes`, TTL ≤ 60с, одноразовое 
 ### Credential stuffing / перебор
 Rate limiting (см. ниже), dummy-verify при отсутствии пользователя
 (одинаковое время ответа), generic-сообщения об ошибке, argon2id с
-семафором (защита от CPU-исчерпания). Lockout TOTP по счётчику неудач
-на пользователя.
+семафором (защита от CPU-исчерпания). При создании, смене и сбросе пароля
+(`Register`, `ResetPassword`, `ChangePassword`) действует серверная
+проверка минимальной длины (`broker.MinPasswordLen = 8` символов, без
+ломки `Verify` для существующих хэшей); в `web` пробелы по краям пароля
+не обрезаются (`formPassword`). Lockout TOTP по счётчику неудач на
+пользователя (`5 / 15 мин`); после истечения `totp_locked_until` следующая
+неудача начинает новый цикл попыток (`1`, `totp_locked_until = NULL`).
 
 ### Прочее
 - Идентификационные данные наружу: только `sub` (непрозрачный),
@@ -100,10 +111,17 @@ Rate limiting (см. ниже), dummy-verify при отсутствии пол�
 - `EnsureSigningKey` при старте (`NewProvider`) сразу расшифровывает и
   парсит активный ключ подписи (`parseSigningKey`): несоответствие
   мастер-ключа даёт fail-fast отказ старта, а не `/healthz 200` +
-  `/oauth/token 500`. `APP_MASTER_KEY_PREVIOUS` добавляет старые
-  мастер-ключи (≥ 32 байт, уникальные `key_id` без коллизии с
-  `APP_MASTER_KEY_ID`) в мультиключевой `crypto.Keyring` для расшифровки
-  ранее зашифрованных конвертов при ротации.
+  `/oauth/token 500`. `/healthz` при заданном `web.Config.HealthCheck`
+  (в `cmd/server` подключён `db.Ping`) выполняет проверку готовности БД
+  с таймаутом 2с и при ошибке отдаёт `503 Service Unavailable` с
+  generic-телом `"unavailable"` без внутренних деталей драйвера.
+  На обёртке `database/sql` в `store/postgres` выставляется
+  `SetMaxIdleConns(0)`, чтобы соединения немедленно возвращались в
+  `pgxpool` и корректно отрабатывали `MinConns: 0` и `MaxConnIdleTime`.
+  `APP_MASTER_KEY_PREVIOUS` добавляет старые мастер-ключи (≥ 32 байт,
+  уникальные `key_id` без коллизии с `APP_MASTER_KEY_ID`) в
+  мультиключевой `crypto.Keyring` для расшифровки ранее зашифрованных
+  конвертов при ротации.
 - Клиенты в `auth.clients` несут `application_type` (`'web'` | `'native'`,
   CHECK `ck_clients_application_type`): custom URI scheme и динамические
   loopback-порты по RFC 8252 разрешены только для `'native'`-клиентов.
@@ -198,12 +216,17 @@ Rate limiting (см. ниже), dummy-verify при отсутствии пол�
 ## 3. Rate limiting
 
 - Лимитеры IP (IPv6 агрегируется в /64) разделены по поверхностям:
-  `GET /login`, `GET /register`, `GET /password-reset` — `perFormIP`
+  `GET /authorize` — выделенный `perAuthorizeIP` (по умолчанию 60/мин,
+  burst 30; настраивается через `web.Config.AuthorizeRatePerMinute` /
+  `AuthorizeRateBurst`);
+  `GET /login`, `GET /register`, `GET /password-reset`,
+  `GET /resend-confirmation` — `perFormIP`
   (30/мин, burst 20, не расходует квоту сабмитов); `POST /login` —
   `perLoginIP` (5/мин, burst 5); `POST /login/2fa` — `perTOTPIP`
   (10/мин, burst 10 — чтобы серверный TOTP lockout в БД `5 / 15 мин`
   срабатывал раньше IP-429); `POST /register`, `/password-reset*`,
-  `/confirm-email`, `/oauth/*`, `/profile/*` — 5/мин по IP;
+  `POST /resend-confirmation`, `/confirm-email`, `/oauth/*`, `/profile/*` —
+  5/мин по IP;
   дополнительно 5/мин по аккаунт/email (`perIdentity`, нормализация
   регистра/пробелов). Политика `X-Forwarded-For` (edge-overwrite /
   rightmost untrusted hop): заголовок учитывается только если `RemoteAddr`
@@ -211,6 +234,13 @@ Rate limiting (см. ниже), dummy-verify при отсутствии пол�
   просматривается справа налево и берётся крайний правый валидный IP, не
   входящий в `TRUSTED_PROXIES` (защита от спуфинга левого края
   заголовка; если все хопы доверенные — крайний левый валидный IP).
+- Защита от исчерпания памяти in-memory картами состояния: все 5 кэшей
+  имеют жёсткие верхние пределы (`oidc.authReqStore` — 2048,
+  `oidc.refreshMetaStore` — 2048, `oidc.accessMetaStore` — 4096,
+  `oidc.usedCodeStore` — 4096, `broker.AuthService.pending` — 2048);
+  при достижении предела сначала лениво удаляются истёкшие записи, затем
+  вытесняется самая старая запись; `oidc.Storage.CreateAccessToken`
+  дополнительно вызывает ленивую очистку `accessMetaStore`.
 - `/oauth/token` — высокая квота по client_id (600/мин, burst 100), не
   по IP: клиенты — машины. Чужой токен чужому client_id не выдаётся
   (`introspection` и `RevokeToken` сверяют владельца `client_id` как для
@@ -305,8 +335,9 @@ rsc.io/qr (BSD-Go, не MIT, ~52 КиБ), tuotoo/qrcode (~3 МиБ) — ни о�
 Для прямого (non-OIDC) входа `/login` без `request_id` незавершённый
 TOTP-логин (шаг «пароль принят, ждём второй фактор») живёт ТОЛЬКО в
 памяти процесса (`AuthService.pending` / тип `pendingTOTP` в
-`broker/broker.go`): challenge TTL 5 минут, истёкшие вычищаются лениво при
-Begin/Complete (без тикеров). Внутри OIDC-флоу (`request_id`) 2FA-шаг
+`broker/broker.go`): challenge TTL 5 минут, верхний предел 2048 записей,
+истёкшие вычищаются лениво при Begin/Complete (без тикеров), при
+заполнении вытесняется самый ранний challenge. Внутри OIDC-флоу (`request_id`) 2FA-шаг
 переживает рестарт за счёт `password_user_sub` в
 `auth.oidc_runtime_states` (§5). При входе на шаг парольного OIDC 2FA
 web очищает любую устаревшую cookie `goauth-totp-challenge` (`Path=/login`,
@@ -363,7 +394,11 @@ web очищает любую устаревшую cookie `goauth-totp-challenge
 | Строгая линковка без Facebook | `broker/oauth2.go:866` (`trustedForLinking`) — нормализация `strings.ToLower(strings.TrimSpace(providerID))` исключает обход через регистр/пробелы | `broker/oauth2_test.go`: TestTrustedForLinkingFacebookNormalization, TestOAuthFacebookNotTrustedForLinking, TestOAuthPreHijackUnverifiedLocalDenied |
 | Upstream state-cookie (`__Host-goauth-oauth-state`, constant-time до обмена кода) и очистка cookie | `broker/oauth2.go:33` (`OAuthStateCookieName`), `:366` (`constantTimeStringEqual`), `:405` (до `cfg.Exchange` `:415`); `web/handlers.go:761` | `broker/oauth2_test.go`: TestOAuthStateCookieCSRFAndTamper; `web/web_test.go`: TestOAuthBeginRedirectsAndSetsStateCookie, TestOAuthCallbackClearsStateCookieAndLogsSafeReason |
 | `http.CrossOriginProtection` (Go 1.27) при `Referrer-Policy: no-referrer` | `web/middleware.go:49` (`crossOriginProtection`), `web/web.go:196` | `web/web_test.go`: TestCrossOriginProtection, TestChromePostFormsWithReferrerPolicyNoReferrer |
-| Разделение rate limit (`perFormIP`/`perLoginIP`/`perTOTPIP`) и безопасная TOTP-cookie | `web/web.go:168-170`, `:198-200`, `:267-269`; `web/handlers.go:372` (`setTOTPChallengeCookie`) | `web/web_test.go`: TestRateLimitBucketsSplit, TestTOTPDBLockoutBeforeIPRateLimit, TestTOTPChallengeCookieSecure |
+| Разделение rate limit (`perAuthorizeIP`/`perFormIP`/`perLoginIP`/`perTOTPIP`) и безопасная TOTP-cookie | `web/web.go` (`perAuthorizeIP`, `perFormIP`, `perLoginIP`, `perTOTPIP`); `web/handlers.go` (`setTOTPChallengeCookie`) | `web/web_test.go`: TestAuthorizeRateLimitPerIP, TestRateLimitBucketsSplit, TestTOTPDBLockoutBeforeIPRateLimit, TestTOTPChallengeCookieSecure |
+| Anti-enumeration на `POST /register` и `POST /resend-confirmation` | `web/handlers.go` (`registerSubmit`, `resendConfirmationSubmit`); `broker/broker.go` (`ResendEmailConfirmation`) | `web/web_test.go`: TestRegisterAntiEnumerationAndResendConfirmation; `broker/broker_test.go`: TestResendEmailConfirmation |
+| Минимальная длина пароля (`MinPasswordLen = 8`) и сохранение пробелов пароля | `broker/broker.go` (`validateNewPassword`); `broker/accounts.go` (`ResetPassword`, `ChangePassword`); `web/handlers.go` (`formPassword`) | `broker/broker_test.go`: TestMinPasswordLenValidation; `web/web_test.go`: TestPasswordSpacesPreserved |
+| Ограничение размера in-memory карт состояния (lazy purge + oldest eviction) | `oidc/authrequest.go` (`authReqStore`), `oidc/tokens.go` (`refreshMetaStore`, `accessMetaStore`), `oidc/runtime.go` (`usedCodeStore`), `broker/broker.go` (`AuthService.pending`) | `oidc/bounded_test.go`: TestAuthReqStoreBoundedEviction, TestRefreshMetaStoreBoundedEviction, TestAccessMetaStoreBoundedEviction, TestUsedCodeStoreBoundedEviction, TestCreateAccessTokenPurgesExpiredAccessMeta; `broker/broker_test.go`: TestPendingTOTPBoundedEviction |
+| Проверка готовности БД в `/healthz` без утечки внутренних ошибок | `web/templates.go` (`health`); `cmd/server/main.go` (`HealthCheck: db.Ping`) | `web/web_test.go`: TestHealthzWithHealthCheck |
 | Прямой `idp_hint` allowlist на `/authorize` | `web/web.go:365` (`authorizeEndpoint`), `web/handlers.go:82` | `web/web_test.go`: TestAuthorizeIDPHintDispatch |
 | Условный сброс сессии на `/end_session` (защита от logout CSRF DoS) | `web/web.go:404` (`endSessionEndpoint`), `:444` (`isSameOriginPOST`) | `web/web_test.go`: TestEndSessionClearsSessionCookie |
 | Self-service `/profile/oauth/{provider}/link`, запрет для soft-deleted и `telegram` | `web/handlers.go:710`, `:813`; `broker/oauth2.go:215`, `:455`; `store/postgres/mappers/runtime_mapper.xml:66-82` (`u.deleted_at IS NULL`) | `broker/oauth2_test.go`: TestOAuthSelfServiceLinkFlow, TestOAuthTelegramOIDCMixedJWKS; `web/web_test.go`: TestProfileOAuthSelfServiceLink; `store/postgres/integration_test.go`: TestFederatedLinkAndLookup |

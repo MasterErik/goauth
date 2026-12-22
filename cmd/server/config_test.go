@@ -62,6 +62,9 @@ func TestLoadConfigDefaults(t *testing.T) {
 	if cfg.HTTPAddr != ":8080" {
 		t.Fatalf("http addr = %q, want :8080", cfg.HTTPAddr)
 	}
+	if cfg.DBMaxConns != 3 || cfg.DBMinConns != 0 || cfg.DBMaxConnIdleTime != time.Minute || cfg.DBHealthCheckPeriod != 5*time.Minute {
+		t.Fatalf("db pool defaults = (%d, %d, %s, %s)", cfg.DBMaxConns, cfg.DBMinConns, cfg.DBMaxConnIdleTime, cfg.DBHealthCheckPeriod)
+	}
 }
 
 func TestLoadConfigMissingRequired(t *testing.T) {
@@ -1646,6 +1649,67 @@ func TestResolveOIDCDiscoveryErrors(t *testing.T) {
 				},
 			}
 			err := resolveOIDCDiscovery(context.Background(), &cfg)
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("err = %v, want %q", err, tc.want)
+			}
+		})
+	}
+}
+
+func TestLoadConfigDBPoolOverridesAndValidation(t *testing.T) {
+	t.Run("valid overrides", func(t *testing.T) {
+		env := validEnv()
+		env["DB_MAX_CONNS"] = "10"
+		env["DB_MIN_CONNS"] = "2"
+		env["DB_MAX_CONN_IDLE_TIME"] = "2m"
+		env["DB_HEALTH_CHECK_PERIOD"] = "30s"
+		cfg, err := loadConfig(envMap(env))
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if cfg.DBMaxConns != 10 || cfg.DBMinConns != 2 ||
+			cfg.DBMaxConnIdleTime != 2*time.Minute || cfg.DBHealthCheckPeriod != 30*time.Second {
+			t.Fatalf("db pool overrides = (%d, %d, %s, %s)", cfg.DBMaxConns, cfg.DBMinConns, cfg.DBMaxConnIdleTime, cfg.DBHealthCheckPeriod)
+		}
+	})
+
+	t.Run("min equals max allowed", func(t *testing.T) {
+		env := validEnv()
+		env["DB_MAX_CONNS"] = "4"
+		env["DB_MIN_CONNS"] = "4"
+		cfg, err := loadConfig(envMap(env))
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if cfg.DBMaxConns != 4 || cfg.DBMinConns != 4 {
+			t.Fatalf("db pool = (%d, %d)", cfg.DBMaxConns, cfg.DBMinConns)
+		}
+	})
+
+	cases := []struct {
+		name string
+		set  func(map[string]string)
+		want string
+	}{
+		{"max conns zero", func(e map[string]string) { e["DB_MAX_CONNS"] = "0" }, "DB_MAX_CONNS"},
+		{"max conns negative", func(e map[string]string) { e["DB_MAX_CONNS"] = "-1" }, "DB_MAX_CONNS"},
+		{"max conns non-int", func(e map[string]string) { e["DB_MAX_CONNS"] = "abc" }, "DB_MAX_CONNS"},
+		{"min conns negative", func(e map[string]string) { e["DB_MIN_CONNS"] = "-1" }, "DB_MIN_CONNS"},
+		{"min conns non-int", func(e map[string]string) { e["DB_MIN_CONNS"] = "abc" }, "DB_MIN_CONNS"},
+		{"min exceeds max", func(e map[string]string) { e["DB_MAX_CONNS"] = "2"; e["DB_MIN_CONNS"] = "3" }, "DB_MIN_CONNS"},
+		{"min exceeds default max", func(e map[string]string) { e["DB_MIN_CONNS"] = "4" }, "DB_MIN_CONNS"},
+		{"idle time zero", func(e map[string]string) { e["DB_MAX_CONN_IDLE_TIME"] = "0s" }, "DB_MAX_CONN_IDLE_TIME"},
+		{"idle time negative", func(e map[string]string) { e["DB_MAX_CONN_IDLE_TIME"] = "-1s" }, "DB_MAX_CONN_IDLE_TIME"},
+		{"idle time invalid", func(e map[string]string) { e["DB_MAX_CONN_IDLE_TIME"] = "bad" }, "DB_MAX_CONN_IDLE_TIME"},
+		{"health check zero", func(e map[string]string) { e["DB_HEALTH_CHECK_PERIOD"] = "0s" }, "DB_HEALTH_CHECK_PERIOD"},
+		{"health check negative", func(e map[string]string) { e["DB_HEALTH_CHECK_PERIOD"] = "-5s" }, "DB_HEALTH_CHECK_PERIOD"},
+		{"health check invalid", func(e map[string]string) { e["DB_HEALTH_CHECK_PERIOD"] = "bad" }, "DB_HEALTH_CHECK_PERIOD"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			env := validEnv()
+			tc.set(env)
+			_, err := loadConfig(envMap(env))
 			if err == nil || !strings.Contains(err.Error(), tc.want) {
 				t.Fatalf("err = %v, want %q", err, tc.want)
 			}

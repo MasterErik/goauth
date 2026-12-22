@@ -2300,3 +2300,45 @@ func TestOAuthSelfServiceLinkFlow(t *testing.T) {
 		}
 	})
 }
+
+type countingHasher struct {
+	PasswordHasher
+	hashCalls atomic.Int64
+}
+
+func (h *countingHasher) Hash(ctx context.Context, password string) (string, error) {
+	h.hashCalls.Add(1)
+	return h.PasswordHasher.Hash(ctx, password)
+}
+
+func TestOAuthNewUserSkipsArgon2AndStoresNilPasswordHash(t *testing.T) {
+	key := testRSAKey(t)
+	clock := &testClock{t: time.Unix(1_700_000_000, 0).UTC()}
+	prov := newFakeProvider(t, key, clock.Now)
+	prov.email = "oauth-nopw@example.com"
+	spy := &countingHasher{PasswordHasher: fastHasher(t, 64)}
+	e := oauthEnv(t, prov, clock, func(cfg *Config) {
+		cfg.Hasher = spy
+	})
+
+	res, _, _, err := beginAndCallback(t, e, prov, "google")
+	if err != nil {
+		t.Fatalf("oauth callback: %v", err)
+	}
+	if res.Status != LoginSuccess {
+		t.Fatalf("status = %v, want LoginSuccess", res.Status)
+	}
+	if got := spy.hashCalls.Load(); got != 0 {
+		t.Fatalf("Hasher.Hash called %d times on OAuth user creation, want 0", got)
+	}
+	stored, ok := e.fake.userByEmailDirect("oauth-nopw@example.com")
+	if !ok {
+		t.Fatal("oauth user not stored")
+	}
+	if stored.PasswordHash != nil {
+		t.Fatalf("oauth user PasswordHash = %v, want nil", *stored.PasswordHash)
+	}
+	if _, err := e.svc.Login(context.Background(), "oauth-nopw@example.com", "any-password-123"); !errors.Is(err, ErrInvalidCredentials) {
+		t.Fatalf("password login for oauth-only user = %v, want ErrInvalidCredentials", err)
+	}
+}

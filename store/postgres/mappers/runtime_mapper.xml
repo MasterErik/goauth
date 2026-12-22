@@ -91,11 +91,9 @@
         RETURNING id
     </update>
 
-    <update id="sessionRevokeByHash">
-        UPDATE auth.sessions
-        SET expires_at = now(), updated_at = now()
+    <delete id="sessionRevokeByHash">
+        DELETE FROM auth.sessions
         WHERE id_hash = #{Hash}
-        RETURNING id
-    </update>
+    </delete>
 
 </mapper>

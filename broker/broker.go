@@ -17,6 +17,7 @@ import (
 	"sync"
 	"time"
 	"unicode"
+	"unicode/utf8"
 
 	"github.com/mastererik/goauth/internal/crypto"
 	"github.com/mastererik/goauth/internal/totp"
@@ -32,6 +33,15 @@ const (
 // DefaultPasswordSemaphoreCap — дефолтный предел параллельных argon2id
 // вычислений (stage-3 nit): пик памяти = cap × m из DefaultPasswordParams.
 const DefaultPasswordSemaphoreCap = 2
+
+// MinPasswordLen — минимальная длина нового пароля (символов) при
+// регистрации, смене и сбросе пароля. VerifyPassword/Login проверяют
+// существующие хэши без этого ограничения (обратная совместимость).
+const MinPasswordLen = 8
+
+// maxPendingTOTP — верхний предел записей незавершённых TOTP-логинов в памяти
+// процесса (защита от неограниченного роста при флуде).
+const maxPendingTOTP = 2048
 
 // Назначения конвертного шифрования (совпадают с HKDF info в internal/crypto).
 const (
@@ -232,8 +242,9 @@ type AuthService struct {
 	totpSvc *totp.Service
 	now     func() time.Time
 
-	mu      sync.Mutex
-	pending map[string]pendingTOTP // ключ: string(store.HashToken(challenge))
+	mu         sync.Mutex
+	pending    map[string]pendingTOTP // ключ: string(store.HashToken(challenge))
+	maxPending int                    // 0 => maxPendingTOTP
 
 	httpClient *http.Client
 
@@ -334,6 +345,7 @@ func NewAuthService(cfg Config) (*AuthService, error) {
 		totpSvc:    totpSvc,
 		now:        now,
 		pending:    make(map[string]pendingTOTP),
+		maxPending: maxPendingTOTP,
 		httpClient: httpClient,
 	}, nil
 }
@@ -388,14 +400,24 @@ func ctxErr(err error) error {
 	return nil
 }
 
+func validateNewPassword(password string) error {
+	if len(password) < MinPasswordLen || (len(password) < MinPasswordLen*utf8.UTFMax && utf8.RuneCountInString(password) < MinPasswordLen) {
+		return fmt.Errorf("%w: must be at least %d characters", ErrInvalidPassword, MinPasswordLen)
+	}
+	return nil
+}
+
 // --- Регистрация / подтверждение -------------------------------------------
 
 // Register создаёт пользователя с email_verified=false и шлёт письмо
-// подтверждения. Дубль активного email — ErrEmailExists (этап 6 решает,
-// показывать ли это наружу или generic-текст).
+// подтверждения. Дубль активного email — ErrEmailExists (web отдаёт
+// тот же 200 OK, что и при успехе — защита от перечисления аккаунтов).
 func (s *AuthService) Register(ctx context.Context, email, password string) error {
 	normalized, err := NormalizeEmail(email)
 	if err != nil {
+		return err
+	}
+	if err := validateNewPassword(password); err != nil {
 		return err
 	}
 	phc, err := s.hasher.Hash(ctx, password)
@@ -417,6 +439,27 @@ func (s *AuthService) Register(ctx context.Context, email, password string) erro
 		// вызывающий должен уметь переотправку/повтор (этап 6).
 		return fmt.Errorf("broker: register: %w", err)
 	}
+	return nil
+}
+
+// ResendEmailConfirmation повторно отправляет письмо подтверждения email.
+// Наружу всегда возвращает nil (как RequestPasswordReset): неизвестный,
+// невалидный, удалённый или уже подтверждённый email и сбой отправки
+// неотличимы для вызывающего (защита от перечисления аккаунтов).
+func (s *AuthService) ResendEmailConfirmation(ctx context.Context, email string) error {
+	normalized, err := NormalizeEmail(email)
+	if err != nil {
+		return nil
+	}
+	user, err := s.cfg.Users.UserByEmail(ctx, normalized)
+	if err != nil {
+		return nil
+	}
+	if user.DeletedAt != nil || user.EmailVerified {
+		return nil
+	}
+	// Ошибку отправки наружу не раскрываем (anti-enumeration).
+	_ = s.sendConfirmation(ctx, user.ID, normalized)
 	return nil
 }
 
@@ -592,6 +635,13 @@ func (s *AuthService) purgeExpiredPendingLocked(now time.Time) {
 	}
 }
 
+func (s *AuthService) pendingLimit() int {
+	if s.maxPending > 0 {
+		return s.maxPending
+	}
+	return maxPendingTOTP
+}
+
 func (s *AuthService) beginPending(_ context.Context, user AuthenticatedUser, requestID string) (string, error) {
 	challenge, err := crypto.RandomToken(defaultChallengeByte)
 	if err != nil {
@@ -601,6 +651,23 @@ func (s *AuthService) beginPending(_ context.Context, user AuthenticatedUser, re
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.purgeExpiredPendingLocked(now)
+	limit := s.pendingLimit()
+	for len(s.pending) >= limit {
+		var oldestKey string
+		var oldestExp time.Time
+		first := true
+		for k, p := range s.pending {
+			if first || p.expires.Before(oldestExp) {
+				oldestKey = k
+				oldestExp = p.expires
+				first = false
+			}
+		}
+		if first {
+			break
+		}
+		delete(s.pending, oldestKey)
+	}
 	s.pending[challengeKey(challenge)] = pendingTOTP{user: user, requestID: requestID, expires: now.Add(s.cfg.PendingTOTPTTL)}
 	return challenge, nil
 }

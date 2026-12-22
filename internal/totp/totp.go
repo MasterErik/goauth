@@ -92,15 +92,23 @@ func (s State) Locked(now time.Time) bool {
 
 // FailureNext — чистая функция следующего состояния после неудачи; зеркалит
 // SQL-атомарный инкремент totpRegisterFailure store/postgres:
-// пока действует блокировка счётчик не растёт; по достижении лимита
-// ставится now+lockout. Авторитетное обновление в проде делает
+// пока действует блокировка счётчик не растёт; после истечения предыдущей
+// блокировки (LockedUntil <= now) начинается новый цикл (счётчик = 1,
+// LockedUntil сбрасывается в nil либо сразу ставится now+lockout при
+// MaxFailedAttempts <= 1). Авторитетное обновление в проде делает
 // store.TotpStore.RegisterTOTPFailure.
 func FailureNext(s State, now time.Time, p Policy) (next State, locked bool) {
 	next = s
 	if s.Locked(now) {
 		return next, true
 	}
-	next.FailedAttempts++
+	if s.LockedUntil != nil {
+		// Предыдущая блокировка истекла (LockedUntil <= now): новый цикл.
+		next.FailedAttempts = 1
+		next.LockedUntil = nil
+	} else {
+		next.FailedAttempts++
+	}
 	if next.FailedAttempts >= p.MaxFailedAttempts {
 		until := now.Add(p.Lockout)
 		next.LockedUntil = &until

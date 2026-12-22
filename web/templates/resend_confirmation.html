@@ -1,0 +1,7 @@
+{{template "head" .}}
+<form method="post" action="/resend-confirmation">
+<label>Email <input type="email" name="email" required maxlength="254" autocomplete="username"></label>
+<button type="submit">Отправить письмо повторно</button>
+</form>
+<p class="links"><a href="/login">Вернуться ко входу</a></p>
+{{template "foot"}}

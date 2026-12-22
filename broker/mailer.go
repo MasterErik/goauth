@@ -19,7 +19,7 @@ type Mailer interface {
 // Пути писем (относительно Config.BaseURL). Роутинг HTTP — web (этап 6).
 const (
 	ConfirmEmailPath  = "/confirm-email"
-	PasswordResetPath = "/reset-password"
+	PasswordResetPath = "/password-reset/confirm"
 )
 
 // actionURL строит абсолютную ссылку письма: BaseURL + path?token=...

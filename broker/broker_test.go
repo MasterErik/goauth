@@ -85,7 +85,11 @@ func (f *fakeStore) CreateUser(_ context.Context, u store.NewUser) (store.User, 
 	}
 	f.nextID++
 	email := u.EmailNormalized
-	ph := u.PasswordHash
+	var passwordHash *string
+	if u.PasswordHash != "" {
+		ph := u.PasswordHash
+		passwordHash = &ph
+	}
 	// Sub из NewUser сохраняется как есть (SubjectAsLocalSub); пустой —
 	// генерируем случайный, как store.
 	sub := u.Sub
@@ -96,7 +100,7 @@ func (f *fakeStore) CreateUser(_ context.Context, u store.NewUser) (store.User, 
 		ID:              f.nextID,
 		Sub:             sub,
 		EmailNormalized: &email,
-		PasswordHash:    &ph,
+		PasswordHash:    passwordHash,
 		CreatedAt:       time.Now(),
 		UpdatedAt:       time.Now(),
 	}
@@ -954,6 +958,12 @@ func TestPasswordResetRevokesSessionsAndFamilies(t *testing.T) {
 	if len(mails) != 1 {
 		t.Fatalf("reset mails: %d, want 1", len(mails))
 	}
+	if PasswordResetPath != "/password-reset/confirm" {
+		t.Fatalf("PasswordResetPath = %q, want /password-reset/confirm", PasswordResetPath)
+	}
+	if !strings.HasPrefix(mails[0].url, "https://auth.example.com"+PasswordResetPath+"?token=") {
+		t.Fatalf("reset url = %q, want prefix https://auth.example.com%s?token=", mails[0].url, PasswordResetPath)
+	}
 	token := tokenFromActionURL(t, mails[0].url)
 
 	if err := e.svc.ResetPassword(ctx, token, "new-password-2"); err != nil {
@@ -1519,5 +1529,194 @@ func TestPublicInterfacesEnvelopeCompatibility(t *testing.T) {
 	}
 	if !strings.Contains(string(pt), `"provider":"demo"`) {
 		t.Fatalf("state cookie plaintext = %q, want provider demo", string(pt))
+	}
+}
+
+func TestMinPasswordLenValidation(t *testing.T) {
+	e := newTestEnv(t)
+	ctx := context.Background()
+
+	// Короткие пароли (< 8 символов, включая многобайтовый UTF-8) отклоняются на Register.
+	for _, short := range []string{"", "1234567", "пароль7"} {
+		if err := e.svc.Register(ctx, "short@example.com", short); !errors.Is(err, ErrInvalidPassword) {
+			t.Errorf("Register(%q): err=%v, want ErrInvalidPassword", short, err)
+		}
+	}
+	// Ровно 8 символов (ASCII и UTF-8) принимаются.
+	if err := e.svc.Register(ctx, "ascii8@example.com", "12345678"); err != nil {
+		t.Fatalf("Register 8 ASCII chars: %v", err)
+	}
+	if err := e.svc.Register(ctx, "utf8ok@example.com", "пароль78"); err != nil {
+		t.Fatalf("Register 8 UTF-8 runes: %v", err)
+	}
+
+	// ResetPassword: короткий пароль отклонён и НЕ сжигает токен.
+	if err := e.svc.RequestPasswordReset(ctx, "ascii8@example.com"); err != nil {
+		t.Fatalf("RequestPasswordReset: %v", err)
+	}
+	resetMails := e.mail.find("reset")
+	token := tokenFromActionURL(t, resetMails[len(resetMails)-1].url)
+	if err := e.svc.ResetPassword(ctx, token, "short77"); !errors.Is(err, ErrInvalidPassword) {
+		t.Fatalf("ResetPassword short: err=%v, want ErrInvalidPassword", err)
+	}
+	if err := e.svc.ResetPassword(ctx, token, "valid-reset-8"); err != nil {
+		t.Fatalf("ResetPassword valid after short rejection: %v", err)
+	}
+
+	// ChangePassword: короткий новый пароль отклонён и НЕ отзывает текущую сессию.
+	login, err := e.svc.Login(ctx, "ascii8@example.com", "valid-reset-8")
+	if err != nil {
+		t.Fatalf("Login: %v", err)
+	}
+	if _, err := e.svc.ChangePassword(ctx, login.User.Sub, "valid-reset-8", "short77"); !errors.Is(err, ErrInvalidPassword) {
+		t.Fatalf("ChangePassword short: err=%v, want ErrInvalidPassword", err)
+	}
+	if e.fake.sessionCount() != 1 {
+		t.Fatalf("sessionCount = %d after rejected ChangePassword, want 1", e.fake.sessionCount())
+	}
+
+	// Обратная совместимость: старый хэш пароля короче 8 символов всё ещё проходит VerifyPassword/Login.
+	legacyPHC, err := e.svc.Hasher().Hash(ctx, "old55")
+	if err != nil {
+		t.Fatalf("hash legacy: %v", err)
+	}
+	if _, err := e.fake.CreateUser(ctx, store.NewUser{EmailNormalized: "legacy@example.com", PasswordHash: legacyPHC}); err != nil {
+		t.Fatalf("seed legacy user: %v", err)
+	}
+	if _, err := e.svc.VerifyPassword(ctx, "legacy@example.com", "old55"); err != nil {
+		t.Fatalf("VerifyPassword legacy <8 chars: %v", err)
+	}
+	if _, err := e.svc.Login(ctx, "legacy@example.com", "old55"); err != nil {
+		t.Fatalf("Login legacy <8 chars: %v", err)
+	}
+}
+
+func TestResendEmailConfirmation(t *testing.T) {
+	e := newTestEnv(t)
+	ctx := context.Background()
+
+	// Невалидный и неизвестный email: всегда nil, писем нет.
+	if err := e.svc.ResendEmailConfirmation(ctx, "not-an-email"); err != nil {
+		t.Fatalf("invalid email: %v", err)
+	}
+	if err := e.svc.ResendEmailConfirmation(ctx, "ghost@example.com"); err != nil {
+		t.Fatalf("unknown email: %v", err)
+	}
+	if len(e.mail.find("confirm")) != 0 {
+		t.Fatalf("unexpected mails for invalid/unknown: %d", len(e.mail.find("confirm")))
+	}
+
+	// Активный неподтверждённый пользователь: письмо отправляется, токен работает.
+	if err := e.svc.Register(ctx, "resend@example.com", "password-123"); err != nil {
+		t.Fatalf("register: %v", err)
+	}
+	if len(e.mail.find("confirm")) != 1 {
+		t.Fatalf("initial confirm mails = %d, want 1", len(e.mail.find("confirm")))
+	}
+	if err := e.svc.ResendEmailConfirmation(ctx, "RESEND@example.com "); err != nil {
+		t.Fatalf("resend unverified: %v", err)
+	}
+	mails := e.mail.find("confirm")
+	if len(mails) != 2 {
+		t.Fatalf("confirm mails after resend = %d, want 2", len(mails))
+	}
+	if err := e.svc.ConfirmEmail(ctx, tokenFromActionURL(t, mails[1].url)); err != nil {
+		t.Fatalf("confirm via resent token: %v", err)
+	}
+
+	// Уже подтверждённый пользователь: nil, письмо НЕ шлётся.
+	if err := e.svc.ResendEmailConfirmation(ctx, "resend@example.com"); err != nil {
+		t.Fatalf("resend verified: %v", err)
+	}
+	if len(e.mail.find("confirm")) != 2 {
+		t.Fatalf("confirm mails after verified resend = %d, want 2", len(e.mail.find("confirm")))
+	}
+
+	// Soft-deleted неподтверждённый пользователь: nil, письмо НЕ шлётся.
+	if err := e.svc.Register(ctx, "del-resend@example.com", "password-123"); err != nil {
+		t.Fatalf("register deleted: %v", err)
+	}
+	delUser, _ := e.fake.userByEmailDirect("del-resend@example.com")
+	if err := e.fake.SoftDeleteUser(ctx, delUser.ID); err != nil {
+		t.Fatalf("soft delete: %v", err)
+	}
+	beforeDel := len(e.mail.find("confirm"))
+	if err := e.svc.ResendEmailConfirmation(ctx, "del-resend@example.com"); err != nil {
+		t.Fatalf("resend deleted: %v", err)
+	}
+	if len(e.mail.find("confirm")) != beforeDel {
+		t.Fatalf("deleted user must not receive confirmation email")
+	}
+
+	// Сбой Mailer: наружу всё равно nil (anti-enumeration).
+	if err := e.svc.Register(ctx, "err-resend@example.com", "password-123"); err != nil {
+		t.Fatalf("register err-resend: %v", err)
+	}
+	e.mail.err = errors.New("smtp down")
+	if err := e.svc.ResendEmailConfirmation(ctx, "err-resend@example.com"); err != nil {
+		t.Fatalf("resend with mailer failure must return nil, got %v", err)
+	}
+}
+
+func TestPendingTOTPBoundedEviction(t *testing.T) {
+	e := newTestEnv(t)
+	ctx := context.Background()
+	if e.svc.maxPending != maxPendingTOTP || maxPendingTOTP != 2048 {
+		t.Fatalf("default maxPending = %d, want %d (2048)", e.svc.maxPending, maxPendingTOTP)
+	}
+	e.svc.maxPending = 3
+
+	u := e.registerConfirmed(t, "bounded-totp@example.com", "password-123")
+	au := authUserFromStore(u)
+
+	ch1, err := e.svc.beginPending(ctx, au, "")
+	if err != nil {
+		t.Fatalf("beginPending 1: %v", err)
+	}
+	e.clock.Advance(time.Second)
+	ch2, err := e.svc.beginPending(ctx, au, "")
+	if err != nil {
+		t.Fatalf("beginPending 2: %v", err)
+	}
+	e.clock.Advance(time.Second)
+	ch3, err := e.svc.beginPending(ctx, au, "")
+	if err != nil {
+		t.Fatalf("beginPending 3: %v", err)
+	}
+	// Все 3 живы; 4-я запись обязана вытеснить самую старую (ch1).
+	e.clock.Advance(time.Second)
+	ch4, err := e.svc.beginPending(ctx, au, "")
+	if err != nil {
+		t.Fatalf("beginPending 4: %v", err)
+	}
+
+	e.svc.mu.Lock()
+	gotLen := len(e.svc.pending)
+	_, has1 := e.svc.pending[challengeKey(ch1)]
+	_, has2 := e.svc.pending[challengeKey(ch2)]
+	_, has3 := e.svc.pending[challengeKey(ch3)]
+	_, has4 := e.svc.pending[challengeKey(ch4)]
+	e.svc.mu.Unlock()
+	if gotLen != 3 || has1 || !has2 || !has3 || !has4 {
+		t.Fatalf("eviction state: len=%d has=(%v,%v,%v,%v), want len=3 (false,true,true,true)",
+			gotLen, has1, has2, has3, has4)
+	}
+
+	// После истечения ch2 новая запись чистит истёкшую ch2, не трогая живые ch3/ch4.
+	e.clock.Advance(e.svc.cfg.PendingTOTPTTL - 2*time.Second + time.Millisecond)
+	ch5, err := e.svc.beginPending(ctx, au, "")
+	if err != nil {
+		t.Fatalf("beginPending 5: %v", err)
+	}
+	e.svc.mu.Lock()
+	gotLen = len(e.svc.pending)
+	_, has2 = e.svc.pending[challengeKey(ch2)]
+	_, has3 = e.svc.pending[challengeKey(ch3)]
+	_, has4 = e.svc.pending[challengeKey(ch4)]
+	_, has5 := e.svc.pending[challengeKey(ch5)]
+	e.svc.mu.Unlock()
+	if gotLen != 3 || has2 || !has3 || !has4 || !has5 {
+		t.Fatalf("expired purge before eviction: len=%d has2=%v has3=%v has4=%v has5=%v",
+			gotLen, has2, has3, has4, has5)
 	}
 }

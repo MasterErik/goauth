@@ -224,6 +224,10 @@ Atlas применённые так миграции не знает, для к�
 | Переменная | Обязательна | Дефолт | Смысл |
 |---|---|---|---|
 | `DATABASE_URL` | да | — | DSN PostgreSQL |
+| `DB_MAX_CONNS` | нет | `3` | максимум соединений пула `pgxpool` (`>= 1`) |
+| `DB_MIN_CONNS` | нет | `0` | минимум idle-соединений пула `pgxpool` (`0 <= DB_MIN_CONNS <= DB_MAX_CONNS`) |
+| `DB_MAX_CONN_IDLE_TIME` | нет | `1m` | время жизни простоявшего соединения в пуле (`> 0`) |
+| `DB_HEALTH_CHECK_PERIOD` | нет | `5m` | период health-check пула `pgxpool` (`> 0`) |
 | `ISSUER` | да | — | issuer OIDC (`http(s)`); схема, host и эффективный порт обязаны совпадать с `BASE_URL` |
 | `BASE_URL` | да | — | абсолютный `http(s)` URL приложения (ссылки писем); схема, host и порт обязаны совпадать с `ISSUER` |
 | `APP_MASTER_KEY` | да | — | мастер-ключ конвертов (hex/base64, ≥32 байт) |

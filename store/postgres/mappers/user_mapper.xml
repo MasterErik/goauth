@@ -63,18 +63,26 @@
     </update>
 
     <!-- TOTP: атомарный инкремент счётчика неудач с блокировкой.
-         Счётчик не растёт, пока действует блокировка. -->
+         Счётчик не растёт, пока действует блокировка; если предыдущая
+         блокировка уже истекла, начинается новый цикл попыток (счётчик = 1). -->
     <update id="totpRegisterFailure">
         UPDATE auth.users
         SET totp_failed_attempts =
                 CASE WHEN totp_locked_until IS NOT NULL AND totp_locked_until > now()
                      THEN totp_failed_attempts
+                     WHEN totp_locked_until IS NOT NULL AND totp_locked_until &lt;= now()
+                     THEN 1
                      ELSE totp_failed_attempts + 1 END,
             totp_locked_until =
-                CASE WHEN (totp_locked_until IS NULL OR totp_locked_until &lt;= now())
-                          AND totp_failed_attempts + 1 &gt;= #{MaxAttempts}
+                CASE WHEN totp_locked_until IS NOT NULL AND totp_locked_until > now()
+                     THEN totp_locked_until
+                     WHEN totp_locked_until IS NOT NULL AND totp_locked_until &lt;= now()
+                     THEN CASE WHEN #{MaxAttempts} &lt;= 1
+                               THEN now() + (#{LockoutSeconds} * interval '1 second')
+                               ELSE NULL END
+                     WHEN totp_failed_attempts + 1 &gt;= #{MaxAttempts}
                      THEN now() + (#{LockoutSeconds} * interval '1 second')
-                     ELSE totp_locked_until END,
+                     ELSE NULL END,
             updated_at = now()
         WHERE id = #{UserID}
         RETURNING totp_failed_attempts, totp_locked_until

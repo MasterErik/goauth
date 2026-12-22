@@ -4,13 +4,17 @@
 package web
 
 import (
+	"context"
 	"fmt"
 	"html/template"
 	"io"
 	"log/slog"
 	"net/http"
 	"net/url"
+	"time"
 )
+
+const healthCheckTimeout = 2 * time.Second
 
 type templates struct {
 	tpl *template.Template
@@ -122,5 +126,15 @@ func (s *Server) notFound(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) health(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+	if check := s.cfg.cfg.HealthCheck; check != nil {
+		ctx, cancel := context.WithTimeout(r.Context(), healthCheckTimeout)
+		defer cancel()
+		if err := check(ctx); err != nil {
+			slog.Warn("health check failed")
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_, _ = w.Write([]byte("unavailable"))
+			return
+		}
+	}
 	_, _ = w.Write([]byte("ok"))
 }
