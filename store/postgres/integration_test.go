@@ -1431,3 +1431,132 @@ func TestCleanupExpiredEmailTokens(t *testing.T) {
 		t.Errorf("live email token must survive cleanup, rows = %d", n)
 	}
 }
+
+// --- Атомарная ротация ключа подписи (EnsureOrRotateSigningKey) ---------------
+
+func TestEnsureOrRotateSigningKey(t *testing.T) {
+	ctx := context.Background()
+	if _, err := testDB.pool.Exec(ctx, `DELETE FROM auth.signing_keys`); err != nil {
+		t.Fatalf("clean keys: %v", err)
+	}
+
+	var genMu sync.Mutex
+	genCalls := 0
+	gen := func(ttl time.Duration) func() (store.NewSigningKey, error) {
+		return func() (store.NewSigningKey, error) {
+			genMu.Lock()
+			genCalls++
+			seq := genCalls
+			genMu.Unlock()
+			now := time.Now()
+			return store.NewSigningKey{
+				KID:           fmt.Sprintf("rot-%d-%d", now.UnixNano(), seq),
+				Alg:           "RS256",
+				NotBefore:     now.Add(-time.Minute),
+				ExpiresAt:     now.Add(ttl),
+				PublicKey:     "pub",
+				PrivateKeyEnc: []byte{1, 2, 3},
+			}, nil
+		}
+	}
+
+	// 1. Пустая таблица: создаёт первый ключ k1 (TTL 2h, overlap 1h).
+	k1, err := testDB.EnsureOrRotateSigningKey(ctx, time.Hour, gen(2*time.Hour))
+	if err != nil {
+		t.Fatalf("initial ensure/rotate: %v", err)
+	}
+	if genCalls != 1 {
+		t.Fatalf("genCalls = %d, want 1", genCalls)
+	}
+
+	// 2. Остаток жизни > overlap (2h > 1h): возвращает k1 без вызова generate.
+	k1Again, err := testDB.EnsureOrRotateSigningKey(ctx, time.Hour, gen(2*time.Hour))
+	if err != nil {
+		t.Fatalf("fresh ensure/rotate: %v", err)
+	}
+	if k1Again.KID != k1.KID || genCalls != 1 {
+		t.Fatalf("got kid=%q genCalls=%d, want kid=%q genCalls=1", k1Again.KID, genCalls, k1.KID)
+	}
+
+	// 3. Остаток жизни <= overlap: параллельные вызовы атомарно переводят k1 в
+	// retired и создают ровно один новый активный ключ k2.
+	if _, err := testDB.pool.Exec(ctx,
+		`UPDATE auth.signing_keys SET expires_at = now() + interval '30 minutes' WHERE kid = $1`,
+		k1.KID); err != nil {
+		t.Fatalf("shrink k1 expires_at: %v", err)
+	}
+	const n = 8
+	kids := make([]string, n)
+	errs := make([]error, n)
+	var wg sync.WaitGroup
+	for i := 0; i < n; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			key, err := testDB.EnsureOrRotateSigningKey(ctx, time.Hour, gen(2*time.Hour))
+			kids[i] = key.KID
+			errs[i] = err
+		}(i)
+	}
+	wg.Wait()
+	for i := 0; i < n; i++ {
+		if errs[i] != nil {
+			t.Fatalf("parallel rotate %d: %v", i, errs[i])
+		}
+		if kids[i] == "" || kids[i] == k1.KID || kids[i] != kids[0] {
+			t.Fatalf("parallel rotate kids = %v (old=%q)", kids, k1.KID)
+		}
+	}
+	if genCalls != 2 {
+		t.Fatalf("genCalls after parallel rotation = %d, want 2", genCalls)
+	}
+	var oldStatus string
+	if err := testDB.pool.QueryRow(ctx,
+		`SELECT status FROM auth.signing_keys WHERE kid = $1`, k1.KID).Scan(&oldStatus); err != nil {
+		t.Fatalf("query k1 status: %v", err)
+	}
+	if oldStatus != "retired" {
+		t.Fatalf("k1 status = %q, want retired", oldStatus)
+	}
+}
+
+// --- Ленивая чистка истёкших сессий (CleanupExpiredSessions) -----------------
+
+func TestCleanupExpiredSessions(t *testing.T) {
+	ctx := context.Background()
+	u := mustCreateUser(t, uniqueEmail("cleanup-sess"))
+	expHash := store.HashToken("cleanup-sess-exp-" + u.Sub)
+	liveHash := store.HashToken("cleanup-sess-live-" + u.Sub)
+
+	if _, err := testDB.CreateSession(ctx, store.NewSession{
+		TokenHash: expHash, Sub: u.Sub,
+		AuthTime: time.Now().Add(-2 * time.Hour), ExpiresAt: time.Now().Add(-time.Second),
+	}); err != nil {
+		t.Fatalf("create expired session: %v", err)
+	}
+	if _, err := testDB.CreateSession(ctx, store.NewSession{
+		TokenHash: liveHash, Sub: u.Sub,
+		AuthTime: time.Now(), ExpiresAt: time.Now().Add(time.Hour),
+	}); err != nil {
+		t.Fatalf("create live session: %v", err)
+	}
+
+	if err := testDB.CleanupExpiredSessions(ctx); err != nil {
+		t.Fatalf("CleanupExpiredSessions: %v", err)
+	}
+	var n int
+	if err := testDB.pool.QueryRow(ctx,
+		`SELECT count(*) FROM auth.sessions WHERE id_hash = $1`, expHash).Scan(&n); err != nil {
+		t.Fatalf("count expired session: %v", err)
+	}
+	if n != 0 {
+		t.Errorf("expired session must be deleted, rows = %d", n)
+	}
+	if err := testDB.pool.QueryRow(ctx,
+		`SELECT count(*) FROM auth.sessions WHERE id_hash = $1`, liveHash).Scan(&n); err != nil {
+		t.Fatalf("count live session: %v", err)
+	}
+	if n != 1 {
+		t.Errorf("live session must survive cleanup, rows = %d", n)
+	}
+}

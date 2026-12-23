@@ -17,7 +17,8 @@ import (
 const healthCheckTimeout = 2 * time.Second
 
 type templates struct {
-	tpl *template.Template
+	tpl      *template.Template
+	styleCSS []byte
 }
 
 type linkedIdentityView struct {
@@ -91,7 +92,11 @@ func parseTemplates() (*templates, error) {
 	if err != nil {
 		return nil, fmt.Errorf("parse: %w", err)
 	}
-	return &templates{tpl: tpl}, nil
+	styleCSS, err := templateFS.ReadFile("assets/style.css")
+	if err != nil {
+		return nil, fmt.Errorf("read style.css: %w", err)
+	}
+	return &templates{tpl: tpl, styleCSS: styleCSS}, nil
 }
 
 // render пишет страницу шаблоном name.
@@ -109,13 +114,14 @@ func (s *Server) renderPage(w http.ResponseWriter, status int, name string, data
 }
 
 func (s *Server) assetStylesheet(w http.ResponseWriter, r *http.Request) {
-	w.Header().Set("Content-Type", "text/css; charset=utf-8")
-	b, err := templateFS.ReadFile("assets/style.css")
-	if err != nil {
+	if s.tpl == nil || len(s.tpl.styleCSS) == 0 {
 		http.NotFound(w, r)
 		return
 	}
-	_, _ = w.Write(b)
+	w.Header().Set("Content-Type", "text/css; charset=utf-8")
+	w.Header().Set("Cache-Control", "public, max-age=3600")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	_, _ = w.Write(s.tpl.styleCSS)
 }
 
 func (s *Server) notFound(w http.ResponseWriter, r *http.Request) {

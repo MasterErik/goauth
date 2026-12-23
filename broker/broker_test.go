@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"net/http"
 	"net/url"
 	"strings"
 	"sync"
@@ -1719,4 +1720,75 @@ func TestPendingTOTPBoundedEviction(t *testing.T) {
 		t.Fatalf("expired purge before eviction: len=%d has2=%v has3=%v has4=%v has5=%v",
 			gotLen, has2, has3, has4, has5)
 	}
+}
+
+func TestDefaultUpstreamTransport(t *testing.T) {
+	t.Run("NewAuthService configures compact cloned transport by default", func(t *testing.T) {
+		defaultBase, _ := http.DefaultTransport.(*http.Transport)
+		var origMaxIdle int
+		var origIdleTimeout time.Duration
+		if defaultBase != nil {
+			origMaxIdle = defaultBase.MaxIdleConns
+			origIdleTimeout = defaultBase.IdleConnTimeout
+		}
+
+		e := newTestEnv(t)
+		client := e.svc.upstreamClient()
+		if client == nil {
+			t.Fatal("upstreamClient() = nil")
+		}
+		tr, ok := client.Transport.(*http.Transport)
+		if !ok || tr == nil {
+			t.Fatalf("Transport = %T, want non-nil *http.Transport", client.Transport)
+		}
+		if tr == defaultBase {
+			t.Fatal("default upstream transport must not alias http.DefaultTransport")
+		}
+		if tr.MaxIdleConns != 8 {
+			t.Fatalf("MaxIdleConns = %d, want 8", tr.MaxIdleConns)
+		}
+		if tr.MaxIdleConnsPerHost != 2 {
+			t.Fatalf("MaxIdleConnsPerHost = %d, want 2", tr.MaxIdleConnsPerHost)
+		}
+		if tr.IdleConnTimeout != 30*time.Second {
+			t.Fatalf("IdleConnTimeout = %s, want 30s", tr.IdleConnTimeout)
+		}
+		if tr.TLSHandshakeTimeout != 5*time.Second {
+			t.Fatalf("TLSHandshakeTimeout = %s, want 5s", tr.TLSHandshakeTimeout)
+		}
+		if !tr.ForceAttemptHTTP2 {
+			t.Fatal("ForceAttemptHTTP2 = false, want true")
+		}
+		if defaultBase != nil && (defaultBase.MaxIdleConns != origMaxIdle || defaultBase.IdleConnTimeout != origIdleTimeout) {
+			t.Fatal("http.DefaultTransport was mutated")
+		}
+	})
+
+	t.Run("explicit HTTPClient is preserved", func(t *testing.T) {
+		fake := newFakeStore()
+		custom := &http.Client{Timeout: 42 * time.Second}
+		cfg := DefaultConfig()
+		cfg.BaseURL = "https://auth.example.com"
+		cfg.Mailer = &fakeMailer{}
+		cfg.Users, cfg.Sessions, cfg.Refresh, cfg.EmailTokens, cfg.Totp = fake, fake, fake, fake, fake
+		cfg.Hasher = fastHasher(t, 64)
+		cfg.Keyring = testKeyring(t)
+		cfg.HTTPClient = custom
+		svc, err := NewAuthService(cfg)
+		if err != nil {
+			t.Fatalf("NewAuthService: %v", err)
+		}
+		if svc.upstreamClient() != custom {
+			t.Fatalf("upstreamClient() did not preserve explicit HTTPClient")
+		}
+	})
+
+	t.Run("non-Transport base falls back safely", func(t *testing.T) {
+		tr := cloneUpstreamTransport(nil)
+		if tr.MaxIdleConns != 8 || tr.MaxIdleConnsPerHost != 2 ||
+			tr.IdleConnTimeout != 30*time.Second || tr.TLSHandshakeTimeout != 5*time.Second ||
+			!tr.ForceAttemptHTTP2 {
+			t.Fatalf("fallback transport = %+v", tr)
+		}
+	})
 }

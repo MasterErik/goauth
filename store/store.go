@@ -243,6 +243,15 @@ type KeyStore interface {
 	RetireSigningKey(ctx context.Context, kid string) error
 }
 
+// SigningKeyRotator — опциональный интерфейс атомарного обеспечения и ротации
+// активного ключа подписи под advisory-lock в одной транзакции: просроченные
+// active-ключи переводятся в retired; при остатке жизни > overlap возвращается
+// существующий активный ключ без вызова generate; иначе текущий ключ
+// переводится в retired и вставляется новый активный ключ.
+type SigningKeyRotator interface {
+	EnsureOrRotateSigningKey(ctx context.Context, overlap time.Duration, generate func() (NewSigningKey, error)) (SigningKey, error)
+}
+
 // EmailTokenKind — вид одноразового email-токена (совпадает с CHECK в БД).
 type EmailTokenKind string
 
@@ -394,6 +403,11 @@ type FederatedIdentityLister interface {
 type SessionToucher interface {
 	TouchSessionLastSeen(ctx context.Context, tokenHash []byte, now time.Time) error
 	RevokeSessionByTokenHash(ctx context.Context, tokenHash []byte) error
+}
+
+// SessionCleaner — ленивая чистка истёкших stateful-сессий батчами.
+type SessionCleaner interface {
+	CleanupExpiredSessions(ctx context.Context) error
 }
 
 // RuntimeCleaner — ленивая чистка истёкших runtime-строк OP-адаптера.

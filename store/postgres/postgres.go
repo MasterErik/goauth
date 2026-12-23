@@ -39,6 +39,13 @@ const (
 // tokenEntropy — байтов энтропии в сырых токенах/sub/family_id.
 const tokenEntropy = 32
 
+// Ёмкость кэшей prepared statements и описаний pgx на соединение:
+// у нас ~55 статических SQL-запросов в XML-мапперах, 64 достаточно вместо дефолта 512.
+const (
+	statementCacheCapacity   = 64
+	descriptionCacheCapacity = 64
+)
+
 var nextDriverID atomic.Uint64
 
 // instanceDriver привязывает конкретный *pgxpool.Pool к уникальному имени
@@ -145,6 +152,15 @@ var (
 	_ store.PasswordResetter       = (*DB)(nil)
 )
 
+func applyPoolConfig(poolCfg *pgxpool.Config, cfg PoolConfig) {
+	poolCfg.MaxConns = cfg.MaxConns
+	poolCfg.MinConns = cfg.MinConns
+	poolCfg.MaxConnIdleTime = cfg.MaxConnIdleTime
+	poolCfg.HealthCheckPeriod = cfg.HealthCheckPeriod
+	poolCfg.ConnConfig.StatementCacheCapacity = statementCacheCapacity
+	poolCfg.ConnConfig.DescriptionCacheCapacity = descriptionCacheCapacity
+}
+
 // Open поднимает pgxpool по DSN и создаёт juice-движок с XML-мапперами.
 // Соединения выделяются из pgxpool; stdlib.GetPoolConnector(pool) вызывает
 // pool.Acquire в Connect() и pconn.Release() только в (*Conn).Close(),
@@ -158,10 +174,7 @@ func Open(ctx context.Context, dsn string, cfg PoolConfig) (*DB, error) {
 	if err != nil {
 		return nil, fmt.Errorf("postgres: parse dsn: %w", err)
 	}
-	poolCfg.MaxConns = cfg.MaxConns
-	poolCfg.MinConns = cfg.MinConns
-	poolCfg.MaxConnIdleTime = cfg.MaxConnIdleTime
-	poolCfg.HealthCheckPeriod = cfg.HealthCheckPeriod
+	applyPoolConfig(poolCfg, cfg)
 
 	pool, err := pgxpool.NewWithConfig(ctx, poolCfg)
 	if err != nil {

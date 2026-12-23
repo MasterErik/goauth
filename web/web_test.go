@@ -3151,3 +3151,114 @@ func TestHealthzWithHealthCheck(t *testing.T) {
 		}
 	})
 }
+
+func TestStyleCSSCacheHeaders(t *testing.T) {
+	env := newWebEnv(t)
+	if len(env.server.tpl.styleCSS) == 0 {
+		t.Fatal("styleCSS was not preloaded during parseTemplates")
+	}
+	for i := 0; i < 2; i++ {
+		resp := env.get(t, "/assets/style.css")
+		body := bodyOf(t, resp)
+		mustStatus(t, resp, http.StatusOK, "style.css")
+		if ct := resp.Header.Get("Content-Type"); ct != "text/css; charset=utf-8" {
+			t.Fatalf("Content-Type = %q, want text/css; charset=utf-8", ct)
+		}
+		if cc := resp.Header.Get("Cache-Control"); cc != "public, max-age=3600" {
+			t.Fatalf("Cache-Control = %q, want public, max-age=3600", cc)
+		}
+		if nosniff := resp.Header.Get("X-Content-Type-Options"); nosniff != "nosniff" {
+			t.Fatalf("X-Content-Type-Options = %q, want nosniff", nosniff)
+		}
+		if body != string(env.server.tpl.styleCSS) {
+			t.Fatalf("style.css body mismatch on request %d", i+1)
+		}
+	}
+}
+
+func TestKeysEndpointCacheControlAndTokenNoStore(t *testing.T) {
+	env := newWebEnv(t)
+
+	keysPath := env.server.cfg.cfg.Provider.KeysEndpoint().Relative()
+	resp := env.get(t, keysPath)
+	body := bodyOf(t, resp)
+	mustStatus(t, resp, http.StatusOK, "GET "+keysPath)
+	if cc := resp.Header.Get("Cache-Control"); cc != "public, max-age=300" {
+		t.Fatalf("GET %s Cache-Control = %q, want public, max-age=300", keysPath, cc)
+	}
+	var jwks struct {
+		Keys []json.RawMessage `json:"keys"`
+	}
+	if err := json.Unmarshal([]byte(body), &jwks); err != nil {
+		t.Fatalf("decode JWKS: %v", err)
+	}
+
+	// Non-GET на JWKS не получает кэшируемый заголовок.
+	reqPost, err := http.NewRequest(http.MethodPost, env.srv.URL+keysPath, nil)
+	if err != nil {
+		t.Fatalf("new POST keys: %v", err)
+	}
+	respPost, err := env.client.Do(reqPost)
+	if err != nil {
+		t.Fatalf("POST %s: %v", keysPath, err)
+	}
+	_ = respPost.Body.Close()
+	if cc := respPost.Header.Get("Cache-Control"); cc == "public, max-age=300" {
+		t.Fatalf("POST %s unexpectedly got public Cache-Control: %q", keysPath, cc)
+	}
+
+	// /oauth/token обязан сохранять Cache-Control: no-store.
+	reqTok, err := http.NewRequest(http.MethodPost, env.srv.URL+"/oauth/token", strings.NewReader("grant_type=authorization_code&code=x&client_id="+testClientID))
+	if err != nil {
+		t.Fatalf("new POST token: %v", err)
+	}
+	reqTok.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	respTok, err := env.client.Do(reqTok)
+	if err != nil {
+		t.Fatalf("POST /oauth/token: %v", err)
+	}
+	_ = respTok.Body.Close()
+	if cc := respTok.Header.Get("Cache-Control"); cc != "no-store" {
+		t.Fatalf("POST /oauth/token Cache-Control = %q, want no-store", cc)
+	}
+}
+
+func TestTrustedProxiesPreparsedCIDRInRateLimit(t *testing.T) {
+	env := newWebEnvWebOpt(t, nil, func(cfg *Config) {
+		cfg.TrustedProxies = map[string]bool{"10.0.0.0/8": true}
+		cfg.LoginRatePerMinute = 2
+		cfg.LoginRateBurst = 2
+	})
+	mux := http.NewServeMux()
+	env.server.Mount(mux)
+
+	sendFrom := func(remoteAddr, xff, email string) int {
+		form := url.Values{"email": {email}, "password": {"wrong"}}.Encode()
+		req := httptest.NewRequest(http.MethodPost, "/login", strings.NewReader(form))
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		req.Header.Set("Sec-Fetch-Site", "same-origin")
+		req.RemoteAddr = remoteAddr
+		if xff != "" {
+			req.Header.Set("X-Forwarded-For", xff)
+		}
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, req)
+		return rec.Code
+	}
+
+	// Два запроса от одного клиента за доверенным CIDR-прокси (разные email,
+	// чтобы тестировать именно IP-лимитер, не per-identity) исчерпывают burst=2.
+	if st := sendFrom("10.20.30.40:5555", "198.51.100.1", "u1@example.com"); st == http.StatusTooManyRequests {
+		t.Fatalf("1st request unexpectedly rate-limited")
+	}
+	if st := sendFrom("10.20.30.40:5556", "198.51.100.1", "u2@example.com"); st == http.StatusTooManyRequests {
+		t.Fatalf("2nd request unexpectedly rate-limited")
+	}
+	if st := sendFrom("10.20.30.40:5557", "198.51.100.1", "u3@example.com"); st != http.StatusTooManyRequests {
+		t.Fatalf("3rd request from same XFF IP: status = %d, want 429", st)
+	}
+	// Другой XFF-клиент через тот же прокси получает собственный бакет.
+	if st := sendFrom("10.20.30.40:5558", "198.51.100.2", "u4@example.com"); st == http.StatusTooManyRequests {
+		t.Fatalf("distinct XFF client unexpectedly throttled")
+	}
+}

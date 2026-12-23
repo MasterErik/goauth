@@ -8,6 +8,7 @@ package ratelimit
 import (
 	"net"
 	"net/http"
+	"net/netip"
 	"strings"
 	"sync"
 
@@ -98,71 +99,151 @@ func (g *Registry) Len() int {
 	return len(g.ltrs)
 }
 
-// ClientIP — IP клиента с учётом доверенных прокси: X-Forwarded-For
-// учитывается только если удалённый адрес — доверенный прокси; иначе —
-// RemoteAddr. При наличии X-Forwarded-For цепочка просматривается справа налево:
-// выбирается крайний правый валидный IP, не входящий в trustedProxies
+// TrustedProxies — предразобранный набор доверенных IP-адресов и
+// CIDR-префиксов для извлечения клиентского IP из X-Forwarded-For без
+// net.ParseCIDR на каждый входящий HTTP-запрос.
+type TrustedProxies struct {
+	addrs    map[netip.Addr]struct{}
+	prefixes []netip.Prefix
+}
+
+// NewTrustedProxies один раз разбирает карту доверенных IP/CIDR
+// (значения false и невалидные записи пропускаются).
+func NewTrustedProxies(raw map[string]bool) *TrustedProxies {
+	tp := &TrustedProxies{}
+	if len(raw) == 0 {
+		return tp
+	}
+	for entry, enabled := range raw {
+		if !enabled {
+			continue
+		}
+		s := strings.TrimSpace(entry)
+		if s == "" {
+			continue
+		}
+		if strings.Contains(s, "/") {
+			p, err := netip.ParsePrefix(s)
+			if err != nil {
+				continue
+			}
+			if p.Addr().Is4In6() && p.Bits() >= 96 {
+				p = netip.PrefixFrom(p.Addr().Unmap(), p.Bits()-96)
+			}
+			tp.prefixes = append(tp.prefixes, p.Masked())
+			continue
+		}
+		ip, ok := parseAddr(s)
+		if !ok {
+			continue
+		}
+		if tp.addrs == nil {
+			tp.addrs = make(map[netip.Addr]struct{})
+		}
+		tp.addrs[ip] = struct{}{}
+	}
+	return tp
+}
+
+func (tp *TrustedProxies) isEmpty() bool {
+	return tp == nil || (len(tp.addrs) == 0 && len(tp.prefixes) == 0)
+}
+
+// Contains сообщает, входит ли ip в предразобранный список доверенных
+// адресов или CIDR-префиксов.
+func (tp *TrustedProxies) Contains(ip netip.Addr) bool {
+	if tp.isEmpty() || !ip.IsValid() {
+		return false
+	}
+	ip = ip.Unmap()
+	if _, ok := tp.addrs[ip]; ok {
+		return true
+	}
+	for _, p := range tp.prefixes {
+		if p.Contains(ip) {
+			return true
+		}
+	}
+	return false
+}
+
+// ClientIP — IP клиента с учётом предразобранных доверенных прокси:
+// X-Forwarded-For учитывается только если удалённый адрес — доверенный прокси;
+// иначе — RemoteAddr. При наличии X-Forwarded-For цепочка просматривается
+// справа налево: выбирается крайний правый валидный IP, не входящий в tp
 // (безопасно при append-прокси; если все хопы доверенные — берётся крайний
 // левый валидный IP или RemoteAddr). IPv6 агрегируется до /64 (anti-rotation по /128).
-func ClientIP(r *http.Request, trustedProxies map[string]bool) string {
+func (tp *TrustedProxies) ClientIP(r *http.Request) string {
 	host, _, err := net.SplitHostPort(r.RemoteAddr)
 	if err != nil {
 		host = r.RemoteAddr
 	}
-	ip := net.ParseIP(strings.TrimSpace(host))
-	if ip == nil {
+	ip, ok := parseAddr(host)
+	if !ok {
 		return host
 	}
-	if len(trustedProxies) > 0 && trustedProxy(ip, trustedProxies) {
+	if !tp.isEmpty() && tp.Contains(ip) {
 		if values := r.Header.Values("X-Forwarded-For"); len(values) > 0 {
-			fwd := strings.Join(values, ",")
-			parts := strings.Split(fwd, ",")
-			var leftmostValid net.IP
-			var untrusted net.IP
-			for i := len(parts) - 1; i >= 0; i-- {
-				p := strings.TrimSpace(parts[i])
-				if p == "" {
-					continue
-				}
-				cip := net.ParseIP(p)
-				if cip == nil {
-					continue
-				}
-				leftmostValid = cip
-				if !trustedProxy(cip, trustedProxies) {
-					untrusted = cip
-					break
+			var leftmostValid netip.Addr
+			var hasLeftmost bool
+			var untrusted netip.Addr
+			var hasUntrusted bool
+			for vi := len(values) - 1; vi >= 0 && !hasUntrusted; vi-- {
+				v := values[vi]
+				for v != "" {
+					var part string
+					if idx := strings.LastIndexByte(v, ','); idx >= 0 {
+						part = v[idx+1:]
+						v = v[:idx]
+					} else {
+						part = v
+						v = ""
+					}
+					cip, ok := parseAddr(part)
+					if !ok {
+						continue
+					}
+					leftmostValid = cip
+					hasLeftmost = true
+					if !tp.Contains(cip) {
+						untrusted = cip
+						hasUntrusted = true
+						break
+					}
 				}
 			}
-			if untrusted != nil {
+			if hasUntrusted {
 				ip = untrusted
-			} else if leftmostValid != nil {
+			} else if hasLeftmost {
 				ip = leftmostValid
 			}
 		}
 	}
-	if ip.To4() == nil && ip.To16() != nil {
+	if ip.Is6() {
 		// IPv6: ключ — /64 префикс.
-		b := ip.To16()
-		mask := net.CIDRMask(64, 128)
-		network := b.Mask(mask)
-		return network.String()
+		if p, err := ip.Prefix(64); err == nil {
+			return p.Addr().String()
+		}
 	}
 	return ip.String()
 }
 
-func trustedProxy(ip net.IP, trusted map[string]bool) bool {
-	if trusted[ip.String()] {
-		return true
+func parseAddr(raw string) (netip.Addr, bool) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return netip.Addr{}, false
 	}
-	for cidr := range trusted {
-		if strings.Contains(cidr, "/") {
-			if _, network, err := net.ParseCIDR(cidr); err == nil && network.Contains(ip) {
-				return true
-			}
-		}
+	ip, err := netip.ParseAddr(s)
+	if err != nil || ip.Zone() != "" {
+		return netip.Addr{}, false
 	}
-	return false
+	return ip.Unmap(), true
+}
+
+// ClientIP — обратно-совместимая обёртка над TrustedProxies.ClientIP.
+// Для горячих путей используйте NewTrustedProxies(...).ClientIP(r).
+func ClientIP(r *http.Request, trustedProxies map[string]bool) string {
+	return NewTrustedProxies(trustedProxies).ClientIP(r)
 }
 
 // Key нормализует произвольный идентификатор аккаунта/email в ключ

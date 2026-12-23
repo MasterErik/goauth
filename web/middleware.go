@@ -105,17 +105,24 @@ func (s *Server) allowIdentity(identity string) bool {
 }
 
 // opEndpoints оборачивает zitadel OP-handler: Cache-Control: no-store
-// на всех ответах /token (RFC 6749 §5.1 — токены в ответе), MaxBytesReader
+// на всех ответах /token (RFC 6749 §5.1 — токены в ответе),
+// Cache-Control: public, max-age=300 на GET JWKS-endpoint, MaxBytesReader
 // с 413 на oversized body и rate limiting по client_id (высокая квота,
 // не по IP — машины, не люди). Защита безусловна для любого POST /token,
 // независимо от Content-Type: ParseForm вызывается всегда (для не-form CT
 // он парсит только query, тело не читается) — client_id из query тоже
 // лимитируется, а MaxBytesReader навешивается до передачи в OP-хендлер.
 func (s *Server) opEndpoints(next http.Handler) http.Handler {
+	var keysPath string
+	if s.cfg.cfg.Provider != nil && s.cfg.cfg.Provider.KeysEndpoint() != nil {
+		keysPath = s.cfg.cfg.Provider.KeysEndpoint().Relative()
+	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		isToken := strings.HasSuffix(r.URL.Path, "/token")
 		if isToken {
 			noStore(w)
+		} else if keysPath != "" && r.Method == http.MethodGet && r.URL.Path == keysPath {
+			w.Header().Set("Cache-Control", "public, max-age=300")
 		}
 		if isToken && r.Method == http.MethodPost {
 			r.Body = http.MaxBytesReader(w, r.Body, maxBodyBytes)
@@ -140,7 +147,7 @@ func (s *Server) opEndpoints(next http.Handler) http.Handler {
 				// валидный client_id — свой собственный бакет.
 				key := r.Form.Get("client_id")
 				if key == "" {
-					key = "client:unknown|" + ratelimit.ClientIP(r, s.cfg.cfg.TrustedProxies)
+					key = "client:unknown|" + s.trustedProxies.ClientIP(r)
 				} else {
 					key = "client:" + key
 				}

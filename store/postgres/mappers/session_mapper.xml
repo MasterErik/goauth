@@ -30,6 +30,16 @@
         WHERE sub = (SELECT sub FROM auth.users WHERE id = #{UserID})
     </delete>
 
+    <!-- Ленивая чистка истёкших сессий батчами ≤1000. -->
+    <delete id="sessionCleanupExpired">
+        DELETE FROM auth.sessions
+        WHERE id IN (
+            SELECT id FROM auth.sessions
+            WHERE expires_at &lt;= now()
+            LIMIT 1000
+        )
+    </delete>
+
     <insert id="refreshInsert">
         INSERT INTO auth.refresh_tokens (family_id, user_id, token_hash, expires_at)
         VALUES (#{FamilyID}, #{UserID}, #{TokenHash}, now() + (#{TTLSeconds} * interval '1 second'))
@@ -72,10 +82,14 @@
         WHERE user_id = #{UserID} AND revoked_at IS NULL
     </update>
 
-    <!-- Ленивая чистка: только истёкшие; отозванные живут до expires_at. -->
+    <!-- Ленивая чистка: только истёкшие батчами ≤1000; отозванные живут до expires_at. -->
     <delete id="refreshCleanupExpired">
         DELETE FROM auth.refresh_tokens
-        WHERE expires_at &lt;= now()
+        WHERE id IN (
+            SELECT id FROM auth.refresh_tokens
+            WHERE expires_at &lt;= now()
+            LIMIT 1000
+        )
     </delete>
 
 </mapper>

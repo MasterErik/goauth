@@ -103,6 +103,63 @@ CGO_ENABLED=0 go build -trimpath -ldflags='-s -w' -o goauth-server ./cmd/server
 go test -race ./web/... ./oidc/... ./broker/... ./internal/...
 ```
 
+## Запуск в Docker
+
+В корне репозитория находится multi-stage `Dockerfile`: статический бинарь
+собирается в `golang:1.27.5-alpine` (`GOTOOLCHAIN=local`, `CGO_ENABLED=0`) и
+упаковывается в минимальный образ `gcr.io/distroless/static-debian12:nonroot`
+(содержит CA-сертификаты для HTTPS OAuth/SMTP TLS, `tzdata`, непривилегированного
+пользователя `nonroot:nonroot`, `HTTP_ADDR=:8080`, `GOMEMLIMIT=96MiB` и встроенный
+`HEALTHCHECK` через `/goauth-server -healthcheck`).
+
+`docker-compose.yml` в проекте не используется: контейнер подключается к внешней
+или локальной PostgreSQL (схема/миграции применяются отдельно — см. раздел
+«Миграции»).
+
+```bash
+# Сборка образа
+docker build -t goauth:local .
+
+# Запуск с жёстким лимитом памяти (без swap) и подключением к локальной PostgreSQL на хосте
+docker run --rm --name goauth \
+  --memory=128m --memory-swap=128m --cpus=2 \
+  --add-host=host.docker.internal:host-gateway \
+  -p 8080:8080 \
+  -e GOMEMLIMIT=96MiB \
+  -e DATABASE_URL='postgres://user:pass@host.docker.internal:5432/goauth?sslmode=disable' \
+  -e ISSUER='https://auth.example.com' \
+  -e BASE_URL='https://auth.example.com' \
+  -e APP_MASTER_KEY="$(openssl rand -hex 32)" \
+  goauth:local
+```
+
+Для передачи секретов из локального `.env` (он в `.gitignore`) можно использовать
+`--env-file .env` (в `DATABASE_URL` вместо `localhost` указать `host.docker.internal`
+для локальной БД на хосте либо адрес внешней PostgreSQL; для внешней БД флаг
+`--add-host=host.docker.internal:host-gateway` можно опустить). Равенство
+`--memory-swap=128m` и `--memory=128m` отключает swap контейнера.
+
+### Расчёт памяти под пик Argon2id
+
+Основной кратковременный пик RAM даёт параллельное хэширование паролей:
+
+```text
+пик Argon2id = PASSWORD_SEMAPHORE_CAP × ARGON_MEMORY_KIB
+```
+
+При дефолтах (`ARGON_MEMORY_KIB=19456`, т.е. 19 MiB на один вызов):
+
+- **`PASSWORD_SEMAPHORE_CAP=2` (дефолт):** пик Argon2id ≈ `38 MiB` (`2 × 19456 KiB`).
+  С учётом базового RSS Go runtime, стеков, буферов HTTP/TLS и кэшей пула БД
+  рекомендуется `--memory=128m --memory-swap=128m` и `GOMEMLIMIT=96MiB` (~75%
+  лимита контейнера, чтобы GC успевал освобождать память до cgroup OOM).
+- **`PASSWORD_SEMAPHORE_CAP=1`:** пик Argon2id ≈ `19 MiB` (`1 × 19456 KiB`).
+  Достаточно `--memory=96m --memory-swap=96m` и `GOMEMLIMIT=72MiB`.
+
+При увеличении `ARGON_MEMORY_KIB` или `PASSWORD_SEMAPHORE_CAP` пропорционально
+увеличивайте `--memory` / `--memory-swap` и держите `GOMEMLIMIT` на уровне ~75%
+от лимита контейнера.
+
 ## Миграции (Atlas, PostgreSQL): runbook
 
 Источник истины по схеме — декларативный `db/schema.hcl`;

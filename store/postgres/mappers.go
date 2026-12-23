@@ -54,6 +54,7 @@ const (
 	stSessionByTokenHash  = "goauth.session.sessionByTokenHash"
 	stSessionRotate       = "goauth.session.sessionRotate"
 	stSessionDeleteByUser = "goauth.session.sessionDeleteByUser"
+	stSessionCleanup      = "goauth.session.sessionCleanupExpired"
 	stRefreshInsert       = "goauth.session.refreshInsert"
 	stRefreshByHashLock   = "goauth.session.refreshByHashLock"
 	stRefreshMarkReplaced = "goauth.session.refreshMarkReplaced"

@@ -1,6 +1,6 @@
 # Архитектура goauth
 
-Статус: пост-аудит (D1b завершён). Единый источник правды по потоку авторизации, провайдерам,
+Статус: пост-аудит (D1b, этапы A и B завершены). Единый источник правды по потоку авторизации, провайдерам,
 токенам/сессиям и остановке процесса. Правила БД — `docs/database.md`,
 модель угроз — `docs/SECURITY.md`.
 
@@ -153,8 +153,20 @@ refresh-семьи (защита от double-submit), после `AuthCodeGrace`
 всю семью. Журнал ревизий Atlas живёт в отдельной схеме
 `atlas_schema_revisions` (не часть `auth`, не public — учёт в rollback,
 см. `docs/database.md`). Ключи подписи RS256 — `auth.signing_keys`,
-приватный ключ в AES-GCM конверте; JWKS отдаёт только публичные компоненты.
+приватный ключ в AES-GCM конверте; JWKS отдаёт только публичные компоненты
+с явным `Cache-Control` для снижения повторных запросов. В `oidc.Storage`
+методы `SigningKey` и `KeySet` используют in-memory TTL-кэш на 1 минуту
+(чтобы не обращаться к БД и не расшифровывать RSA-ключ на каждую подпись
+или запрос JWKS); ротация истекающего активного ключа выполняется атомарно
+под транзакционным advisory-lock в PostgreSQL (`pg_advisory_xact_lock`),
+исключая гонки при одновременном старте/ротации нескольких инстансов.
 Отклонение `typ=JWT` vs RFC 9068 — `docs/SECURITY.md` §4.
+
+Исходящие runtime-запросы `broker` к внешним OAuth2/OIDC-провайдерам
+(token exchange, userinfo, emails, JWKS) используют выделенный компактный
+`http.Transport` с ограниченными idle-соединениями и таймаутами поверх
+`UPSTREAM_TIMEOUT` (стартовый OIDC Discovery в `cmd/server` выполняется
+однократно при инициализации под тем же `UPSTREAM_TIMEOUT`).
 
 ## HTTP-лимитеры и сессии
 
@@ -166,9 +178,17 @@ refresh-семьи (защита от double-submit), после `AuthCodeGrace`
 (`10/мин`, burst `10` — чтобы серверный TOTP lockout БД `5/15м`
 срабатывал раньше IP-429), `perIdentity` (`5/мин`),
 `perProfileIP`/`perOAuthIP`/`perConfirmIP`/`perIP` и `perClientToken`
-(`600/мин`, burst `100` на `/oauth/token`). Эндпоинт `/healthz` при
-заданном `web.Config.HealthCheck` (`db.Ping` в `cmd/server`) проверяет
-БД с таймаутом 2с и возвращает `503 unavailable` при ошибке.
+(`600/мин`, burst `100` на `/oauth/token`). Адреса/CIDR из
+`TRUSTED_PROXIES` предпарсятся один раз при инициализации (без повторного
+парсинга строк на каждый запрос). В `cmd/server` на `http.Server` выставлен
+`MaxHeaderBytes = 32 KiB`; на статическом `/assets/style.css` (и на JWKS)
+выставляется `Cache-Control` для кэширования публичных ресурсов (при
+сохранении `Cache-Control: no-store` на `/oauth/token`, `/profile` и
+страницах TOTP). Эндпоинт `/healthz` при заданном `web.Config.HealthCheck`
+(`db.Ping` в `cmd/server`) проверяет БД с таймаутом 2с и возвращает
+`503 unavailable` при ошибке; бинарь `cmd/server` также поддерживает флаг
+`-healthcheck` (локальный probe `/healthz` по `HTTP_ADDR` для `HEALTHCHECK`
+в distroless-контейнере без `curl`/`wget`).
 
 Stateful cookie `__Host-goauth-session`; в БД `auth.sessions` хранится
 sha256(token), auth_time, last_seen_at, expires_at. Idle 12ч
@@ -183,12 +203,16 @@ SIGINT/SIGTERM → `signal.NotifyContext` → `http.Server.Shutdown`
 (drain активных запросов, таймаут из конфига) → закрытие pgxpool.
 На обёртке `database/sql` поверх `pgxpool` выставляется `SetMaxIdleConns(0)`
 (возврат соединений напрямую в `pgxpool`, где действуют `DB_MAX_CONNS`,
-`DB_MIN_CONNS`, `DB_MAX_CONN_IDLE_TIME`, `DB_HEALTH_CHECK_PERIOD`).
+`DB_MIN_CONNS`, `DB_MAX_CONN_IDLE_TIME`, `DB_HEALTH_CHECK_PERIOD`), а на
+конфигурации `pgxpool` ограничиваются `StatementCacheCapacity = 64` и
+`DescriptionCacheCapacity = 64` для контроля RSS на соединение.
 Собственных фоновых горутин и тикеров нет: очистка истёкших записей
-(`email_tokens`, `oauth_codes`, `oauth_ephemeral_states`,
+(`sessions`, `email_tokens`, `oauth_codes`, `oauth_ephemeral_states`,
 `oidc_runtime_states`, `refresh_tokens`) выполняется лениво
 (`oidc.Storage.maybeCleanupRuntime` с троттлингом не чаще раза в 10 мин
-и вызовами `CleanupExpired*`), in-memory карты состояния (`authReqStore`,
+и вызовами `CleanupExpired*`; для `auth.refresh_tokens` удаление
+истёкших строк ограничено батчем `LIMIT 1000`, отозванные строки до
+`expires_at` не затрагиваются), in-memory карты состояния (`authReqStore`,
 `refreshMetaStore`, `accessMetaStore`, `usedCodeStore`,
 `AuthService.pending`) имеют жёсткие лимиты с ленивым purge и вытеснением
 самой старой записи, лимитеры — без тикеров; health-check pgxpool —
@@ -199,3 +223,6 @@ SIGINT/SIGTERM → `signal.NotifyContext` → `http.Server.Shutdown`
 Все секреты и параметры — env (`cmd/server/config.go`, таблица в
 README). Валидация fail-fast до открытия соединений; ошибки
 агрегируются. Несекретный `config.yaml` не используется (env-only).
+Контейнерная сборка описана в `Dockerfile` (`distroless/static-debian12:nonroot`,
+`GOMEMLIMIT=96MiB`, `HEALTHCHECK` через `/goauth-server -healthcheck`,
+без `docker-compose.yml`).

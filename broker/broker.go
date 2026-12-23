@@ -215,7 +215,7 @@ type Config struct {
 	// JWKSCacheTTL — срок жизни закэшированных JWKS-ключей per-provider.
 	// 0 => defaultJWKSCacheTTL (15 мин); < 0 => ErrInvalidConfig.
 	JWKSCacheTTL time.Duration
-	HTTPClient   *http.Client // nil => собственный &http.Client{} в AuthService (Timeout не задан, таймауты контекстные)
+	HTTPClient   *http.Client // nil => собственный &http.Client с компактным defaultUpstreamTransport (Timeout не задан, таймауты контекстные)
 	Now          func() time.Time
 }
 
@@ -337,7 +337,7 @@ func NewAuthService(cfg Config) (*AuthService, error) {
 	}
 	httpClient := cfg.HTTPClient
 	if httpClient == nil {
-		httpClient = &http.Client{}
+		httpClient = &http.Client{Transport: defaultUpstreamTransport()}
 	}
 	return &AuthService{
 		cfg:        cfg,
@@ -348,6 +348,27 @@ func NewAuthService(cfg Config) (*AuthService, error) {
 		maxPending: maxPendingTOTP,
 		httpClient: httpClient,
 	}, nil
+}
+
+// defaultUpstreamTransport возвращает компактную копию http.DefaultTransport
+// для upstream-вызовов (token exchange, userinfo, JWKS) вместо шаринга
+// глобального пула на 100 idle-соединений на 90с.
+func defaultUpstreamTransport() *http.Transport {
+	return cloneUpstreamTransport(http.DefaultTransport)
+}
+
+func cloneUpstreamTransport(base http.RoundTripper) *http.Transport {
+	var tr *http.Transport
+	if dt, ok := base.(*http.Transport); ok && dt != nil {
+		tr = dt.Clone()
+	} else {
+		tr = &http.Transport{ForceAttemptHTTP2: true}
+	}
+	tr.MaxIdleConns = 8
+	tr.MaxIdleConnsPerHost = 2
+	tr.IdleConnTimeout = 30 * time.Second
+	tr.TLSHandshakeTimeout = 5 * time.Second
+	return tr
 }
 
 // Hasher возвращает хешер паролей (диагностика/тесты wiring).

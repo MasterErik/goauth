@@ -222,3 +222,146 @@ func TestMaybeCleanupInvokesAllCleanersAndTriggers(t *testing.T) {
 	}
 	c.mu.Unlock()
 }
+
+type sharedAllCleaners struct {
+	*fakeStore
+	mu           sync.Mutex
+	expiredCalls int
+	sessionCalls int
+	runtimeCalls int
+	emailCalls   int
+}
+
+var (
+	_ store.RefreshStore     = (*sharedAllCleaners)(nil)
+	_ store.EphemeralStore   = (*sharedAllCleaners)(nil)
+	_ store.SessionStore     = (*sharedAllCleaners)(nil)
+	_ store.SessionCleaner   = (*sharedAllCleaners)(nil)
+	_ store.OIDCRuntimeStore = (*sharedAllCleaners)(nil)
+	_ store.RuntimeCleaner   = (*sharedAllCleaners)(nil)
+)
+
+func (s *sharedAllCleaners) CleanupExpired(context.Context) error {
+	s.mu.Lock()
+	s.expiredCalls++
+	s.mu.Unlock()
+	return nil
+}
+
+func (s *sharedAllCleaners) CleanupExpiredSessions(context.Context) error {
+	s.mu.Lock()
+	s.sessionCalls++
+	s.mu.Unlock()
+	return nil
+}
+
+func (s *sharedAllCleaners) CleanupRuntimeStates(context.Context) error {
+	s.mu.Lock()
+	s.runtimeCalls++
+	s.mu.Unlock()
+	return nil
+}
+
+func (s *sharedAllCleaners) CleanupExpiredEmailTokens(context.Context) error {
+	s.mu.Lock()
+	s.emailCalls++
+	s.mu.Unlock()
+	return nil
+}
+
+// nonComparableStore — value-тип со слайсом (несравним через == в Go):
+// проверяем, что sameStoreInstance не паникует на несравнимых реализациях.
+type nonComparableStore struct {
+	*fakeStore
+	tag []byte
+}
+
+func (n nonComparableStore) CleanupExpired(context.Context) error { return nil }
+
+func TestMaybeCleanupDeduplicatesSharedRefreshAndEphemeralAndCleansSessions(t *testing.T) {
+	base := time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)
+	now := base
+	shared := &sharedAllCleaners{fakeStore: newFakeStore()}
+
+	st := newStorage(normalizedConfig{
+		cfg: Config{
+			Users:     shared,
+			Sessions:  shared,
+			Refresh:   shared,
+			Ephemeral: shared,
+			Runtime:   shared,
+		},
+		now:        func() time.Time { return now },
+		authReqTTL: 10 * time.Minute,
+		audience:   "test-aud",
+	})
+
+	st.maybeCleanupRuntime(context.Background())
+
+	shared.mu.Lock()
+	defer shared.mu.Unlock()
+	if shared.expiredCalls != 1 {
+		t.Errorf("CleanupExpired calls = %d, want 1 (deduplicated)", shared.expiredCalls)
+	}
+	if shared.sessionCalls != 1 {
+		t.Errorf("CleanupExpiredSessions calls = %d, want 1", shared.sessionCalls)
+	}
+	if shared.runtimeCalls != 1 {
+		t.Errorf("CleanupRuntimeStates calls = %d, want 1", shared.runtimeCalls)
+	}
+	if shared.emailCalls != 1 {
+		t.Errorf("CleanupExpiredEmailTokens calls = %d, want 1", shared.emailCalls)
+	}
+
+	// Проверка отсутствия паники при несравнимых типах.
+	nc := nonComparableStore{fakeStore: newFakeStore(), tag: []byte("x")}
+	if sameStoreInstance(nc, nc) {
+		t.Error("sameStoreInstance returned true for non-comparable type")
+	}
+}
+
+func TestMaybeCleanupCallsSessionCleanerFromFallbackStores(t *testing.T) {
+	base := time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)
+	now := base
+
+	// Sessions == nil, но Ephemeral реализует store.SessionCleaner.
+	fallback := &sharedAllCleaners{fakeStore: newFakeStore()}
+	st := newStorage(normalizedConfig{
+		cfg: Config{
+			Ephemeral: fallback,
+		},
+		now:        func() time.Time { return now },
+		authReqTTL: 10 * time.Minute,
+		audience:   "test-aud",
+	})
+	st.maybeCleanupRuntime(context.Background())
+	fallback.mu.Lock()
+	got := fallback.sessionCalls
+	fallback.mu.Unlock()
+	if got != 1 {
+		t.Fatalf("fallback CleanupExpiredSessions calls = %d, want 1", got)
+	}
+
+	// Sessions и Refresh оба реализуют store.SessionCleaner — вызывается ровно один раз (Sessions).
+	sessStore := &sharedAllCleaners{fakeStore: newFakeStore()}
+	refStore := &sharedAllCleaners{fakeStore: newFakeStore()}
+	st2 := newStorage(normalizedConfig{
+		cfg: Config{
+			Sessions: sessStore,
+			Refresh:  refStore,
+		},
+		now:        func() time.Time { return now },
+		authReqTTL: 10 * time.Minute,
+		audience:   "test-aud",
+	})
+	st2.maybeCleanupRuntime(context.Background())
+	sessStore.mu.Lock()
+	sessCalls := sessStore.sessionCalls
+	sessStore.mu.Unlock()
+	refStore.mu.Lock()
+	refCalls := refStore.sessionCalls
+	refStore.mu.Unlock()
+	if sessCalls != 1 || refCalls != 0 {
+		t.Fatalf("session cleanup calls: sessions=%d refresh=%d, want 1, 0", sessCalls, refCalls)
+	}
+}

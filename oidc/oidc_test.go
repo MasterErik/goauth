@@ -948,14 +948,15 @@ func TestConfigValidation(t *testing.T) {
 		t.Fatalf("valid config rejected: %v", err)
 	}
 	cases := map[string]func(*Config){
-		"empty issuer":      func(c *Config) { c.Issuer = "" },
-		"http issuer":       func(c *Config) { c.Issuer = "http://auth.example.com" },
-		"code ttl too long": func(c *Config) { c.CodeTTL = 61 * time.Second },
-		"code ttl negative": func(c *Config) { c.CodeTTL = -time.Second },
-		"nil users":         func(c *Config) { c.Users = nil },
-		"nil keyring":       func(c *Config) { c.Keyring = nil },
-		"weak key":          func(c *Config) { c.SigningKeyBits = 1024 },
-		"auth code grace":   func(c *Config) { c.AuthCodeGrace = -time.Second },
+		"empty issuer":           func(c *Config) { c.Issuer = "" },
+		"http issuer":            func(c *Config) { c.Issuer = "http://auth.example.com" },
+		"code ttl too long":      func(c *Config) { c.CodeTTL = 61 * time.Second },
+		"code ttl negative":      func(c *Config) { c.CodeTTL = -time.Second },
+		"nil users":              func(c *Config) { c.Users = nil },
+		"nil keyring":            func(c *Config) { c.Keyring = nil },
+		"weak key":               func(c *Config) { c.SigningKeyBits = 1024 },
+		"negative key cache ttl": func(c *Config) { c.SigningKeyCacheTTL = -time.Second },
+		"auth code grace":        func(c *Config) { c.AuthCodeGrace = -time.Second },
 	}
 	for name, mutate := range cases {
 		cfg := base()
@@ -963,6 +964,13 @@ func TestConfigValidation(t *testing.T) {
 		if _, err := NewStorage(cfg); err == nil {
 			t.Errorf("%s: unexpectedly accepted", name)
 		}
+	}
+	st, err := NewStorage(base())
+	if err != nil {
+		t.Fatalf("valid default config rejected: %v", err)
+	}
+	if st.cfg.keyCacheTTL != time.Minute {
+		t.Errorf("default keyCacheTTL = %v, want 1m", st.cfg.keyCacheTTL)
 	}
 	cfg := base()
 	cfg.Issuer = "http://auth.example.com"

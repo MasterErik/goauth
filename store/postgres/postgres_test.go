@@ -3,10 +3,12 @@
 package postgres
 
 import (
+	"errors"
 	"testing"
 	"time"
 
 	"github.com/go-juicedev/juice"
+	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/mastererik/goauth/store"
 )
@@ -27,7 +29,7 @@ func TestMappersCompile(t *testing.T) {
 		stBackupCodeDeleteByUser,
 		stEmailTokenInsert, stEmailTokenConsume, stEmailTokenRevokeByUser, stEmailTokenCleanup,
 		stSessionInsert, stSessionByTokenHash, stSessionRotate,
-		stSessionDeleteByUser,
+		stSessionDeleteByUser, stSessionCleanup,
 		stRefreshInsert, stRefreshByHashLock, stRefreshMarkReplaced,
 		stRefreshRevokeByHash, stRefreshRevokeFamily, stRefreshRevokeByUser,
 		stRefreshCleanup,
@@ -62,6 +64,53 @@ func TestPoolConfigDefaults(t *testing.T) {
 	}
 	if cfg.HealthCheckPeriod != 5*time.Minute {
 		t.Errorf("HealthCheckPeriod = %v, want 5m", cfg.HealthCheckPeriod)
+	}
+}
+
+func TestApplyPoolConfigCacheCapacities(t *testing.T) {
+	poolCfg, err := pgxpool.ParseConfig("postgres://user@localhost:5432/goauth")
+	if err != nil {
+		t.Fatalf("ParseConfig: %v", err)
+	}
+	applyPoolConfig(poolCfg, PoolConfig{}.withDefaults())
+	if poolCfg.ConnConfig.StatementCacheCapacity != 64 {
+		t.Errorf("StatementCacheCapacity = %d, want 64", poolCfg.ConnConfig.StatementCacheCapacity)
+	}
+	if poolCfg.ConnConfig.DescriptionCacheCapacity != 64 {
+		t.Errorf("DescriptionCacheCapacity = %d, want 64", poolCfg.ConnConfig.DescriptionCacheCapacity)
+	}
+}
+
+func TestValidateSigningKeyCandidate(t *testing.T) {
+	now := time.Now()
+	valid := store.NewSigningKey{
+		KID:           "k1",
+		Alg:           "RS256",
+		NotBefore:     now.Add(-time.Minute),
+		ExpiresAt:     now.Add(time.Hour),
+		PublicKey:     "pub",
+		PrivateKeyEnc: []byte{1, 2, 3},
+	}
+	if err := validateSigningKeyCandidate(valid); err != nil {
+		t.Fatalf("valid candidate rejected: %v", err)
+	}
+	cases := map[string]func(*store.NewSigningKey){
+		"empty kid":            func(c *store.NewSigningKey) { c.KID = "" },
+		"empty alg":            func(c *store.NewSigningKey) { c.Alg = "" },
+		"empty public key":     func(c *store.NewSigningKey) { c.PublicKey = "" },
+		"empty private key":    func(c *store.NewSigningKey) { c.PrivateKeyEnc = nil },
+		"zero not_before":      func(c *store.NewSigningKey) { c.NotBefore = time.Time{} },
+		"zero expires_at":      func(c *store.NewSigningKey) { c.ExpiresAt = time.Time{} },
+		"expires <= notbefore": func(c *store.NewSigningKey) { c.ExpiresAt = c.NotBefore },
+	}
+	for name, mutate := range cases {
+		t.Run(name, func(t *testing.T) {
+			c := valid
+			mutate(&c)
+			if err := validateSigningKeyCandidate(c); !errors.Is(err, store.ErrInvalidInput) {
+				t.Errorf("%s: got err=%v, want ErrInvalidInput", name, err)
+			}
+		})
 	}
 }
 

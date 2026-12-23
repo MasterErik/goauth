@@ -77,17 +77,18 @@ var (
 
 // Дефолты конфигурации.
 const (
-	defaultAccessTokenTTL   = 15 * time.Minute // prelude: access JWT TTL 15 мин
-	defaultCodeTTL          = 60 * time.Second // prelude: auth code TTL <= 60s
-	maxCodeTTL              = 60 * time.Second
-	defaultAuthRequestTTL   = 10 * time.Minute
-	defaultRefreshTTL       = 30 * 24 * time.Hour // как broker.DefaultConfig
-	defaultRefreshGrace     = 10 * time.Second    // prelude: grace 10s
-	defaultAuthCodeGrace    = 10 * time.Second    // окно double-submit без отзыва семьи
-	defaultSigningKeyTTL    = 90 * 24 * time.Hour
-	defaultSigningKeyBits   = 2048
-	defaultLoginURL         = "/login"
-	defaultAccessSigningAlg = "RS256"
+	defaultAccessTokenTTL     = 15 * time.Minute // prelude: access JWT TTL 15 мин
+	defaultCodeTTL            = 60 * time.Second // prelude: auth code TTL <= 60s
+	maxCodeTTL                = 60 * time.Second
+	defaultAuthRequestTTL     = 10 * time.Minute
+	defaultRefreshTTL         = 30 * 24 * time.Hour // как broker.DefaultConfig
+	defaultRefreshGrace       = 10 * time.Second    // prelude: grace 10s
+	defaultAuthCodeGrace      = 10 * time.Second    // окно double-submit без отзыва семьи
+	defaultSigningKeyTTL      = 90 * 24 * time.Hour
+	defaultSigningKeyBits     = 2048
+	defaultSigningKeyCacheTTL = time.Minute
+	defaultLoginURL           = "/login"
+	defaultAccessSigningAlg   = "RS256"
 )
 
 // Config — конфигурация адаптера и провайдера. Нулевые TTL заменяются
@@ -131,17 +132,18 @@ type Config struct {
 	Keyring   EnvelopeKeyring
 	CryptoKey [32]byte // ноль => вывод из Keyring (purpose PurposeOPCrypto)
 
-	AccessTokenTTL  time.Duration // default 15m
-	IDTokenTTL      time.Duration // default = AccessTokenTTL
-	CodeTTL         time.Duration // default 60s, максимум 60s
-	AuthCodeGrace   time.Duration // default 10s (double-submit без отзыва семьи)
-	AuthRequestTTL  time.Duration // default 10m (окно pending-авторизации)
-	RefreshTTL      time.Duration // default 30d (как broker)
-	RefreshGrace    time.Duration // default 10s (как broker)
-	SigningKeyTTL   time.Duration // default 90d
-	SigningKeyBits  int           // default 2048 (минимум 2048)
-	SupportedScopes []string      // дополнительные scope сверх openid/profile/email/offline_access
-	Now             func() time.Time
+	AccessTokenTTL     time.Duration // default 15m
+	IDTokenTTL         time.Duration // default = AccessTokenTTL
+	CodeTTL            time.Duration // default 60s, максимум 60s
+	AuthCodeGrace      time.Duration // default 10s (double-submit без отзыва семьи)
+	AuthRequestTTL     time.Duration // default 10m (окно pending-авторизации)
+	RefreshTTL         time.Duration // default 30d (как broker)
+	RefreshGrace       time.Duration // default 10s (как broker)
+	SigningKeyTTL      time.Duration // default 90d
+	SigningKeyBits     int           // default 2048 (минимум 2048)
+	SigningKeyCacheTTL time.Duration // default 1m
+	SupportedScopes    []string      // дополнительные scope сверх openid/profile/email/offline_access
+	Now                func() time.Time
 }
 
 // normalizedConfig — Config с применёнными дефолтами и валидацией.
@@ -156,6 +158,7 @@ type normalizedConfig struct {
 	refreshGrace  time.Duration
 	keyTTL        time.Duration
 	keyBits       int
+	keyCacheTTL   time.Duration
 	audience      string
 	loginURL      string
 	cryptoKey     [32]byte
@@ -241,6 +244,13 @@ func normalizeConfig(cfg Config) (normalizedConfig, error) {
 	}
 	if nc.keyBits < 2048 {
 		return nc, fmt.Errorf("%w: signing key bits must be >= 2048", ErrInvalidConfig)
+	}
+	nc.keyCacheTTL = cfg.SigningKeyCacheTTL
+	if nc.keyCacheTTL == 0 {
+		nc.keyCacheTTL = defaultSigningKeyCacheTTL
+	}
+	if nc.keyCacheTTL < 0 {
+		return nc, fmt.Errorf("%w: signing key cache TTL must be > 0", ErrInvalidConfig)
 	}
 	nc.audience = strings.TrimSpace(cfg.Audience)
 	if nc.audience == "" {

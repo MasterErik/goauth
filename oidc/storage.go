@@ -32,7 +32,9 @@
 //     консистентна с pending;
 //   - usedCodeStore (runtime.go)      — tombstones погашенных кодов;
 //   - refreshMetaStore (tokens.go)    — мета refresh-токенов;
-//   - accessMetaStore (tokens.go)     — мета access-токенов (jti).
+//   - accessMetaStore (tokens.go)     — мета access-токенов (jti);
+//   - keyMu (storage.go/keys.go)      — TTL-кэш активного ключа и KeySet
+//     (никогда не вложен в mutex других под-хранилищ и не держится при БД/крипто).
 //
 // Таблица lock-ordering: общего s.mu НЕТ. Единственное правило — mutex
 // одновременно держится максимум ОДНОГО под-хранилища; любая операция,
@@ -57,6 +59,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"reflect"
 	"slices"
 	"strings"
 	"sync"
@@ -91,6 +94,18 @@ type Storage struct {
 	usedCodes *usedCodeStore
 	refresh   *refreshMetaStore
 	access    *accessMetaStore
+
+	// keyMu защищает TTL-кэш активного ключа подписи и JWKS KeySet;
+	// никогда не вкладывается в mutex других под-хранилищ и не удерживается
+	// на время обращений к БД/криптографии.
+	keyMu               sync.Mutex
+	cachedSigningKey    *signingKeyAdapter
+	cachedSigningKeyExp time.Time
+	cachedSigningUntil  time.Time
+	signingKeyVersion   uint64
+	cachedKeySet        []op.Key
+	cachedKeySetUntil   time.Time
+	keySetVersion       uint64
 
 	// cleanupLastUnix — atomic time-gate последнего CleanupRuntimeStates
 	// (unix-секунды); без mutex и без тикеров.
@@ -356,6 +371,19 @@ func strValOrEmpty(p *string) string {
 // runtime возвращает персистентное хранилище или nil (режим памяти).
 func (s *Storage) runtime() store.OIDCRuntimeStore { return s.cfg.cfg.Runtime }
 
+// sameStoreInstance безопасно (без panic на несравнимых типах) проверяет,
+// указывают ли два store-интерфейса на один и тот же экземпляр.
+func sameStoreInstance(a, b any) bool {
+	if a == nil || b == nil {
+		return false
+	}
+	ta, tb := reflect.TypeOf(a), reflect.TypeOf(b)
+	if ta != tb || !ta.Comparable() {
+		return false
+	}
+	return a == b
+}
+
 // maybeCleanupRuntime — ленивая чистка истёкших runtime-строк: time-gate без
 // тикера — не чаще раза в runtimeCleanupInterval; часы — s.cfg.now(); gate —
 // atomic CAS по unix-времени (первый вызов проходит всегда, последний
@@ -375,14 +403,20 @@ func (s *Storage) maybeCleanupRuntime(ctx context.Context) {
 		}
 	}
 	if s.cfg.cfg.Refresh != nil {
-		_ = s.cfg.cfg.Refresh.CleanupExpired(ctx)
+		_ = s.cfg.cfg.Refresh.CleanupExpired(ctx) // best-effort: чистка не блокирует флоу
 	}
-	if s.cfg.cfg.Ephemeral != nil {
-		_ = s.cfg.cfg.Ephemeral.CleanupExpired(ctx)
+	if s.cfg.cfg.Ephemeral != nil && !sameStoreInstance(s.cfg.cfg.Refresh, s.cfg.cfg.Ephemeral) {
+		_ = s.cfg.cfg.Ephemeral.CleanupExpired(ctx) // best-effort: чистка не блокирует флоу
 	}
 	for _, candidate := range []any{s.cfg.cfg.Ephemeral, s.cfg.cfg.Refresh, s.cfg.cfg.Runtime, s.cfg.cfg.Users} {
 		if ec, ok := candidate.(emailTokenCleaner); ok {
-			_ = ec.CleanupExpiredEmailTokens(ctx)
+			_ = ec.CleanupExpiredEmailTokens(ctx) // best-effort: чистка не блокирует флоу
+			break
+		}
+	}
+	for _, candidate := range []any{s.cfg.cfg.Sessions, s.cfg.cfg.Ephemeral, s.cfg.cfg.Refresh, s.cfg.cfg.Runtime, s.cfg.cfg.Users} {
+		if sc, ok := candidate.(store.SessionCleaner); ok {
+			_ = sc.CleanupExpiredSessions(ctx) // best-effort: чистка не блокирует флоу
 			break
 		}
 	}
@@ -1160,6 +1194,18 @@ func (s *Storage) revokeRefreshMetaToken(ctx context.Context, h string, meta *re
 }
 
 func (s *Storage) SigningKey(ctx context.Context) (op.SigningKey, error) {
+	now := s.cfg.now()
+	overlap := s.signingKeyRotationOverlap()
+
+	s.keyMu.Lock()
+	if s.cachedSigningKey != nil && now.Before(s.cachedSigningUntil) && s.cachedSigningKeyExp.Sub(now) > overlap {
+		cached := s.cachedSigningKey
+		s.keyMu.Unlock()
+		return cached, nil
+	}
+	ver := s.signingKeyVersion
+	s.keyMu.Unlock()
+
 	key, err := s.ensureActiveSigningKey(ctx)
 	if err != nil {
 		return nil, err
@@ -1168,7 +1214,9 @@ func (s *Storage) SigningKey(ctx context.Context) (op.SigningKey, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &signingKeyAdapter{kid: key.KID, alg: jose.SignatureAlgorithm(key.Alg), key: priv}, nil
+	adapter := &signingKeyAdapter{kid: key.KID, alg: jose.SignatureAlgorithm(key.Alg), key: priv}
+	s.cacheSigningKeyOnLookup(adapter, key.ExpiresAt, ver)
+	return adapter, nil
 }
 
 func (s *Storage) SignatureAlgorithms(ctx context.Context) ([]jose.SignatureAlgorithm, error) {
@@ -1176,6 +1224,17 @@ func (s *Storage) SignatureAlgorithms(ctx context.Context) ([]jose.SignatureAlgo
 }
 
 func (s *Storage) KeySet(ctx context.Context) ([]op.Key, error) {
+	now := s.cfg.now()
+
+	s.keyMu.Lock()
+	if s.cachedKeySet != nil && now.Before(s.cachedKeySetUntil) {
+		cached := slices.Clone(s.cachedKeySet)
+		s.keyMu.Unlock()
+		return cached, nil
+	}
+	ver := s.keySetVersion
+	s.keyMu.Unlock()
+
 	keys, err := s.cfg.cfg.Keys.SigningKeys(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("oidc: signing keys: %w", err)
@@ -1188,6 +1247,15 @@ func (s *Storage) KeySet(ctx context.Context) ([]op.Key, error) {
 		}
 		out = append(out, &publicKeyAdapter{kid: k.KID, alg: jose.SignatureAlgorithm(k.Alg), key: pub})
 	}
+
+	until := now.Add(s.cfg.keyCacheTTL)
+	s.keyMu.Lock()
+	if s.keySetVersion == ver {
+		s.cachedKeySet = slices.Clone(out)
+		s.cachedKeySetUntil = until
+	}
+	s.keyMu.Unlock()
+
 	return out, nil
 }
 

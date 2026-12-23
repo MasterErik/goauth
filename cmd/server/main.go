@@ -7,12 +7,15 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"flag"
 	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -22,6 +25,12 @@ import (
 	"github.com/mastererik/goauth/oidc"
 	"github.com/mastererik/goauth/store/postgres"
 	"github.com/mastererik/goauth/web"
+)
+
+const (
+	defaultHTTPPort    = "8080"
+	healthcheckTimeout = 2 * time.Second
+	maxHTTPHeaderBytes = 32 << 10
 )
 
 // logMailer — Mailer без SMTP: письма не отправляются, факт регистрации/
@@ -79,9 +88,77 @@ var (
 )
 
 func main() {
+	healthcheck := flag.Bool("healthcheck", false, "probe local /healthz endpoint and exit")
+	flag.Parse()
+	if *healthcheck {
+		if err := runHealthcheck(os.Getenv("HTTP_ADDR")); err != nil {
+			slog.Error("healthcheck failed", "err", err)
+			os.Exit(1)
+		}
+		return
+	}
 	if err := run(); err != nil {
 		slog.Error("server exited with error", "err", err)
 		os.Exit(1)
+	}
+}
+
+// healthcheckURL безопасно извлекает порт из HTTP_ADDR (дефолт :8080) и строит
+// локальный URL http://127.0.0.1:<port>/healthz для HEALTHCHECK в distroless.
+func healthcheckURL(addr string) string {
+	port := defaultHTTPPort
+	addr = strings.TrimSpace(addr)
+	if addr != "" {
+		if _, rawPort, err := net.SplitHostPort(addr); err == nil {
+			if p, err := strconv.Atoi(rawPort); err == nil && p >= 1 && p <= 65535 {
+				port = strconv.Itoa(p)
+			}
+		}
+	}
+	return "http://127.0.0.1:" + port + "/healthz"
+}
+
+// runHealthcheck выполняет GET на локальный /healthz с таймаутом 2s без
+// следования редиректам и возвращает nil только при 200 OK.
+func runHealthcheck(addr string) error {
+	return runHealthcheckWithTimeout(addr, healthcheckTimeout)
+}
+
+func runHealthcheckWithTimeout(addr string, timeout time.Duration) error {
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, healthcheckURL(addr), nil)
+	if err != nil {
+		return fmt.Errorf("healthcheck build request: %w", err)
+	}
+	client := &http.Client{
+		Timeout: timeout,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return fmt.Errorf("healthcheck request: %w", err)
+	}
+	defer func() { _ = resp.Body.Close() }()                    // закрытие тела для освобождения соединения
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 1024)) // дренируем короткое тело ответа
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("healthcheck unexpected status: %d", resp.StatusCode)
+	}
+	return nil
+}
+
+func newHTTPServer(cfg Config, handler http.Handler) *http.Server {
+	return &http.Server{
+		Addr:              cfg.HTTPAddr,
+		Handler:           handler,
+		ReadHeaderTimeout: cfg.ReadHeaderTimeout,
+		ReadTimeout:       cfg.ReadTimeout,
+		WriteTimeout:      cfg.WriteTimeout,
+		IdleTimeout:       cfg.IdleTimeout,
+		MaxHeaderBytes:    maxHTTPHeaderBytes,
 	}
 }
 
@@ -219,14 +296,7 @@ func run() error {
 	mux := http.NewServeMux()
 	server.Mount(mux)
 
-	httpSrv := &http.Server{
-		Addr:              cfg.HTTPAddr,
-		Handler:           mux,
-		ReadHeaderTimeout: cfg.ReadHeaderTimeout,
-		ReadTimeout:       cfg.ReadTimeout,
-		WriteTimeout:      cfg.WriteTimeout,
-		IdleTimeout:       cfg.IdleTimeout,
-	}
+	httpSrv := newHTTPServer(cfg, mux)
 
 	// Graceful stop: SIGINT/SIGTERM -> прекращение приёма новых
 	// соединений -> Shutdown дожидается активных запросов (до таймаута)

@@ -179,6 +179,7 @@ type Server struct {
 	cfg            normalizedConfig
 	tpl            *templates
 	cop            *http.CrossOriginProtection
+	trustedProxies *ratelimit.TrustedProxies
 	perIP          *ratelimit.Registry
 	perFormIP      *ratelimit.Registry
 	perLoginIP     *ratelimit.Registry
@@ -210,6 +211,7 @@ func New(cfg Config) (*Server, error) {
 		cfg:            nc,
 		tpl:            tpl,
 		cop:            http.NewCrossOriginProtection(),
+		trustedProxies: ratelimit.NewTrustedProxies(nc.cfg.TrustedProxies),
 		perIP:          ratelimit.NewRegistry(float64(loginRate), nc.loginRateBurst),
 		perFormIP:      ratelimit.NewRegistry(float64(formRate), formBurst),
 		perLoginIP:     ratelimit.NewRegistry(float64(loginRate), nc.loginRateBurst),
@@ -526,7 +528,7 @@ func (b *bufferedResponseWriter) Write(p []byte) (int, error) {
 func (s *Server) rateLimitWith(reg *ratelimit.Registry) func(http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			ip := ratelimit.ClientIP(r, s.cfg.cfg.TrustedProxies)
+			ip := s.trustedProxies.ClientIP(r)
 			if !reg.Allow("ip:" + ip) {
 				retryAfter(w)
 				return

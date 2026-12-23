@@ -1,6 +1,6 @@
 # goauth — модель угроз и политика безопасности
 
-Статус: пост-аудит (D1b завершён). Документ отражает фактическое состояние кода; при
+Статус: пост-аудит (D1b, этапы A и B завершены). Документ отражает фактическое состояние кода; при
 добавлении новой поверхности (endpoint, провайдер, способ входа) раздел
 обновляется до мержа.
 
@@ -81,7 +81,11 @@ Auth-коды: hash в `auth.oauth_codes`, TTL ≤ 60с, одноразовое 
 использование кода после истечения `AuthCodeGrace` трактуется как reuse
 и отзывает всю refresh-семью. Refresh: в БД только hash; ротация с grace
 10с; повторное использование после grace = отзыв всей семьи. Подмена/перебор
-невозможны офлайн (256-бит энтропия).
+невозможны офлайн (256-бит энтропия). Ленивая очистка удаляет истёкшие
+`auth.sessions` и истёкшие `auth.refresh_tokens` батчами `LIMIT 1000`
+(защита от длинных блокировок БД при массовом истечении), при этом
+отозванные refresh-токены строго сохраняются до `expires_at` для
+детекта повторного использования.
 
 ### Credential stuffing / перебор
 Rate limiting (см. ниже), dummy-verify при отсутствии пользователя
@@ -111,13 +115,23 @@ Rate limiting (см. ниже), dummy-verify при отсутствии пол�
 - `EnsureSigningKey` при старте (`NewProvider`) сразу расшифровывает и
   парсит активный ключ подписи (`parseSigningKey`): несоответствие
   мастер-ключа даёт fail-fast отказ старта, а не `/healthz 200` +
-  `/oauth/token 500`. `/healthz` при заданном `web.Config.HealthCheck`
+  `/oauth/token 500`. В runtime `SigningKey` и `KeySet` кэшируются в
+  памяти с TTL 1 мин (окно задержки видимости ротации между инстансами
+  ≤ 1 мин), а ротация истекающего ключа выполняется атомарно под
+  транзакционным PostgreSQL advisory-lock (исключает гонку с появлением
+  нескольких активных ключей). `/healthz` при заданном `web.Config.HealthCheck`
   (в `cmd/server` подключён `db.Ping`) выполняет проверку готовности БД
   с таймаутом 2с и при ошибке отдаёт `503 Service Unavailable` с
   generic-телом `"unavailable"` без внутренних деталей драйвера.
+  Встроенный флаг `-healthcheck` (`cmd/server`) опрашивает локальный
+  `/healthz` без `curl`/shell в минимальном distroless-образе
+  (`gcr.io/distroless/static-debian12:nonroot`, `nonroot:nonroot`,
+  лимит памяти без swap и `GOMEMLIMIT`).
   На обёртке `database/sql` в `store/postgres` выставляется
   `SetMaxIdleConns(0)`, чтобы соединения немедленно возвращались в
-  `pgxpool` и корректно отрабатывали `MinConns: 0` и `MaxConnIdleTime`.
+  `pgxpool` и корректно отрабатывали `MinConns: 0` и `MaxConnIdleTime`,
+  а `StatementCacheCapacity = 64` и `DescriptionCacheCapacity = 64`
+  ограничивают верхнюю границу памяти кэшей драйвера на соединение.
   `APP_MASTER_KEY_PREVIOUS` добавляет старые мастер-ключи (≥ 32 байт,
   уникальные `key_id` без коллизии с `APP_MASTER_KEY_ID`) в
   мультиключевой `crypto.Keyring` для расшифровки ранее зашифрованных
@@ -125,13 +139,15 @@ Rate limiting (см. ниже), dummy-verify при отсутствии пол�
 - Клиенты в `auth.clients` несут `application_type` (`'web'` | `'native'`,
   CHECK `ck_clients_application_type`): custom URI scheme и динамические
   loopback-порты по RFC 8252 разрешены только для `'native'`-клиентов.
-- MaxBytesReader 16 КиБ на POST своих страниц и `/oauth/token`
-  (oversized → 413); вход валидируется на границе (длины, типы,
-  допустимые значения) до бизнес-логики.
+- `http.Server.MaxHeaderBytes = 32 KiB` и `MaxBytesReader` 16 КиБ на POST
+  своих страниц и `/oauth/token` (oversized → 413); вход валидируется на
+  границе (длины, типы, допустимые значения) до бизнес-логики.
 - CSP `default-src 'none'` без inline-скриптов, `frame-ancestors 'none'`,
   `Referrer-Policy: no-referrer`, `X-Content-Type-Options: nosniff`,
   `Cache-Control: no-store` на ответах `/oauth/token`, странице
-  `/profile` и страницах токенов/секретов TOTP.
+  `/profile` и страницах токенов/секретов TOTP. Явный кэширующий
+  `Cache-Control` выставляется исключительно на публичных нечувствительных
+  ответах — JWKS (публичные ключи, короткий TTL) и статическом `style.css`.
 - Секреты — только из env (`DATABASE_URL`, `APP_MASTER_KEY` и т.д.);
   в репозитории лишь `.env.example` без значений.
 
@@ -229,8 +245,10 @@ Rate limiting (см. ниже), dummy-verify при отсутствии пол�
   5/мин по IP;
   дополнительно 5/мин по аккаунт/email (`perIdentity`, нормализация
   регистра/пробелов). Политика `X-Forwarded-For` (edge-overwrite /
-  rightmost untrusted hop): заголовок учитывается только если `RemoteAddr`
-  принадлежит доверенным прокси из конфига (`TRUSTED_PROXIES`); цепочка
+  rightmost untrusted hop): список доверенных прокси (`TRUSTED_PROXIES`)
+  предпарсится один раз при старте (fail-fast + отсутствие per-request
+  парсинга IP/CIDR); заголовок учитывается только если `RemoteAddr`
+  принадлежит доверенным прокси из конфига; цепочка
   просматривается справа налево и берётся крайний правый валидный IP, не
   входящий в `TRUSTED_PROXIES` (защита от спуфинга левого края
   заголовка; если все хопы доверенные — крайний левый валидный IP).
@@ -377,13 +395,17 @@ web очищает любую устаревшую cookie `goauth-totp-challenge
 Следствие: выведенный из ротации ключ остаётся валидным до TTL (≤15 минут по
 умолчанию). Свежесть проверяется при доступе — тикеров нет.
 
-### Upstream-таймауты
+### Upstream-таймауты и транспорт
 
 Каждый upstream-сетевой вызов (token exchange, userinfo, emails, JWKS и
 стартовый OIDC Discovery) ограничен `broker.Config.UpstreamTimeout`, по
 умолчанию 10 секунд; в cmd/server — env `UPSTREAM_TIMEOUT` (см. таблицу
 в README). Отсутствие таймаута в конфиге невозможно: значение 0
-подменяется дефолтом, отрицательное — ошибка конфигурации.
+подменяется дефолтом, отрицательное — ошибка конфигурации. Исходящие
+runtime-вызовы `broker` (token exchange, userinfo, emails, JWKS) идут
+через выделенный компактный `http.Transport` с ограниченными
+idle-соединениями и таймаутами (ограничивает расход сокетов и RSS при
+деградации или медленных ответах upstream-провайдеров).
 
 ## 8. Инварианты: реализация и подтверждение тестами
 

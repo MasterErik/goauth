@@ -254,9 +254,10 @@ func (f *fakeStore) RetireSigningKey(_ context.Context, kid string) error {
 	for i := range f.keys {
 		if f.keys[i].KID == kid && f.keys[i].Status == "active" {
 			f.keys[i].Status = "retired"
+			return nil
 		}
 	}
-	return nil
+	return store.ErrNotFound
 }
 
 func (f *fakeStore) keyCreateCount() int {

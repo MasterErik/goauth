@@ -7,6 +7,7 @@ import (
 	"math"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"sync"
 	"testing"
 	"time"
@@ -219,6 +220,96 @@ func TestClientIPXFFRightmostUntrusted(t *testing.T) {
 			if got := ClientIP(req, tc.trusted); got != tc.want {
 				t.Fatalf("ClientIP() = %q, want %q", got, tc.want)
 			}
+			tp := NewTrustedProxies(tc.trusted)
+			if got := tp.ClientIP(req); got != tc.want {
+				t.Fatalf("TrustedProxies.ClientIP() = %q, want %q", got, tc.want)
+			}
 		})
 	}
+}
+
+func TestTrustedProxiesPreparsedContains(t *testing.T) {
+	tp := NewTrustedProxies(map[string]bool{
+		"10.0.0.1":         true,
+		"10.1.0.0/16":      true,
+		"10.0.0.2":         false, // отключённая запись не доверяется
+		"2001:0db8::0001":  true,  // неканонический IPv6
+		"fd00:1234::/32":   true,
+		"::ffff:192.0.2.5": true, // IPv4-mapped IPv6
+		"not-an-ip":        true,
+		"10.0.0.1/99":      true,
+		"":                 true,
+	})
+
+	cases := []struct {
+		name string
+		ip   string
+		want bool
+	}{
+		{"ipv4 exact hit", "10.0.0.1", true},
+		{"ipv4 disabled entry", "10.0.0.2", false},
+		{"ipv4 cidr hit", "10.1.42.7", true},
+		{"ipv4 cidr miss", "10.2.0.1", false},
+		{"ipv4-mapped ipv6 matches ipv4 exact", "::ffff:10.0.0.1", true},
+		{"ipv4-mapped ipv6 matches ipv4 cidr", "::ffff:10.1.9.9", true},
+		{"ipv4 matches ipv4-mapped entry", "192.0.2.5", true},
+		{"ipv6 canonical hit", "2001:db8::1", true},
+		{"ipv6 miss", "2001:db8::2", false},
+		{"ipv6 cidr hit", "fd00:1234:abcd::9", true},
+		{"ipv6 cidr miss", "fd00:5678::1", false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			addr := netip.MustParseAddr(tc.ip)
+			if got := tp.Contains(addr); got != tc.want {
+				t.Fatalf("Contains(%q) = %v, want %v", tc.ip, got, tc.want)
+			}
+		})
+	}
+
+	if tp.Contains(netip.Addr{}) {
+		t.Fatalf("Contains(invalid Addr) = true, want false")
+	}
+
+	var nilTP *TrustedProxies
+	if nilTP.Contains(netip.MustParseAddr("10.0.0.1")) {
+		t.Fatalf("nil TrustedProxies.Contains = true, want false")
+	}
+	emptyTP := NewTrustedProxies(nil)
+	if emptyTP.Contains(netip.MustParseAddr("10.0.0.1")) {
+		t.Fatalf("empty TrustedProxies.Contains = true, want false")
+	}
+}
+
+func TestTrustedProxiesClientIPEdgeCases(t *testing.T) {
+	t.Run("ipv6 cidr trusted proxy and ipv6 client /64", func(t *testing.T) {
+		tp := NewTrustedProxies(map[string]bool{"fd00::/64": true})
+		req := httptest.NewRequest(http.MethodGet, "/", nil)
+		req.RemoteAddr = "[fd00::42]:443"
+		req.Header.Add("X-Forwarded-For", "198.51.100.1, 2001:db8:aa:bb:11:22:33:44")
+		req.Header.Add("X-Forwarded-For", "fd00::99")
+		if got := tp.ClientIP(req); got != "2001:db8:aa:bb::" {
+			t.Fatalf("ClientIP() = %q, want 2001:db8:aa:bb::", got)
+		}
+	})
+
+	t.Run("ipv4-mapped ipv6 remote addr matches ipv4 cidr proxy", func(t *testing.T) {
+		tp := NewTrustedProxies(map[string]bool{"10.0.0.0/8": true})
+		req := httptest.NewRequest(http.MethodGet, "/", nil)
+		req.RemoteAddr = "[::ffff:10.5.6.7]:12345"
+		req.Header.Set("X-Forwarded-For", "203.0.113.55")
+		if got := tp.ClientIP(req); got != "203.0.113.55" {
+			t.Fatalf("ClientIP() = %q, want 203.0.113.55", got)
+		}
+	})
+
+	t.Run("nil receiver ignores XFF safely", func(t *testing.T) {
+		var nilTP *TrustedProxies
+		req := httptest.NewRequest(http.MethodGet, "/", nil)
+		req.RemoteAddr = "192.0.2.10:8080"
+		req.Header.Set("X-Forwarded-For", "203.0.113.1")
+		if got := nilTP.ClientIP(req); got != "192.0.2.10" {
+			t.Fatalf("nil TrustedProxies.ClientIP() = %q, want 192.0.2.10", got)
+		}
+	})
 }

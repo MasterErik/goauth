@@ -271,21 +271,30 @@ func (db *DB) SigningKeys(ctx context.Context) ([]store.SigningKey, error) {
 	return keys, nil
 }
 
+var _ store.SigningKeyRotator = (*DB)(nil)
+
+func validateSigningKeyCandidate(candidate store.NewSigningKey) error {
+	if candidate.KID == "" || candidate.Alg == "" || candidate.PublicKey == "" || len(candidate.PrivateKeyEnc) == 0 {
+		return fmt.Errorf("candidate kid/alg/public/private are required: %w", store.ErrInvalidInput)
+	}
+	if candidate.NotBefore.IsZero() || candidate.ExpiresAt.IsZero() || !candidate.ExpiresAt.After(candidate.NotBefore) {
+		return fmt.Errorf("candidate validity window is invalid: %w", store.ErrInvalidInput)
+	}
+	return nil
+}
+
 // EnsureActiveSigningKey: транзакция с pg_advisory_xact_lock (ключ —
 // 918273645 в маппере) — параллельные первые старты сериализуются; второй
 // видит уже созданный активный ключ и возвращает его, candidate
 // игнорируется. Partial unique index на status='active' дополнительно
 // страхует от гонок вне advisory-lock.
 func (db *DB) EnsureActiveSigningKey(ctx context.Context, candidate store.NewSigningKey) (store.SigningKey, error) {
-	if candidate.KID == "" || candidate.Alg == "" || candidate.PublicKey == "" || len(candidate.PrivateKeyEnc) == 0 {
-		return store.SigningKey{}, fmt.Errorf("postgres: ensure signing key: candidate kid/alg/public/private are required")
-	}
-	if candidate.NotBefore.IsZero() || candidate.ExpiresAt.IsZero() || !candidate.ExpiresAt.After(candidate.NotBefore) {
-		return store.SigningKey{}, fmt.Errorf("postgres: ensure signing key: candidate validity window is invalid")
+	if err := validateSigningKeyCandidate(candidate); err != nil {
+		return store.SigningKey{}, fmt.Errorf("postgres: ensure signing key: %w", err)
 	}
 	tx := db.engine.ContextTx(ctx, nil)
 	if err := tx.Begin(); err != nil {
-		return store.SigningKey{}, fmt.Errorf("postgres: begin ensure signing key: %w", err)
+		return store.SigningKey{}, fmt.Errorf("postgres: begin ensure signing key: %w", mapErr(err))
 	}
 	defer func() { _ = tx.Rollback() }() // после Commit ошибка rollback игнорируется
 
@@ -310,7 +319,7 @@ func (db *DB) EnsureActiveSigningKey(ctx context.Context, candidate store.NewSig
 	cancel()
 	if err == nil {
 		if err := tx.Commit(); err != nil {
-			return store.SigningKey{}, fmt.Errorf("postgres: commit ensure signing key: %w", err)
+			return store.SigningKey{}, fmt.Errorf("postgres: commit ensure signing key: %w", mapErr(err))
 		}
 		return existing, nil
 	}
@@ -326,7 +335,79 @@ func (db *DB) EnsureActiveSigningKey(ctx context.Context, candidate store.NewSig
 		return store.SigningKey{}, fmt.Errorf("postgres: ensure signing key insert: %w", mapErr(err))
 	}
 	if err := tx.Commit(); err != nil {
-		return store.SigningKey{}, fmt.Errorf("postgres: commit ensure signing key: %w", err)
+		return store.SigningKey{}, fmt.Errorf("postgres: commit ensure signing key: %w", mapErr(err))
+	}
+	return created, nil
+}
+
+// EnsureOrRotateSigningKey атомарно под pg_advisory_xact_lock обеспечивает
+// наличие свежего активного ключа подписи: просроченные active-ключи
+// переводятся в retired; если текущий активный ключ валиден дольше overlap,
+// он возвращается без вызова generate; иначе текущий ключ переводится в
+// retired в этой же транзакции, вызывается generate и вставляется новый
+// активный ключ.
+func (db *DB) EnsureOrRotateSigningKey(ctx context.Context, overlap time.Duration, generate func() (store.NewSigningKey, error)) (store.SigningKey, error) {
+	if generate == nil {
+		return store.SigningKey{}, fmt.Errorf("postgres: ensure/rotate signing key: generate callback is required: %w", store.ErrInvalidInput)
+	}
+	if overlap < 0 {
+		return store.SigningKey{}, fmt.Errorf("postgres: ensure/rotate signing key: overlap must be >= 0: %w", store.ErrInvalidInput)
+	}
+
+	tx := db.engine.ContextTx(ctx, nil)
+	if err := tx.Begin(); err != nil {
+		return store.SigningKey{}, fmt.Errorf("postgres: begin ensure/rotate signing key: %w", mapErr(err))
+	}
+	defer func() { _ = tx.Rollback() }() // после Commit ошибка rollback игнорируется
+
+	ctxLock, cancel := withTimeout(ctx)
+	_, err := juice.QueryContext[bool](ctxLock, tx, stSigningKeyLock, nil)
+	cancel()
+	if err != nil {
+		return store.SigningKey{}, fmt.Errorf("postgres: signing key advisory lock: %w", mapErr(err))
+	}
+
+	ctxRetireExp, cancel := withTimeout(ctx)
+	_, err = juice.ExecContext(ctxRetireExp, tx, stSigningKeyRetireExpired, nil)
+	cancel()
+	if err != nil {
+		return store.SigningKey{}, fmt.Errorf("postgres: retire expired signing keys: %w", mapErr(err))
+	}
+
+	ctxSel, cancel := withTimeout(ctx)
+	existing, err := juice.QueryContext[store.SigningKey](ctxSel, tx, stSigningKeyActive, nil)
+	cancel()
+	if err == nil {
+		if existing.ExpiresAt.Sub(time.Now()) > overlap {
+			if err := tx.Commit(); err != nil {
+				return store.SigningKey{}, fmt.Errorf("postgres: commit ensure/rotate signing key: %w", mapErr(err))
+			}
+			return existing, nil
+		}
+		if err := db.exec(ctx, tx, stSigningKeyRetire, struct{ KID string }{existing.KID}); err != nil {
+			return store.SigningKey{}, fmt.Errorf("postgres: retire signing key during rotation: %w", err)
+		}
+	} else if !errors.Is(err, sql.ErrNoRows) {
+		return store.SigningKey{}, fmt.Errorf("postgres: ensure/rotate signing key select: %w", mapErr(err))
+	}
+
+	candidate, err := generate()
+	if err != nil {
+		return store.SigningKey{}, fmt.Errorf("postgres: generate signing key candidate: %w", err)
+	}
+	if err := validateSigningKeyCandidate(candidate); err != nil {
+		return store.SigningKey{}, fmt.Errorf("postgres: ensure/rotate signing key: %w", err)
+	}
+
+	candidate.Status = "active"
+	ctxIns, cancel := withTimeout(ctx)
+	created, err := juice.QueryContext[store.SigningKey](ctxIns, tx, stSigningKeyInsert, candidate)
+	cancel()
+	if err != nil {
+		return store.SigningKey{}, fmt.Errorf("postgres: ensure/rotate signing key insert: %w", mapErr(err))
+	}
+	if err := tx.Commit(); err != nil {
+		return store.SigningKey{}, fmt.Errorf("postgres: commit ensure/rotate signing key: %w", mapErr(err))
 	}
 	return created, nil
 }
@@ -371,12 +452,24 @@ func (db *DB) RotateSession(ctx context.Context, oldHash, newHash []byte) error 
 	return nil
 }
 
+var _ store.SessionCleaner = (*DB)(nil)
+
 // RevokeUserSessions удаляет все сессии пользователя.
 func (db *DB) RevokeUserSessions(ctx context.Context, userID int64) error {
 	ctx, cancel := withTimeout(ctx)
 	defer cancel()
 	if _, err := juice.ExecContext(ctx, db.engine, stSessionDeleteByUser, struct{ UserID int64 }{userID}); err != nil {
 		return fmt.Errorf("postgres: revoke user sessions: %w", mapErr(err))
+	}
+	return nil
+}
+
+// CleanupExpiredSessions — ленивая чистка истёкших сессий батчами ≤1000.
+func (db *DB) CleanupExpiredSessions(ctx context.Context) error {
+	ctx, cancel := withTimeout(ctx)
+	defer cancel()
+	if _, err := juice.ExecContext(ctx, db.engine, stSessionCleanup, nil); err != nil {
+		return fmt.Errorf("postgres: cleanup expired sessions: %w", mapErr(err))
 	}
 	return nil
 }

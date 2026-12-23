@@ -60,17 +60,57 @@ func signingKeyAAD(kid string) (AAD, error) {
 	return AAD(aad), nil
 }
 
-// EnsureSigningKey гарантирует наличие активного ключа подписи и проверяет
-// возможность его расшифровки текущим keyring (вызывается на старте из NewProvider).
+// EnsureSigningKey гарантирует наличие активного ключа подписи, проверяет
+// возможность его расшифровки текущим keyring (вызывается на старте из
+// NewProvider), прогревает кэш активного ключа и сбрасывает кэш KeySet.
 func (s *Storage) EnsureSigningKey(ctx context.Context) error {
 	key, err := s.ensureActiveSigningKey(ctx)
 	if err != nil {
 		return err
 	}
-	if _, err := s.parseSigningKey(key); err != nil {
+	priv, err := s.parseSigningKey(key)
+	if err != nil {
 		return err
 	}
+	adapter := &signingKeyAdapter{kid: key.KID, alg: jose.SignatureAlgorithm(key.Alg), key: priv}
+	s.cacheSigningKeyOnEnsure(adapter, key.ExpiresAt)
 	return nil
+}
+
+func (s *Storage) cacheSigningKeyOnEnsure(adapter *signingKeyAdapter, keyExpiresAt time.Time) {
+	until := s.cfg.now().Add(s.cfg.keyCacheTTL)
+	s.keyMu.Lock()
+	defer s.keyMu.Unlock()
+	s.cachedSigningKey = adapter
+	s.cachedSigningKeyExp = keyExpiresAt
+	s.cachedSigningUntil = until
+	s.signingKeyVersion++
+	s.cachedKeySet = nil
+	s.cachedKeySetUntil = time.Time{}
+	s.keySetVersion++
+}
+
+func (s *Storage) cacheSigningKeyOnLookup(adapter *signingKeyAdapter, keyExpiresAt time.Time, expectedVer uint64) {
+	until := s.cfg.now().Add(s.cfg.keyCacheTTL)
+	s.keyMu.Lock()
+	defer s.keyMu.Unlock()
+	// Если параллельно уже записали другой, более свежий ключ — не перезатираем кэш старым.
+	if s.signingKeyVersion != expectedVer &&
+		s.cachedSigningKey != nil &&
+		s.cachedSigningKey.kid != adapter.kid &&
+		!keyExpiresAt.After(s.cachedSigningKeyExp) {
+		return
+	}
+	kidChanged := s.cachedSigningKey == nil || s.cachedSigningKey.kid != adapter.kid
+	s.cachedSigningKey = adapter
+	s.cachedSigningKeyExp = keyExpiresAt
+	s.cachedSigningUntil = until
+	s.signingKeyVersion++
+	if kidChanged {
+		s.cachedKeySet = nil
+		s.cachedKeySetUntil = time.Time{}
+		s.keySetVersion++
+	}
 }
 
 func (s *Storage) signingKeyRotationOverlap() time.Duration {
@@ -85,12 +125,22 @@ func (s *Storage) signingKeyRotationOverlap() time.Duration {
 }
 
 func (s *Storage) ensureActiveSigningKey(ctx context.Context) (store.SigningKey, error) {
+	if rotator, ok := s.cfg.cfg.Keys.(store.SigningKeyRotator); ok {
+		key, err := rotator.EnsureOrRotateSigningKey(ctx, s.signingKeyRotationOverlap(), s.generateSigningKeyCandidate)
+		if err != nil {
+			return store.SigningKey{}, fmt.Errorf("oidc: ensure/rotate signing key: %w", err)
+		}
+		return key, nil
+	}
 	key, err := s.cfg.cfg.Keys.ActiveSigningKey(ctx)
 	if err == nil {
 		if key.ExpiresAt.Sub(s.cfg.now()) > s.signingKeyRotationOverlap() {
 			return key, nil
 		}
-		if err := s.cfg.cfg.Keys.RetireSigningKey(ctx, key.KID); err != nil {
+		// ErrNotFound в fallback-ветке означает, что конкурентный процесс уже
+		// перевёл этот ключ в retired; переходим к EnsureActiveSigningKey,
+		// чтобы подхватить ключ победителя гонки.
+		if err := s.cfg.cfg.Keys.RetireSigningKey(ctx, key.KID); err != nil && !errors.Is(err, store.ErrNotFound) {
 			return store.SigningKey{}, fmt.Errorf("oidc: retire signing key: %w", err)
 		}
 	} else if !errors.Is(err, store.ErrNoActiveKey) {
