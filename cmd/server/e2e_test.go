@@ -1096,10 +1096,9 @@ func TestE2ESSOBrokerFlow(t *testing.T) {
 	}
 
 	sub := runSSOPass(true)
-	// В БД пользователь создан с sub = upstream subject. Пароль — рандомный
-	// placeholder (broker/oauth2.go: хэш случайного секрета, выбрасывается):
-	// password_hash IS NOT NULL, но парольный логин невозможен — проверяем
-	// отказом /login (секрет не знает никто).
+	// В БД пользователь создан с sub = upstream subject и password_hash IS NULL
+	// (broker/oauth2.go: без фиктивного Argon2id-хэша). Парольный логин всё равно
+	// невозможен (dummy-verify) — проверяем отказом /login.
 	var hasPassword bool
 	var nUsers int
 	err := setupPool.QueryRow(context.Background(),
@@ -1108,8 +1107,8 @@ func TestE2ESSOBrokerFlow(t *testing.T) {
 	if err != nil {
 		t.Fatalf("query user: %v", err)
 	}
-	if nUsers != 1 || !hasPassword {
-		t.Fatalf("users with sub %q: n=%d has_password=%v (placeholder expected)", ssoUpstreamSub, nUsers, hasPassword)
+	if nUsers != 1 || hasPassword {
+		t.Fatalf("users with sub %q: n=%d has_password=%v (NULL password_hash expected)", ssoUpstreamSub, nUsers, hasPassword)
 	}
 	if resp, body := e.do(t, http.MethodPost, "/login", url.Values{
 		"email": {"sso-user@example.com"}, "password": {"any-guess"},
