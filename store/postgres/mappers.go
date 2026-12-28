@@ -67,6 +67,7 @@ const (
 	stRefreshCleanup      = "goauth.session.refreshCleanupExpired"
 
 	stClientByID              = "goauth.oidc.clientByID"
+	stClientUpsert            = "goauth.oidc.clientUpsert"
 	stSigningKeyActive        = "goauth.oidc.signingKeyActive"
 	stSigningKeys             = "goauth.oidc.signingKeys"
 	stSigningKeyInsert        = "goauth.oidc.signingKeyInsert"

@@ -7,8 +7,12 @@
 
 # Бинари и артефакты сборки
 /bin/
+/dist/
 /server
 *.exe
+*.tar
+*.tar.gz
+*.tgz
 *.test
 coverage.out
 

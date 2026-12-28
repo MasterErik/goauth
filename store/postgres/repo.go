@@ -318,6 +318,60 @@ func (db *DB) ClientByID(ctx context.Context, clientID string) (store.Client, er
 	return c, nil
 }
 
+var _ store.ClientUpserter = (*DB)(nil)
+
+// UpsertClient идемпотентно регистрирует или обновляет публичный OIDC-клиент
+// в auth.clients.
+func (db *DB) UpsertClient(ctx context.Context, c store.Client) error {
+	if c.ClientID == "" || len(c.RedirectURIs) == 0 {
+		return fmt.Errorf("postgres: upsert client: client_id and redirect_uris are required: %w", store.ErrInvalidInput)
+	}
+	for _, u := range c.RedirectURIs {
+		if u == "" {
+			return fmt.Errorf("postgres: upsert client: empty redirect_uri: %w", store.ErrInvalidInput)
+		}
+	}
+	for _, u := range c.PostLogoutRedirectURIs {
+		if u == "" {
+			return fmt.Errorf("postgres: upsert client: empty post_logout_redirect_uri: %w", store.ErrInvalidInput)
+		}
+	}
+	appType := c.ApplicationType
+	if appType == "" {
+		appType = "web"
+	}
+	if appType != "web" && appType != "native" {
+		return fmt.Errorf("postgres: upsert client: invalid application_type %q: %w", appType, store.ErrInvalidInput)
+	}
+	postLogout := c.PostLogoutRedirectURIs
+	if postLogout == nil {
+		postLogout = []string{}
+	}
+	redirJSON, err := json.Marshal(c.RedirectURIs)
+	if err != nil {
+		return fmt.Errorf("postgres: upsert client redirect_uris: %w", err)
+	}
+	postLogoutJSON, err := json.Marshal(postLogout)
+	if err != nil {
+		return fmt.Errorf("postgres: upsert client post_logout_redirect_uris: %w", err)
+	}
+	param := struct {
+		ClientID                   string
+		RedirectURIsJSON           string
+		PostLogoutRedirectURIsJSON string
+		ApplicationType            string
+	}{
+		ClientID:                   c.ClientID,
+		RedirectURIsJSON:           string(redirJSON),
+		PostLogoutRedirectURIsJSON: string(postLogoutJSON),
+		ApplicationType:            appType,
+	}
+	if err := db.exec(ctx, db.engine, stClientUpsert, param); err != nil {
+		return fmt.Errorf("postgres: upsert client: %w", err)
+	}
+	return nil
+}
+
 // ActiveSigningKey — единственный активный ключ подписи (partial unique).
 func (db *DB) ActiveSigningKey(ctx context.Context) (store.SigningKey, error) {
 	key, err := query[store.SigningKey](ctx, db.engine, stSigningKeyActive, nil)

@@ -33,7 +33,7 @@ func TestMappersCompile(t *testing.T) {
 		stRefreshInsert, stRefreshByHashLock, stRefreshMarkReplaced,
 		stRefreshRevokeByHash, stRefreshRevokeFamily, stRefreshRevokeByUser,
 		stRefreshCleanup,
-		stClientByID, stSigningKeyActive, stSigningKeys, stSigningKeyInsert,
+		stClientByID, stClientUpsert, stSigningKeyActive, stSigningKeys, stSigningKeyInsert,
 		stSigningKeyLock, stSigningKeyRetire, stSigningKeyRetireExpired,
 		stAuthCodeInsert, stAuthCodeConsume, stAuthCodeCleanup,
 		stStateInsert, stStateConsume, stStateCleanup,

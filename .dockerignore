@@ -1,11 +1,13 @@
 .git
 .gitignore
 .gitattributes
+.github
 .env
 .env.*
 .hermes
 .pane
 .worktrees
+dist
 docs
 scripts
 Makefile
@@ -18,6 +20,9 @@ LICENSE
 **/*.exe
 *.pem
 *.key
+*.tar
+*.tar.gz
+*.tgz
 *.test
 coverage.out
 goauth-server

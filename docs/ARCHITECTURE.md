@@ -7,21 +7,21 @@
 ## Карта пакетов (фактическая)
 
 ```
-cmd/server/          # пример-приложение: env fail-fast, wiring, MAILER=smtp (mailer_smtp.go), graceful shutdown
+cmd/server/          # пример-приложение: env / -env-file fail-fast, -migrate, -bootstrap-clients,
+                     #   -register-client, -check-config, wiring, MAILER=smtp, graceful shutdown
 internal/crypto/     # argon2id (PHC), keyring AES-GCM-конвертов, HKDF-субключи
 internal/totp/       # TOTP: policy, match ±1 шаг, anti-replay, backup-коды
 internal/ratelimit/  # реестр лимитеров (x/time/rate), ClientIP с доверенными прокси
-store/               # driver-free интерфейсы + модели (UserStore, ClientStore, SessionStore,
-                     #   RefreshStore, EphemeralStore, KeyStore, EmailTokenStore,
+store/               # driver-free интерфейсы + модели (UserStore, ClientStore, ClientUpserter,
+                     #   SessionStore, RefreshStore, EphemeralStore, KeyStore, EmailTokenStore,
                      #   TotpStore, OIDCRuntimeStore, FederatedIdentityStore,
                      #   FederatedIdentityLister)
-store/postgres/      # реализация всех интерфейсов: pgxpool + database/sql + juice
+store/postgres/      # реализация всех интерфейсов: pgxpool + database/sql + juice + мигратор
 broker/              # AuthService: регистрация, логин, TOTP, refresh, OAuth-линковка и self-service link
 oidc/                # OP на zitadel/oidc v3: storage-адаптер поверх store/*,
                      #   login-seam (PasswordLogin/TOTPLogin/FinalizeLogin/CompleteSessionLogin)
-web/                 # HTTP: страницы, cookie-сессии, headers, split rate limits, Mount OP, /favicon.ico
-db/schema.hcl        # схема auth (декларативная, источник истины;
-                     #   db/schema.sql — сгенерированный артефакт)
+web/                 # HTTP: страницы, cookie-сессии (`__Host-`), headers, split rate limits, Mount OP, /favicon.ico
+db/                  # схема auth (schema.hcl/schema.sql), миграции migrations/*.sql и embed.FS (`db.Migrations`)
 ```
 
 Зависимости — только вниз: `cmd/server → web/broker/oidc → store` →
@@ -240,8 +240,15 @@ SIGINT/SIGTERM → `signal.NotifyContext` → `http.Server.Shutdown`
 ## Конфигурация
 
 Все секреты и параметры — env (`cmd/server/config.go`, таблица в
-README). Валидация fail-fast до открытия соединений; ошибки
-агрегируются. Несекретный `config.yaml` не используется (env-only).
-Контейнерная сборка описана в `Dockerfile` (`distroless/static-debian12:nonroot`,
-`GOMEMLIMIT=96MiB`, `HEALTHCHECK` через `/goauth-server -healthcheck`,
-без `docker-compose.yml`).
+README) либо внешний `.env`-файл (`-env-file` / `ENV_FILE`,
+`cmd/server/envfile.go`, при приоритете явных переменных окружения).
+Валидация fail-fast до открытия соединений; ошибки агрегируются.
+Несекретный `config.yaml` не используется (env-only).
+Контейнерная сборка описана в `Dockerfile` (multi-arch `linux/amd64`,
+`linux/arm64`, `distroless/static-debian12:nonroot`, `GOMEMLIMIT=96MiB`,
+`HEALTHCHECK` через `/goauth-server -healthcheck`, без `docker-compose.yml`).
+Для деплоя на пустую внешнюю PostgreSQL поддерживаются встроенный
+Atlas-совместимый мигратор (`-migrate` / `AUTO_MIGRATE=true`, таблица
+`atlas_schema_revisions.atlas_schema_revisions`) и инициализация
+публичных OIDC-клиентов (`OIDC_CLIENTS`, `-bootstrap-clients`,
+`-register-client`).

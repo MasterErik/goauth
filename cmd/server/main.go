@@ -21,8 +21,10 @@ import (
 	"time"
 
 	"github.com/mastererik/goauth/broker"
+	dbpkg "github.com/mastererik/goauth/db"
 	icrypto "github.com/mastererik/goauth/internal/crypto"
 	"github.com/mastererik/goauth/oidc"
+	"github.com/mastererik/goauth/store"
 	"github.com/mastererik/goauth/store/postgres"
 	"github.com/mastererik/goauth/web"
 )
@@ -91,19 +93,198 @@ var (
 )
 
 func main() {
-	healthcheck := flag.Bool("healthcheck", false, "probe local /healthz endpoint and exit")
-	flag.Parse()
-	if *healthcheck {
-		if err := runHealthcheck(os.Getenv("HTTP_ADDR")); err != nil {
-			slog.Error("healthcheck failed", "err", err)
-			os.Exit(1)
-		}
-		return
-	}
-	if err := run(); err != nil {
+	if err := execute(os.Args[1:], os.LookupEnv, os.Stdout); err != nil {
 		slog.Error("server exited with error", "err", err)
 		os.Exit(1)
 	}
+}
+
+func execute(args []string, lookupEnv func(string) (string, bool), stdout io.Writer) error {
+	fs := flag.NewFlagSet("goauth-server", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	healthcheck := fs.Bool("healthcheck", false, "probe local /healthz endpoint and exit")
+	envFile := fs.String("env-file", "", "path to external .env file (fallback: ENV_FILE)")
+	checkConfig := fs.Bool("check-config", false, "validate configuration and exit")
+	migrate := fs.Bool("migrate", false, "apply embedded database migrations and exit")
+	bootstrapClients := fs.Bool("bootstrap-clients", false, "upsert OIDC clients from OIDC_CLIENTS env and exit")
+	registerClient := fs.Bool("register-client", false, "upsert single OIDC client from flags and exit")
+	clientID := fs.String("client-id", "", "client_id for -register-client")
+	redirectURIs := fs.String("redirect-uris", "", "comma-separated redirect URIs for -register-client")
+	postLogoutURIs := fs.String("post-logout-uris", "", "comma-separated post-logout redirect URIs for -register-client")
+	applicationType := fs.String("application-type", "web", "application_type (web|native) for -register-client")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if fs.NArg() > 0 {
+		return fmt.Errorf("unexpected arguments: %v", fs.Args())
+	}
+
+	getenv, fileVars, envSource, err := resolveEnvLookup(*envFile, lookupEnv)
+	if err != nil {
+		return err
+	}
+
+	hasDBAction := *migrate || *bootstrapClients || *registerClient
+	if *healthcheck {
+		if *checkConfig || hasDBAction {
+			return errors.New("-healthcheck cannot be combined with other action flags")
+		}
+		return runHealthcheck(getenv("HTTP_ADDR"))
+	}
+
+	slog.SetDefault(slog.New(slog.NewJSONHandler(os.Stdout, nil)))
+
+	if *checkConfig {
+		if hasDBAction {
+			return errors.New("-check-config cannot be combined with -migrate, -bootstrap-clients, or -register-client")
+		}
+		return runCheckConfig(getenv, lookupEnv, fileVars, envSource, stdout)
+	}
+
+	if hasDBAction {
+		var singleClient *OIDCClientConfig
+		if *registerClient {
+			c, err := buildOIDCClientConfig(*clientID, *redirectURIs, *postLogoutURIs, *applicationType, clientFieldLabels{
+				id:         "-client-id",
+				redirects:  "-redirect-uris",
+				postLogout: "-post-logout-uris",
+				appType:    "-application-type",
+			})
+			if err != nil {
+				return fmt.Errorf("register-client: %w", err)
+			}
+			singleClient = &c
+		}
+		return runDBActions(getenv, *migrate, *bootstrapClients, singleClient)
+	}
+
+	return run(getenv, lookupEnv, fileVars, envSource)
+}
+
+func runCheckConfig(getenv func(string) string, lookupEnv func(string) (string, bool), fileVars map[string]string, envSource string, stdout io.Writer) error {
+	cfg, err := loadConfig(getenv)
+	if err != nil {
+		return fmt.Errorf("config: %w", err)
+	}
+	if err := validateMemLimitFromEnvFile(lookupEnv, fileVars); err != nil {
+		return fmt.Errorf("config: %w", err)
+	}
+	if _, err := buildKeyring(cfg); err != nil {
+		return fmt.Errorf("keyring: %w", err)
+	}
+
+	type clientSummary struct {
+		ClientID        string `json:"client_id"`
+		ApplicationType string `json:"application_type"`
+		Redirects       int    `json:"redirect_uris"`
+	}
+	clients := make([]clientSummary, 0, len(cfg.OIDCClients))
+	for _, c := range cfg.OIDCClients {
+		clients = append(clients, clientSummary{
+			ClientID:        c.ClientID,
+			ApplicationType: c.ApplicationType,
+			Redirects:       len(c.RedirectURIs),
+		})
+	}
+	summary := struct {
+		Status        string          `json:"status"`
+		Commit        string          `json:"commit"`
+		EnvFile       string          `json:"env_file,omitempty"`
+		Issuer        string          `json:"issuer"`
+		BaseURL       string          `json:"base_url"`
+		HTTPAddr      string          `json:"http_addr"`
+		AutoMigrate   bool            `json:"auto_migrate"`
+		AuthProviders []string        `json:"auth_providers"`
+		LoginLayout   string          `json:"login_layout"`
+		Mailer        string          `json:"mailer"`
+		OIDCClients   []clientSummary `json:"oidc_clients,omitempty"`
+	}{
+		Status:        "ok",
+		Commit:        buildCommit,
+		EnvFile:       envSource,
+		Issuer:        cfg.Issuer,
+		BaseURL:       cfg.BaseURL,
+		HTTPAddr:      cfg.HTTPAddr,
+		AutoMigrate:   cfg.AutoMigrate,
+		AuthProviders: cfg.AuthProviders,
+		LoginLayout:   cfg.LoginLayout,
+		Mailer:        cfg.Mailer.Kind,
+		OIDCClients:   clients,
+	}
+	enc := json.NewEncoder(stdout)
+	enc.SetIndent("", "  ")
+	return enc.Encode(summary)
+}
+
+func runDBActions(getenv func(string) string, migrate, bootstrapClients bool, singleClient *OIDCClientConfig) error {
+	dbCfg, err := loadDBConfig(getenv)
+	if err != nil {
+		return fmt.Errorf("config: %w", err)
+	}
+	var clients []OIDCClientConfig
+	if bootstrapClients {
+		ec := &errConfig{}
+		clients = oidcClientsEnv(ec, getenv)
+		if err := ec.orNil(); err != nil {
+			return fmt.Errorf("config: %w", err)
+		}
+		if len(clients) == 0 {
+			slog.Info("no OIDC_CLIENTS configured; nothing to bootstrap")
+		}
+	}
+	if singleClient != nil {
+		clients = append(clients, *singleClient)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	db, err := openPostgres(ctx, dbCfg)
+	if err != nil {
+		return fmt.Errorf("postgres: %w", err)
+	}
+	defer func() { _ = db.Close() }() // закрываем пул перед выходом CLI-команды
+
+	if migrate {
+		res, err := db.Migrate(ctx, dbpkg.Migrations)
+		if err != nil {
+			return fmt.Errorf("migrate: %w", err)
+		}
+		slog.Info("database migrations applied",
+			"applied_count", len(res.Applied),
+			"applied_versions", res.Applied,
+			"current_version", res.CurrentVersion,
+			"total_migrations", res.Total)
+	}
+	if len(clients) > 0 {
+		if err := upsertOIDCClients(ctx, db, clients); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func openPostgres(ctx context.Context, cfg DBConfig) (*postgres.DB, error) {
+	return postgres.Open(ctx, cfg.DatabaseURL, postgres.PoolConfig{
+		MaxConns:          cfg.DBMaxConns,
+		MinConns:          cfg.DBMinConns,
+		MaxConnIdleTime:   cfg.DBMaxConnIdleTime,
+		HealthCheckPeriod: cfg.DBHealthCheckPeriod,
+	})
+}
+
+func upsertOIDCClients(ctx context.Context, upserter store.ClientUpserter, clients []OIDCClientConfig) error {
+	for _, c := range clients {
+		if err := upserter.UpsertClient(ctx, store.Client{
+			ClientID:               c.ClientID,
+			RedirectURIs:           c.RedirectURIs,
+			PostLogoutRedirectURIs: c.PostLogoutRedirectURIs,
+			ApplicationType:        c.ApplicationType,
+		}); err != nil {
+			return fmt.Errorf("upsert client %q: %w", c.ClientID, err)
+		}
+		slog.Info("oidc client configured", "client_id", c.ClientID, "application_type", c.ApplicationType, "redirect_uris", len(c.RedirectURIs))
+	}
+	return nil
 }
 
 // healthcheckURL безопасно извлекает порт из HTTP_ADDR (дефолт :8080) и строит
@@ -165,19 +346,23 @@ func newHTTPServer(cfg Config, handler http.Handler) *http.Server {
 	}
 }
 
-func run() error {
-	slog.SetDefault(slog.New(slog.NewJSONHandler(os.Stdout, nil)))
-
-	cfg, err := loadConfig(os.Getenv)
+func run(getenv func(string) string, lookupEnv func(string) (string, bool), fileVars map[string]string, envSource string) error {
+	cfg, err := loadConfig(getenv)
 	if err != nil {
+		return fmt.Errorf("config: %w", err)
+	}
+	if err := applyMemLimitFromEnvFile(lookupEnv, fileVars); err != nil {
 		return fmt.Errorf("config: %w", err)
 	}
 	slog.Info("config loaded",
 		"commit", buildCommit,
+		"env_file", envSource,
 		"issuer", cfg.Issuer, "base_url", cfg.BaseURL,
 		"access_ttl", cfg.AccessTTL.String(), "session_idle_ttl", cfg.SessionIdleTTL.String(),
 		"trusted_proxies", len(cfg.TrustedProxies),
 		"auth_providers", cfg.AuthProviders,
+		"oidc_clients", len(cfg.OIDCClients),
+		"auto_migrate", cfg.AutoMigrate,
 		"login_layout", cfg.LoginLayout,
 		"mailer", cfg.Mailer.Kind)
 
@@ -194,17 +379,33 @@ func run() error {
 	// Хранилище (postgres: пользователи, сессии, токены, OIDC-runtime,
 	// федеративные идентичности — один *DB реализует все интерфейсы).
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-	db, err := postgres.Open(ctx, cfg.DatabaseURL, postgres.PoolConfig{
-		MaxConns:          cfg.DBMaxConns,
-		MinConns:          cfg.DBMinConns,
-		MaxConnIdleTime:   cfg.DBMaxConnIdleTime,
-		HealthCheckPeriod: cfg.DBHealthCheckPeriod,
-	})
+	db, err := openPostgres(ctx, cfg.dbConfig())
 	cancel()
 	if err != nil {
 		return fmt.Errorf("postgres: %w", err)
 	}
-	defer db.Close()
+	defer func() { _ = db.Close() }() // закрытие пула при завершении сервера
+
+	if cfg.AutoMigrate {
+		migCtx, migCancel := context.WithTimeout(context.Background(), 60*time.Second)
+		res, err := db.Migrate(migCtx, dbpkg.Migrations)
+		migCancel()
+		if err != nil {
+			return fmt.Errorf("auto migrate: %w", err)
+		}
+		slog.Info("database migrations checked",
+			"applied_count", len(res.Applied),
+			"current_version", res.CurrentVersion,
+			"total_migrations", res.Total)
+	}
+	if len(cfg.OIDCClients) > 0 {
+		clientCtx, clientCancel := context.WithTimeout(context.Background(), 15*time.Second)
+		err := upsertOIDCClients(clientCtx, db, cfg.OIDCClients)
+		clientCancel()
+		if err != nil {
+			return err
+		}
+	}
 
 	mailer, err := buildMailer(cfg)
 	if err != nil {

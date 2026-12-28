@@ -163,8 +163,28 @@ Rate limiting (см. ниже), dummy-verify при отсутствии пол�
   кэширующий `Cache-Control` выставляется исключительно на публичных
   нечувствительных ответах — JWKS (публичные ключи, короткий TTL) и
   статическом `style.css`.
-- Секреты — только из env (`DATABASE_URL`, `APP_MASTER_KEY` и т.д.);
-  в репозитории лишь `.env.example` без значений.
+- Секреты — только из env (`DATABASE_URL`, `APP_MASTER_KEY` и т.д.) либо
+  из внешнего `.env`-файла (`-env-file` / `ENV_FILE`, на хосте с правами
+  `0600` для `--env-file` или `chown root:65532` + `0440` для `:ro`-монтирования
+  под `nonroot`); в репозитории и Docker-образе лишь
+  `.env.example` без значений. Приоритет всегда у явных переменных
+  окружения процесса (`docker run -e` / `--env-file`).
+- Разбор внешнего `.env` ограничен размером `1 MiB`, отвергает битые
+  строки/незакрытые кавычки без печати значений секретов в ошибку; флаг
+  `-check-config` выводит только безопасную сводку без секретов и DSN.
+- Встроенный мигратор (`-migrate` / `AUTO_MIGRATE=true`) применяет
+  только встроенные в бинарь `db/migrations/*.sql` под
+  `pg_advisory_lock(918273646)` в транзакциях и проверяет `atlas.sum`
+  и совместимость ревизий `atlas_schema_revisions` (защита от гонок,
+  частичного применения и рассинхронизации схемы).
+- Инициализация OIDC-клиентов (`OIDC_CLIENTS`, `-bootstrap-clients`,
+  `-register-client`) регистрирует только публичные PKCE-клиенты
+  (`web` | `native`, без `client_secret`) со строгой проверкой URI
+  (без пробелов и `#`, для `web` только `http(s)` с хостом) и запретом
+  коллизии префиксов `OIDC_CLIENT_<ID>_*`.
+- Контейнерная изоляция: `gcr.io/distroless/static-debian12:nonroot`,
+  запуск с `--read-only`, `--cap-drop=ALL`, `--security-opt=no-new-privileges:true`,
+  `--memory=128m --memory-swap=128m`.
 
 ### Поверхности SSO-брокера (внешние провайдеры)
 
@@ -457,7 +477,9 @@ idle-соединениями и таймаутами (ограничивает 
 | Прямой `idp_hint` allowlist на `/authorize` | `web/web.go:365` (`authorizeEndpoint`), `web/handlers.go:82` | `web/web_test.go`: TestAuthorizeIDPHintDispatch |
 | Условный сброс сессии на `/end_session` (защита от logout CSRF DoS) | `web/web.go:404` (`endSessionEndpoint`), `:444` (`isSameOriginPOST`) | `web/web_test.go`: TestEndSessionClearsSessionCookie |
 | Self-service `/profile/oauth/{provider}/link`, запрет для soft-deleted и `telegram` | `web/handlers.go:710`, `:813`; `broker/oauth2.go:215`, `:455`; `store/postgres/mappers/runtime_mapper.xml:66-82` (`u.deleted_at IS NULL`) | `broker/oauth2_test.go`: TestOAuthSelfServiceLinkFlow, TestOAuthTelegramOIDCMixedJWKS; `web/web_test.go`: TestProfileOAuthSelfServiceLink; `store/postgres/integration_test.go`: TestFederatedLinkAndLookup |
-| Ротация `APP_MASTER_KEY_PREVIOUS` и fail-fast `EnsureSigningKey` при старте | `oidc/keys.go:65`; `cmd/server/config.go:166`, `:574`; `cmd/server/main.go:266` (`buildKeyring`) | `oidc/keys_rotation_test.go`: TestEnsureSigningKeyFailFastOnUndecryptableActiveKey, TestEnsureSigningKeySucceedsWithPreviousMasterKey; `cmd/server/config_test.go`: TestLoadConfigMasterKeyPreviousValidAndBuildKeyring, TestLoadConfigMasterKeyPreviousInvalid |
+| Ротация `APP_MASTER_KEY_PREVIOUS` и fail-fast `EnsureSigningKey` при старте | `oidc/keys.go:65`; `cmd/server/config.go:245`, `:827`; `cmd/server/main.go:552` (`buildKeyring`) | `oidc/keys_rotation_test.go`: TestEnsureSigningKeyFailFastOnUndecryptableActiveKey, TestEnsureSigningKeySucceedsWithPreviousMasterKey; `cmd/server/config_test.go`: TestLoadConfigMasterKeyPreviousValidAndBuildKeyring, TestLoadConfigMasterKeyPreviousInvalid |
+| Внешний `.env` (`-env-file`/`ENV_FILE`) и безопасный `-check-config` без утечки секретов | `cmd/server/envfile.go` (`loadEnvFile`, `parseEnvFile`, `resolveEnvLookup`), `cmd/server/main.go` (`runCheckConfig`) | `cmd/server/envfile_test.go`: TestParseEnvFile, TestParseEnvFileErrorsDoNotLeakSecrets, TestResolveEnvLookupPrecedence, TestExecuteCheckConfigWithExternalEnvFile |
+| Встроенный мигратор (`-migrate`/`AUTO_MIGRATE`) под advisory-lock + `atlas.sum` и инициализация OIDC-клиентов (`OIDC_CLIENTS`/`-register-client`) | `db/embed.go`, `store/postgres/migrate.go` (`Migrate`, `loadMigrations`), `store/postgres/repo.go` (`UpsertClient`), `cmd/server/config.go` (`oidcClientsEnv`, `buildOIDCClientConfig`) | `store/postgres/migrate_test.go`: TestLoadEmbeddedMigrations, TestLoadMigrationsErrors, TestValidateMigrationOrderAndChecksums, TestSplitSQLStatements, TestUpsertClientValidation; `store/postgres/integration_test.go`: TestUpsertClient, TestMigrateFromScratchAndIdempotent; `cmd/server/config_test.go`: TestLoadConfigAutoMigrateAndOIDCClients |
 | `MAILER=smtp`: TLS ≥ 1.2 и запрет CR/LF header injection | `cmd/server/mailer_smtp.go:81` (`hasHeaderControl`), `:101` (`tlsConfigForHost`) | `cmd/server/mailer_smtp_test.go`: TestSMTPMailerSTARTTLSAndSMTPS, TestSMTPMailerHeaderInjectionRejected, TestSMTPMailerContextTimeoutAndErrors |
 | Auth-коды / refresh-семьи (hash, TTL, grace, double-submit, reuse-отзыв) | `store/postgres` (интеграционные) + `oidc/storage.go:824` (`AuthRequestByCode`, `authCodeGrace`), `oidc/oidc.go:86` (`defaultAuthCodeGrace`) | `store/postgres/integration_test.go`: TestAuthCodeConsumeAtomic, TestAuthCodeExpiredConsume, TestRefreshRotationGraceAndReuse, TestRefreshReuseOfRevokedRevokesSiblings, TestRuntimeStateLazyExpiryAndCleanup, TestCleanupAndLazyExpiryBoundaries; `oidc/oidc_test.go`: TestAuthCodeGraceWindowAndConcurrentSubmit; `oidc/integration_test.go`: TestPGRestartPendingAuthRequest |
 | `typ=JWT` вместо RFC 9068 `at+jwt` — известное отклонение zitadel, не «чинится»; claims `scope` и `email` | `oidc/client.go:81` (`AccessTokenType`), `:97` (`IDTokenUserinfoClaimsAssertion`), `oidc/storage.go:1284` (`GetPrivateClaimsFromRequest`) | `oidc/oidc_test.go`: TestAuthorizeTokenFlow, TestIDTokenEmailScopeFilteringAndAccessTokenScope, TestClientApplicationTypeAndNativeRedirects |

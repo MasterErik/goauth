@@ -103,41 +103,101 @@ CGO_ENABLED=0 go build -trimpath -ldflags='-s -w' -o goauth-server ./cmd/server
 go test -race ./web/... ./oidc/... ./broker/... ./internal/...
 ```
 
-## Запуск в Docker
+## Запуск в Docker и деплой на новый сервер
 
-В корне репозитория находится multi-stage `Dockerfile`: статический бинарь
-собирается в `golang:1.27.5-alpine` (`GOTOOLCHAIN=local`, `CGO_ENABLED=0`) и
-упаковывается в минимальный образ `gcr.io/distroless/static-debian12:nonroot`
-(содержит CA-сертификаты для HTTPS OAuth/SMTP TLS, `tzdata`, непривилегированного
-пользователя `nonroot:nonroot`, `HTTP_ADDR=:8080`, `GOMEMLIMIT=96MiB` и встроенный
-`HEALTHCHECK` через `/goauth-server -healthcheck`).
+В корне репозитория находится multi-stage multi-arch `Dockerfile`: статический бинарь
+собирается в `golang:1.27.5-alpine` (`GOTOOLCHAIN=local`, `CGO_ENABLED=0`,
+`linux/amd64` и `linux/arm64`) и упаковывается в минимальный образ
+`gcr.io/distroless/static-debian12:nonroot` (CA-сертификаты для HTTPS OAuth/SMTP TLS,
+`tzdata`, пользователь `nonroot:nonroot`, `GOMEMLIMIT=96MiB`, `HEALTHCHECK` через
+`/goauth-server -healthcheck`). SQL-миграции (`db/migrations/*.sql` + `atlas.sum`)
+встроены прямо в бинарь — на целевом сервере нужен только Docker и внешний `.env`.
 
-`docker-compose.yml` в проекте не используется: контейнер подключается к внешней
-или локальной PostgreSQL (схема/миграции применяются отдельно — см. раздел
-«Миграции»).
+`docker-compose.yml` в проекте не используется: автономный контейнер подключается
+к внешней или локальной PostgreSQL.
+
+### 1. Сборка или перенос образа на новый сервер
 
 ```bash
-# Сборка образа
+# Вариант A: сборка образа (или через Makefile: make docker-build / make docker-buildx)
 docker build -t goauth:local .
 
-# Запуск с жёстким лимитом памяти (без swap) и подключением к локальной PostgreSQL на хосте
-docker run --rm --name goauth \
-  --memory=128m --memory-swap=128m --cpus=2 \
-  --add-host=host.docker.internal:host-gateway \
-  -p 8080:8080 \
-  -e GOMEMLIMIT=96MiB \
-  -e DATABASE_URL='postgres://user:pass@host.docker.internal:5432/goauth?sslmode=disable' \
-  -e ISSUER='https://auth.example.com' \
-  -e BASE_URL='https://auth.example.com' \
-  -e APP_MASTER_KEY="$(openssl rand -hex 32)" \
-  goauth:local
+# Вариант B: экспорт и перенос на новый сервер без container registry
+sh scripts/deploy.sh save-image goauth:local dist/goauth-image.tar.gz
+scp dist/goauth-image.tar.gz scripts/deploy.sh user@new-server:/opt/goauth/
+# на новом сервере:
+sh /opt/goauth/deploy.sh load-image /opt/goauth/goauth-image.tar.gz
 ```
 
-Для передачи секретов из локального `.env` (он в `.gitignore`) можно использовать
-`--env-file .env` (в `DATABASE_URL` вместо `localhost` указать `host.docker.internal`
-для локальной БД на хосте либо адрес внешней PostgreSQL; для внешней БД флаг
-`--add-host=host.docker.internal:host-gateway` можно опустить). Равенство
-`--memory-swap=128m` и `--memory=128m` отключает swap контейнера.
+Также настроен workflow `.github/workflows/docker-publish.yml` для публикации
+multi-arch образов (`linux/amd64`, `linux/arm64`) в GHCR (`ghcr.io/<owner>/goauth`)
+по тегу `v*` или вручную (`workflow_dispatch`).
+
+### 2. Подготовка и проверка внешнего `.env`
+
+Скопируйте `.env.example` во внешний файл (например `/etc/goauth/.env`, права
+`0600`) или сгенерируйте шаблон с новым `APP_MASTER_KEY`:
+
+```bash
+sh scripts/deploy.sh init-env /etc/goauth/.env
+# заполните DATABASE_URL, ISSUER, BASE_URL (и при пустой БД: AUTO_MIGRATE=true, OIDC_CLIENTS=...)
+sh scripts/deploy.sh check-env /etc/goauth/.env
+# или напрямую через контейнер (без чтения секретов в вывод):
+docker run --rm --env-file /etc/goauth/.env goauth:local -check-config
+```
+
+Внешний `.env` можно передавать **двумя способами**:
+
+1. **`--env-file /etc/goauth/.env`** (стандарт Docker; значения в файле **без** внешних
+   кавычек и `export`, переносы строк LF).
+2. **Монтирование файла `:ro` + `ENV_FILE` / `-env-file`** (поддерживает кавычки и
+   `export `; явные `-e KEY=...` сохраняют приоритет, а `HEALTHCHECK` учитывает
+   `HTTP_ADDR` из смонтированного файла). Так как контейнер работает под
+   `nonroot` (`UID/GID 65532`), файл на хосте должен быть доступен на чтение
+   этому пользователю (`chown root:65532 /etc/goauth/.env && chmod 0440 /etc/goauth/.env`):
+
+```bash
+docker run --rm -v /etc/goauth/.env:/config/.env:ro -e ENV_FILE=/config/.env goauth:local -check-config
+```
+
+> При использовании `-e ENV_FILE=/config/.env` переменную `GOMEMLIMIT` (если нужно
+> значение, отличное от `96MiB` в образе) передавайте также через `-e GOMEMLIMIT=72MiB`,
+> так как Go runtime считывает её до старта `main()`.
+
+### 3. Миграции, OIDC-клиенты и запуск контейнера
+
+Для инициализации пустой PostgreSQL на новом сервере используйте либо
+одноразовые CLI-команды, либо автоматику при старте (`AUTO_MIGRATE=true` и
+`OIDC_CLIENTS=...` в `.env`):
+
+```bash
+# Явный прогон встроенных миграций (под advisory-lock, совместимо с atlas_schema_revisions)
+# и инициализация OIDC_CLIENTS из .env:
+docker run --rm --env-file /etc/goauth/.env goauth:local -migrate -bootstrap-clients
+
+# Или регистрация/обновление одного OIDC-клиента через CLI:
+docker run --rm --env-file /etc/goauth/.env goauth:local \
+  -register-client -client-id dieza-omr \
+  -redirect-uris https://app.example.com/callback \
+  -post-logout-uris https://app.example.com/ \
+  -application-type web
+
+# Запуск в продакшене (hardened container: --read-only, без swap, непривилегированный)
+docker run -d --name goauth --restart unless-stopped \
+  --read-only --cap-drop=ALL --security-opt=no-new-privileges:true \
+  --memory=128m --memory-swap=128m --cpus=2 \
+  -p 127.0.0.1:8080:8080 \
+  --env-file /etc/goauth/.env \
+  goauth:local
+
+# То же одной командой через helper-скрипт (включая --mount-env / --migrate / --bootstrap-clients):
+sh scripts/deploy.sh up /etc/goauth/.env --migrate --bootstrap-clients
+```
+
+Для подключения к PostgreSQL, работающей на самом хосте, добавьте
+`--add-host=host.docker.internal:host-gateway` (или `--add-host-gateway` в `deploy.sh`)
+и укажите `host.docker.internal` в `DATABASE_URL`. Равенство `--memory-swap=128m`
+и `--memory=128m` отключает swap контейнера.
 
 ### Расчёт памяти под пик Argon2id
 
@@ -312,11 +372,15 @@ Atlas применённые так миграции не знает, для к�
 | `OAUTH_SUBJECT_AS_SUB_PROVIDER_IDS` | нет | пусто | список внешних id из `AUTH_PROVIDERS` через запятую, для новых аккаунтов которых `sub` = upstream `subject` (fail-fast на неизвестный id или `email`) |
 | `OAUTH_<ID>_*` | `CLIENT_ID` — да; `AUTH_URL`/`TOKEN_URL` — для non-OIDC | см. `docs/INTEGRATION.md` | переменные внешнего провайдера `<ID>`: `KIND` (`google`/`github`/`telegram`/`oidc`/`oauth2`), `ISSUER`, `AUTH_URL`, `TOKEN_URL`, `JWKS_URL`, `USERINFO_URL`, `EMAILS_URL`, `SCOPES`, `OIDC`, `ALLOW_SIGNUP_WITHOUT_EMAIL` (дефолт `true` для `telegram`, `false` для остальных); для OIDC с `ISSUER` пустые `AUTH_URL`/`TOKEN_URL`/`JWKS_URL` дотягиваются через discovery; callback всегда `BASE_URL/oauth/<id>/callback` |
 | `UPSTREAM_TIMEOUT` | нет | `10s` | лимит одного upstream-вызова внешнего провайдера (token exchange, userinfo, emails, JWKS, стартовый OIDC discovery); пусто/`0` — дефолт, отрицательное — fail-fast |
+| `ENV_FILE` / `-env-file` | нет | пусто | путь к внешнему `.env`-файлу при запуске бинаря/контейнера с монтированием (явные env-переменные процесса имеют приоритет) |
+| `AUTO_MIGRATE` | нет | `false` | при `true` применяет встроенные миграции `db/migrations/*.sql` при старте сервера (под `pg_advisory_lock`, совместимо с `atlas_schema_revisions`) |
+| `OIDC_CLIENTS` | нет | пусто | список `client_id` публичных OIDC-клиентов через запятую для upsert в `auth.clients` при старте или `-bootstrap-clients` |
+| `OIDC_CLIENT_<ID>_*` | `REDIRECT_URIS` — да | `APPLICATION_TYPE=web` | настройки клиента `<ID>`: `REDIRECT_URIS` (через запятую), `POST_LOGOUT_REDIRECT_URIS` (опц.), `APPLICATION_TYPE` (`web` \| `native`) |
 | `HTTP_READ_HEADER_TIMEOUT` / `HTTP_READ_TIMEOUT` / `HTTP_WRITE_TIMEOUT` / `HTTP_IDLE_TIMEOUT` / `HTTP_SHUTDOWN_TIMEOUT` | нет | 10s/30s/60s/2m/10s | таймауты http.Server и drain |
 
-Секреты передаются только через env; локальный `.env` в корне проекта
-в .gitignore и в репозиторий не попадает (сервер сам `.env` не читает —
-значения нужно загрузить в окружение, см. «Миграции»).
+Секреты передаются только через env (`docker run --env-file`) или внешний
+файл через `-env-file` / `ENV_FILE`; локальный `.env` в корне проекта
+в `.gitignore` и в репозиторий не попадает.
 
 ## Ограничения (текущие)
 

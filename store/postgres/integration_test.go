@@ -17,6 +17,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/mastererik/goauth/db"
 	"github.com/mastererik/goauth/store"
 )
 
@@ -1693,5 +1694,80 @@ func TestSetUserVerifiedEmailAndDisableTOTP(t *testing.T) {
 	}
 	if err := testDB.ConsumeBackupCode(ctx, u.ID, bHash); !errors.Is(err, store.ErrNotFound) {
 		t.Fatalf("backup code must be cleared after DisableTOTP, got %v", err)
+	}
+}
+
+func TestUpsertClient(t *testing.T) {
+	ctx := context.Background()
+	id := fmt.Sprintf("client-%d", time.Now().UnixNano())
+
+	c1 := store.Client{
+		ClientID:     id,
+		RedirectURIs: []string{"https://app.example.com/cb?a=1,2", "https://app.example.com/cb2"},
+	}
+	if err := testDB.UpsertClient(ctx, c1); err != nil {
+		t.Fatalf("UpsertClient insert: %v", err)
+	}
+	got, err := testDB.ClientByID(ctx, id)
+	if err != nil {
+		t.Fatalf("ClientByID after insert: %v", err)
+	}
+	if got.ApplicationType != "web" || !reflect.DeepEqual(got.RedirectURIs, c1.RedirectURIs) || len(got.PostLogoutRedirectURIs) != 0 {
+		t.Fatalf("got client = %+v, want %+v", got, c1)
+	}
+
+	c2 := store.Client{
+		ClientID:               id,
+		RedirectURIs:           []string{"scoreomr://auth/callback", "http://127.0.0.1/callback"},
+		PostLogoutRedirectURIs: []string{"scoreomr://logout"},
+		ApplicationType:        "native",
+	}
+	if err := testDB.UpsertClient(ctx, c2); err != nil {
+		t.Fatalf("UpsertClient update: %v", err)
+	}
+	got, err = testDB.ClientByID(ctx, id)
+	if err != nil {
+		t.Fatalf("ClientByID after update: %v", err)
+	}
+	if !reflect.DeepEqual(got, c2) {
+		t.Fatalf("got updated client = %+v, want %+v", got, c2)
+	}
+}
+
+func TestMigrateFromScratchAndIdempotent(t *testing.T) {
+	ctx := context.Background()
+	for _, stmt := range []string{
+		`DROP SCHEMA IF EXISTS auth CASCADE`,
+		`DROP SCHEMA IF EXISTS atlas_schema_revisions CASCADE`,
+	} {
+		if _, err := testDB.pool.Exec(ctx, stmt); err != nil {
+			t.Fatalf("%s: %v", stmt, err)
+		}
+	}
+
+	res1, err := testDB.Migrate(ctx, db.Migrations)
+	if err != nil {
+		t.Fatalf("first Migrate: %v", err)
+	}
+	if len(res1.Applied) != 2 || res1.CurrentVersion != "20261217073118" || res1.Total != 2 {
+		t.Fatalf("first Migrate result = %+v", res1)
+	}
+
+	res2, err := testDB.Migrate(ctx, db.Migrations)
+	if err != nil {
+		t.Fatalf("second Migrate: %v", err)
+	}
+	if len(res2.Applied) != 0 || res2.CurrentVersion != "20261217073118" || res2.Total != 2 {
+		t.Fatalf("second Migrate result = %+v", res2)
+	}
+
+	// Verify UpsertClient works immediately after built-in migration.
+	c := store.Client{
+		ClientID:        fmt.Sprintf("migrated-client-%d", time.Now().UnixNano()),
+		RedirectURIs:    []string{"https://app.example.com/callback"},
+		ApplicationType: "web",
+	}
+	if err := testDB.UpsertClient(ctx, c); err != nil {
+		t.Fatalf("UpsertClient after Migrate: %v", err)
 	}
 }

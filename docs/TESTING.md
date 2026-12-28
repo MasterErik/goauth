@@ -74,11 +74,15 @@ go test -count=1 ./...        # все unit-пакеты
     Google/GitHub/Telegram OIDC (смешанный JWKS с отбором RSA-ключей),
     self-service привязка и защита от смешивания login/link state-cookie,
     строгая привязка `requestID` в `CompleteTOTPLoginForRequest`.
-  - `cmd/server/config_test.go`, `cmd/server/mailer_smtp_test.go`:
+  - `store/postgres`: `TestMappersCompile` проверяет компиляцию всех
+    XML-мапперов и резолв 55 statement ID (включая `clientUpsert` и
+    `federatedIdentitiesByUser`); `migrate_test.go` покрывает разбор
+    `db.Migrations`, `atlas.sum`, SQL-сплиттер и валидацию `UpsertClient`.
+  - `cmd/server/config_test.go`, `cmd/server/envfile_test.go`, `cmd/server/mailer_smtp_test.go`:
     пресеты Google/GitHub/Telegram OIDC и OIDC Discovery,
-    `APP_MASTER_KEY_PREVIOUS`, `MAILER=smtp` (STARTTLS/SMTPS, защита от
-    CR/LF header injection, заголовки RFC 5322 `Date` и `Message-ID`,
-    fail-fast при заданных `SMTP_*` с `MAILER=log`/пустым `MAILER`).
+    `APP_MASTER_KEY_PREVIOUS`, `AUTO_MIGRATE`, `OIDC_CLIENTS`, разбор
+    внешнего `.env` (`-env-file` / `ENV_FILE`), приоритет OS env,
+    `-check-config` без утечки секретов, `MAILER=smtp`.
 - Исторический базовый замер coverage этапа D1b
   (`go test -cover -count=1 ./...`, без тегов; снят до наборов `f03c2b0`
   и последующих фиксов — актуальный процент после них не пересчитывался):

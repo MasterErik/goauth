@@ -17,6 +17,21 @@
         WHERE client_id = #{ClientID}
     </select>
 
+    <insert id="clientUpsert">
+        INSERT INTO auth.clients (client_id, redirect_uris, post_logout_redirect_uris, application_type)
+        VALUES (
+            #{ClientID},
+            ARRAY(SELECT v FROM jsonb_array_elements_text(#{RedirectURIsJSON}::jsonb) WITH ORDINALITY AS t(v, ord) ORDER BY ord),
+            ARRAY(SELECT v FROM jsonb_array_elements_text(#{PostLogoutRedirectURIsJSON}::jsonb) WITH ORDINALITY AS t(v, ord) ORDER BY ord),
+            #{ApplicationType}
+        )
+        ON CONFLICT (client_id) DO UPDATE
+        SET redirect_uris = EXCLUDED.redirect_uris,
+            post_logout_redirect_uris = EXCLUDED.post_logout_redirect_uris,
+            application_type = EXCLUDED.application_type,
+            updated_at = now()
+    </insert>
+
     <select id="signingKeyActive">
         SELECT id, kid, alg, status, not_before, expires_at, public_key, private_key_enc
         FROM auth.signing_keys

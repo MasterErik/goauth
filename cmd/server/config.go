@@ -19,6 +19,24 @@ import (
 	icrypto "github.com/mastererik/goauth/internal/crypto"
 )
 
+// DBConfig — минимальная конфигурация подключения к PostgreSQL для
+// одноразовых CLI-команд (-migrate, -bootstrap-clients, -register-client).
+type DBConfig struct {
+	DatabaseURL         string
+	DBMaxConns          int32
+	DBMinConns          int32
+	DBMaxConnIdleTime   time.Duration
+	DBHealthCheckPeriod time.Duration
+}
+
+// OIDCClientConfig — описание публичного OIDC-клиента для регистрации в auth.clients.
+type OIDCClientConfig struct {
+	ClientID               string
+	RedirectURIs           []string
+	PostLogoutRedirectURIs []string
+	ApplicationType        string
+}
+
 // Config — окружение сервера после валидации.
 type Config struct {
 	DatabaseURL         string
@@ -26,6 +44,8 @@ type Config struct {
 	DBMinConns          int32
 	DBMaxConnIdleTime   time.Duration
 	DBHealthCheckPeriod time.Duration
+	AutoMigrate         bool
+	OIDCClients         []OIDCClientConfig
 	Issuer              string
 	BaseURL             string
 	HTTPAddr            string
@@ -118,35 +138,66 @@ func (e *errConfig) addf(format string, args ...any) {
 
 func (e *errConfig) orNil() error { return errors.Join(e.errs...) }
 
-// loadConfig читает окружение через getenv (в тестах — подставная).
-func loadConfig(getenv func(string) string) (Config, error) {
-	ec := &errConfig{}
-	cfg := Config{
-		Argon:             icrypto.DefaultPasswordParams(),
-		PasswordSemaphore: defaultSemaphoreCap,
+func (c Config) dbConfig() DBConfig {
+	return DBConfig{
+		DatabaseURL:         c.DatabaseURL,
+		DBMaxConns:          c.DBMaxConns,
+		DBMinConns:          c.DBMinConns,
+		DBMaxConnIdleTime:   c.DBMaxConnIdleTime,
+		DBHealthCheckPeriod: c.DBHealthCheckPeriod,
 	}
+}
 
-	cfg.DatabaseURL = strings.TrimSpace(getenv("DATABASE_URL"))
-	if cfg.DatabaseURL == "" {
+// loadDBConfig читает параметры подключения к PostgreSQL без обязательных
+// настроек HTTP/OIDC-сервера (для -migrate / -bootstrap-clients / -register-client).
+func loadDBConfig(getenv func(string) string) (DBConfig, error) {
+	ec := &errConfig{}
+	dbCfg := loadDBConfigInto(ec, getenv)
+	return dbCfg, ec.orNil()
+}
+
+func loadDBConfigInto(ec *errConfig, getenv func(string) string) DBConfig {
+	dbCfg := DBConfig{
+		DatabaseURL:         strings.TrimSpace(getenv("DATABASE_URL")),
+		DBMaxConns:          defaultDBMaxConns,
+		DBMinConns:          defaultDBMinConns,
+		DBMaxConnIdleTime:   defaultDBMaxConnIdleTime,
+		DBHealthCheckPeriod: defaultDBHealthCheckPeriod,
+	}
+	if dbCfg.DatabaseURL == "" {
 		ec.addf("DATABASE_URL is required")
-	} else if _, err := url.Parse(cfg.DatabaseURL); err != nil {
+	} else if _, err := url.Parse(dbCfg.DatabaseURL); err != nil {
 		ec.addf("DATABASE_URL: %w", err)
 	}
 
-	cfg.DBMaxConns = defaultDBMaxConns
-	cfg.DBMinConns = defaultDBMinConns
-	intRangeEnv(ec, getenv, "DB_MAX_CONNS", 1, math.MaxInt32, func(v int) { cfg.DBMaxConns = int32(v) })
-	intRangeEnv(ec, getenv, "DB_MIN_CONNS", 0, math.MaxInt32, func(v int) { cfg.DBMinConns = int32(v) })
-	if cfg.DBMinConns > cfg.DBMaxConns {
-		ec.addf("DB_MIN_CONNS (%d) must not exceed DB_MAX_CONNS (%d)", cfg.DBMinConns, cfg.DBMaxConns)
+	intRangeEnv(ec, getenv, "DB_MAX_CONNS", 1, math.MaxInt32, func(v int) { dbCfg.DBMaxConns = int32(v) })
+	intRangeEnv(ec, getenv, "DB_MIN_CONNS", 0, math.MaxInt32, func(v int) { dbCfg.DBMinConns = int32(v) })
+	if dbCfg.DBMinConns > dbCfg.DBMaxConns {
+		ec.addf("DB_MIN_CONNS (%d) must not exceed DB_MAX_CONNS (%d)", dbCfg.DBMinConns, dbCfg.DBMaxConns)
 	}
-	cfg.DBMaxConnIdleTime = durationEnv(ec, getenv, "DB_MAX_CONN_IDLE_TIME", defaultDBMaxConnIdleTime)
-	if cfg.DBMaxConnIdleTime <= 0 {
-		ec.addf("DB_MAX_CONN_IDLE_TIME must be positive (got %s)", cfg.DBMaxConnIdleTime)
+	dbCfg.DBMaxConnIdleTime = durationEnv(ec, getenv, "DB_MAX_CONN_IDLE_TIME", defaultDBMaxConnIdleTime)
+	if dbCfg.DBMaxConnIdleTime <= 0 {
+		ec.addf("DB_MAX_CONN_IDLE_TIME must be positive (got %s)", dbCfg.DBMaxConnIdleTime)
 	}
-	cfg.DBHealthCheckPeriod = durationEnv(ec, getenv, "DB_HEALTH_CHECK_PERIOD", defaultDBHealthCheckPeriod)
-	if cfg.DBHealthCheckPeriod <= 0 {
-		ec.addf("DB_HEALTH_CHECK_PERIOD must be positive (got %s)", cfg.DBHealthCheckPeriod)
+	dbCfg.DBHealthCheckPeriod = durationEnv(ec, getenv, "DB_HEALTH_CHECK_PERIOD", defaultDBHealthCheckPeriod)
+	if dbCfg.DBHealthCheckPeriod <= 0 {
+		ec.addf("DB_HEALTH_CHECK_PERIOD must be positive (got %s)", dbCfg.DBHealthCheckPeriod)
+	}
+	return dbCfg
+}
+
+// loadConfig читает окружение через getenv (в тестах — подставная).
+func loadConfig(getenv func(string) string) (Config, error) {
+	ec := &errConfig{}
+	dbCfg := loadDBConfigInto(ec, getenv)
+	cfg := Config{
+		DatabaseURL:         dbCfg.DatabaseURL,
+		DBMaxConns:          dbCfg.DBMaxConns,
+		DBMinConns:          dbCfg.DBMinConns,
+		DBMaxConnIdleTime:   dbCfg.DBMaxConnIdleTime,
+		DBHealthCheckPeriod: dbCfg.DBHealthCheckPeriod,
+		Argon:               icrypto.DefaultPasswordParams(),
+		PasswordSemaphore:   defaultSemaphoreCap,
 	}
 
 	cfg.Issuer = strings.TrimSpace(getenv("ISSUER"))
@@ -241,11 +292,138 @@ func loadConfig(getenv func(string) string) (Config, error) {
 	cfg.IdleTimeout = durationEnv(ec, getenv, "HTTP_IDLE_TIMEOUT", 2*time.Minute)
 	cfg.ShutdownTimeout = durationEnv(ec, getenv, "HTTP_SHUTDOWN_TIMEOUT", 10*time.Second)
 
+	cfg.AutoMigrate = boolEnv(ec, getenv, "AUTO_MIGRATE", false)
+	cfg.OIDCClients = oidcClientsEnv(ec, getenv)
 	cfg.AuthProviders, cfg.OAuthProviders = authProvidersEnv(ec, getenv, cfg.BaseURL)
 	cfg.LoginLayout = loginLayoutEnv(ec, getenv)
 	cfg.Mailer = mailerEnv(ec, getenv)
 
 	return cfg, ec.orNil()
+}
+
+func oidcClientsEnv(ec *errConfig, getenv func(string) string) []OIDCClientConfig {
+	raw := strings.TrimSpace(getenv("OIDC_CLIENTS"))
+	if raw == "" {
+		return nil
+	}
+	seenIDs := map[string]bool{}
+	seenPrefix := map[string]bool{}
+	var clients []OIDCClientConfig
+	for _, id := range strings.Split(raw, ",") {
+		id = strings.TrimSpace(id)
+		if id == "" {
+			ec.addf("OIDC_CLIENTS: empty client id in list")
+			continue
+		}
+		if seenIDs[id] {
+			ec.addf("OIDC_CLIENTS: duplicate client id %q", id)
+			continue
+		}
+		prefixKey := providerIDPrefix(id)
+		if seenPrefix[prefixKey] {
+			ec.addf("OIDC_CLIENTS: duplicate client prefix %q", prefixKey)
+			continue
+		}
+		seenIDs[id] = true
+		seenPrefix[prefixKey] = true
+
+		envPrefix := "OIDC_CLIENT_" + prefixKey + "_"
+		c, err := buildOIDCClientConfig(
+			id,
+			getenv(envPrefix+"REDIRECT_URIS"),
+			getenv(envPrefix+"POST_LOGOUT_REDIRECT_URIS"),
+			getenv(envPrefix+"APPLICATION_TYPE"),
+			clientFieldLabels{
+				id:         "client_id",
+				redirects:  envPrefix + "REDIRECT_URIS",
+				postLogout: envPrefix + "POST_LOGOUT_REDIRECT_URIS",
+				appType:    envPrefix + "APPLICATION_TYPE",
+			},
+		)
+		if err != nil {
+			ec.addf("%v", err)
+			continue
+		}
+		clients = append(clients, c)
+	}
+	return clients
+}
+
+type clientFieldLabels struct {
+	id         string
+	redirects  string
+	postLogout string
+	appType    string
+}
+
+func buildOIDCClientConfig(id, rawRedirects, rawPostLogout, rawAppType string, labels clientFieldLabels) (OIDCClientConfig, error) {
+	id = strings.TrimSpace(id)
+	if id == "" || strings.ContainsAny(id, " \t\r\n") {
+		return OIDCClientConfig{}, fmt.Errorf("%s is required and must not contain whitespace", labels.id)
+	}
+	appType := strings.ToLower(strings.TrimSpace(rawAppType))
+	if appType == "" {
+		appType = "web"
+	}
+	if appType != "web" && appType != "native" {
+		return OIDCClientConfig{}, fmt.Errorf("%s: must be one of web, native (got %q)", labels.appType, appType)
+	}
+	redirects, err := parseClientURIList(appType, rawRedirects, true, labels.redirects)
+	if err != nil {
+		return OIDCClientConfig{}, err
+	}
+	postLogout, err := parseClientURIList(appType, rawPostLogout, false, labels.postLogout)
+	if err != nil {
+		return OIDCClientConfig{}, err
+	}
+	return OIDCClientConfig{
+		ClientID:               id,
+		RedirectURIs:           redirects,
+		PostLogoutRedirectURIs: postLogout,
+		ApplicationType:        appType,
+	}, nil
+}
+
+func parseClientURIList(appType, raw string, required bool, fieldName string) ([]string, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		if required {
+			return nil, fmt.Errorf("%s is required", fieldName)
+		}
+		return nil, nil
+	}
+	var out []string
+	for _, item := range strings.Split(trimmed, ",") {
+		item = strings.TrimSpace(item)
+		if item == "" {
+			return nil, fmt.Errorf("%s: empty URI in list", fieldName)
+		}
+		if err := validateClientURI(appType, item); err != nil {
+			return nil, fmt.Errorf("%s: %w", fieldName, err)
+		}
+		out = append(out, item)
+	}
+	return out, nil
+}
+
+func validateClientURI(appType, raw string) error {
+	if raw == "" || strings.ContainsAny(raw, " \t\r\n#") {
+		return fmt.Errorf("invalid URI %q", raw)
+	}
+	u, err := url.Parse(raw)
+	if err != nil || u.Scheme == "" {
+		return fmt.Errorf("invalid URI %q", raw)
+	}
+	if appType == "web" {
+		if !isValidHTTPURL(raw) {
+			return fmt.Errorf("web client URI must be an absolute http(s) URL (got %q)", raw)
+		}
+		return nil
+	}
+	if (strings.EqualFold(u.Scheme, "http") || strings.EqualFold(u.Scheme, "https")) && (u.Host == "" || u.Hostname() == "") {
+		return fmt.Errorf("native http(s) client URI must include host (got %q)", raw)
+	}
+	return nil
 }
 
 func loginLayoutEnv(ec *errConfig, getenv func(string) string) string {

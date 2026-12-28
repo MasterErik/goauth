@@ -6,7 +6,12 @@ MIGRATION_NAME ?= change
 INSPECT_OUT ?= $(or $(TMPDIR),/tmp)/goauth-inspect.sql
 MIGCHECK_DIR ?= $(CURDIR)/.hermes/tmp/migcheck
 
-.PHONY: check fmt-check vet build test test-race db-diff db-apply db-schema-diff db-status db-clean-schema db-reset db-init db-inspect db-schema-sql db-schema-drift db-diff-dry db-validate db-verify
+DOCKER_IMAGE ?= goauth:local
+DOCKER_PLATFORMS ?= linux/amd64,linux/arm64
+DOCKER_ARCHIVE ?= dist/goauth-image.tar.gz
+ENV_FILE ?= .env
+
+.PHONY: check fmt-check vet build test test-race db-diff db-apply db-schema-diff db-status db-clean-schema db-reset db-init db-inspect db-schema-sql db-schema-drift db-diff-dry db-validate db-verify docker-build docker-buildx docker-save docker-check-env
 
 check: fmt-check vet build test db-validate db-schema-drift
 
@@ -129,3 +134,21 @@ db-validate:
 
 # Только чтение: дамп живой схемы, сверка с декларативной, статус миграций.
 db-verify: db-inspect db-schema-diff db-status
+
+# Docker-сборка, экспорт архива для переноса и проверка внешнего .env.
+docker-build:
+	@commit=$$(git rev-parse --short HEAD 2>/dev/null || echo dev); \
+	docker build --build-arg BUILD_COMMIT="$$commit" -t "$(DOCKER_IMAGE)" .
+
+docker-buildx:
+	@commit=$$(git rev-parse --short HEAD 2>/dev/null || echo dev); \
+	docker buildx build --platform "$(DOCKER_PLATFORMS)" --build-arg BUILD_COMMIT="$$commit" -t "$(DOCKER_IMAGE)" .
+
+docker-save:
+	@mkdir -p "$(dir $(DOCKER_ARCHIVE))"
+	docker save "$(DOCKER_IMAGE)" | gzip -c > "$(DOCKER_ARCHIVE)"
+	@echo "saved: $(DOCKER_ARCHIVE)"
+
+docker-check-env:
+	@test -f "$(ENV_FILE)" || { echo "ENV_FILE=$(ENV_FILE) не найден" >&2; exit 1; }
+	docker run --rm --env-file "$(ENV_FILE)" "$(DOCKER_IMAGE)" -check-config

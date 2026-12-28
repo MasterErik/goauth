@@ -206,6 +206,13 @@ type ClientStore interface {
 	ClientByID(ctx context.Context, clientID string) (Client, error) // ErrNotFound
 }
 
+// ClientUpserter — идемпотентная регистрация/обновление публичного OIDC-клиента
+// (CLI/env-инициализация при деплое на пустую БД). Вынесено из ClientStore,
+// чтобы не ломать существующие реализации.
+type ClientUpserter interface {
+	UpsertClient(ctx context.Context, c Client) error
+}
+
 // SessionStore — stateful-сессии (cookie), в БД только хэш id.
 type SessionStore interface {
 	CreateSession(ctx context.Context, s NewSession) (Session, error)     // хранит только hash id

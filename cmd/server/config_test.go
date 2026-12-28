@@ -1843,3 +1843,106 @@ func TestLoadConfigAuthProvidersAndLoginLayout(t *testing.T) {
 		}
 	})
 }
+
+func TestLoadDBConfig(t *testing.T) {
+	dbCfg, err := loadDBConfig(envMap(map[string]string{
+		"DATABASE_URL": "postgres://u:p@db:5432/goauth?sslmode=disable",
+		"DB_MAX_CONNS": "5",
+		"DB_MIN_CONNS": "1",
+	}))
+	if err != nil {
+		t.Fatalf("loadDBConfig: %v", err)
+	}
+	if dbCfg.DBMaxConns != 5 || dbCfg.DBMinConns != 1 {
+		t.Fatalf("pool = %+v", dbCfg)
+	}
+	if _, err := loadDBConfig(envMap(map[string]string{})); err == nil || !strings.Contains(err.Error(), "DATABASE_URL") {
+		t.Fatalf("expected DATABASE_URL error, got %v", err)
+	}
+}
+
+func TestLoadConfigAutoMigrateAndOIDCClients(t *testing.T) {
+	env := validEnv()
+	env["AUTO_MIGRATE"] = "true"
+	env["OIDC_CLIENTS"] = "dieza-omr, omr-ios"
+	env["OIDC_CLIENT_DIEZA_OMR_REDIRECT_URIS"] = "https://app.example.com/cb, http://localhost:3000/cb"
+	env["OIDC_CLIENT_DIEZA_OMR_POST_LOGOUT_REDIRECT_URIS"] = "https://app.example.com/"
+	env["OIDC_CLIENT_OMR_IOS_APPLICATION_TYPE"] = "native"
+	env["OIDC_CLIENT_OMR_IOS_REDIRECT_URIS"] = "scoreomr://auth/callback, http://127.0.0.1/cb"
+	cfg, err := loadConfig(envMap(env))
+	if err != nil {
+		t.Fatalf("loadConfig: %v", err)
+	}
+	if !cfg.AutoMigrate {
+		t.Fatal("AutoMigrate = false, want true")
+	}
+	if len(cfg.OIDCClients) != 2 {
+		t.Fatalf("OIDCClients = %d, want 2", len(cfg.OIDCClients))
+	}
+	if cfg.OIDCClients[0].ApplicationType != "web" || len(cfg.OIDCClients[0].RedirectURIs) != 2 {
+		t.Fatalf("client[0] = %+v", cfg.OIDCClients[0])
+	}
+	if cfg.OIDCClients[1].ApplicationType != "native" || cfg.OIDCClients[1].RedirectURIs[0] != "scoreomr://auth/callback" {
+		t.Fatalf("client[1] = %+v", cfg.OIDCClients[1])
+	}
+
+	bad := []struct {
+		name string
+		mut  func(map[string]string)
+		want string
+	}{
+		{
+			name: "invalid AUTO_MIGRATE",
+			mut:  func(e map[string]string) { e["AUTO_MIGRATE"] = "yes" },
+			want: "AUTO_MIGRATE",
+		},
+		{
+			name: "missing redirect uris",
+			mut:  func(e map[string]string) { e["OIDC_CLIENTS"] = "app1" },
+			want: "OIDC_CLIENT_APP1_REDIRECT_URIS",
+		},
+		{
+			name: "duplicate client prefix",
+			mut: func(e map[string]string) {
+				e["OIDC_CLIENTS"] = "my-app,my_app"
+				e["OIDC_CLIENT_MY_APP_REDIRECT_URIS"] = "https://app.example.com/cb"
+			},
+			want: "duplicate client prefix",
+		},
+		{
+			name: "web client custom scheme rejected",
+			mut: func(e map[string]string) {
+				e["OIDC_CLIENTS"] = "web1"
+				e["OIDC_CLIENT_WEB1_REDIRECT_URIS"] = "scoreomr://auth/callback"
+			},
+			want: "http(s)",
+		},
+		{
+			name: "fragment rejected",
+			mut: func(e map[string]string) {
+				e["OIDC_CLIENTS"] = "web1"
+				e["OIDC_CLIENT_WEB1_REDIRECT_URIS"] = "https://app.example.com/cb#frag"
+			},
+			want: "invalid URI",
+		},
+		{
+			name: "invalid application type",
+			mut: func(e map[string]string) {
+				e["OIDC_CLIENTS"] = "web1"
+				e["OIDC_CLIENT_WEB1_APPLICATION_TYPE"] = "spa"
+				e["OIDC_CLIENT_WEB1_REDIRECT_URIS"] = "https://app.example.com/cb"
+			},
+			want: "APPLICATION_TYPE",
+		},
+	}
+	for _, tc := range bad {
+		t.Run(tc.name, func(t *testing.T) {
+			e := validEnv()
+			tc.mut(e)
+			_, err := loadConfig(envMap(e))
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("err = %v, want %q", err, tc.want)
+			}
+		})
+	}
+}
