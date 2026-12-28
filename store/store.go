@@ -421,3 +421,29 @@ type RuntimeCleaner interface {
 type PasswordResetter interface {
 	ResetPassword(ctx context.Context, token, passwordHash string) (userID int64, err error)
 }
+
+// UnverifiedAccountClaimer атомарно в одной транзакции переводит
+// неподтверждённый локальный аккаунт под контроль доверенного внешнего
+// провайдера: заменяет password_hash, сбрасывает TOTP и резервные коды,
+// отзывает сессии, refresh-семьи и email-токены, привязывает
+// (provider, subject) и выставляет email_verified=true.
+// Если аккаунт уже подтверждён (email_verified=true) или удалён/отсутствует,
+// возвращает ErrNotFound без изменения данных пользователя.
+type UnverifiedAccountClaimer interface {
+	ClaimUnverifiedAccount(ctx context.Context, userID int64, passwordHash, provider, subject string) error
+}
+
+// VerifiedEmailSetter задаёт подтверждённый email аккаунту без email
+// (email_normalized IS NULL) при self-service привязке доверенного провайдера.
+// При конфликте уникальности возвращает ErrEmailExists; если email уже задан
+// или пользователь удалён — ErrNotFound.
+type VerifiedEmailSetter interface {
+	SetUserVerifiedEmail(ctx context.Context, userID int64, emailNormalized string) error
+}
+
+// TOTPDisabler атомарно в одной транзакции отключает TOTP пользователя
+// (totp_enabled=false, очищает секрет/счётчики/lockout) и удаляет все его
+// резервные коды.
+type TOTPDisabler interface {
+	DisableTOTP(ctx context.Context, userID int64) error
+}

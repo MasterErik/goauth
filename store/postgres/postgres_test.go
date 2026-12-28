@@ -23,9 +23,9 @@ func TestMappersCompile(t *testing.T) {
 	}
 	ids := []string{
 		stUserBySub, stUserByEmail, stUserById, stCreateUser,
-		stSetEmailVerified, stUpdatePasswordHash, stSoftDeleteUser,
+		stSetEmailVerified, stSetUserVerifiedEmail, stUpdatePasswordHash, stClaimUnverifiedUser, stSoftDeleteUser,
 		stTOTPRegisterFailure, stTOTPClearFailures, stTOTPUpdateTimestep,
-		stTOTPSetSecret, stTOTPEnable, stBackupCodeConsume, stBackupCodeInsert,
+		stTOTPSetSecret, stTOTPEnable, stTOTPDisable, stBackupCodeConsume, stBackupCodeInsert,
 		stBackupCodeDeleteByUser,
 		stEmailTokenInsert, stEmailTokenConsume, stEmailTokenRevokeByUser, stEmailTokenCleanup,
 		stSessionInsert, stSessionByTokenHash, stSessionRotate,

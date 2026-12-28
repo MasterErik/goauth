@@ -1022,17 +1022,18 @@ func TestLoadConfigOAuthPresets(t *testing.T) {
 				"OAUTH_SUBJECT_AS_SUB_PROVIDER_IDS": "telegram",
 			},
 			want: OAuthProviderConfig{
-				ID:           "telegram",
-				Kind:         "telegram",
-				ClientID:     "tg-bot-id",
-				Issuer:       "https://oauth.telegram.org",
-				AuthURL:      "https://oauth.telegram.org/auth",
-				TokenURL:     "https://oauth.telegram.org/token",
-				JWKSURL:      "https://oauth.telegram.org/.well-known/jwks.json",
-				RedirectURL:  "https://auth.example.com/oauth/telegram/callback",
-				Scopes:       []string{"openid", "profile"},
-				OIDC:         true,
-				SubjectAsSub: true,
+				ID:                      "telegram",
+				Kind:                    "telegram",
+				ClientID:                "tg-bot-id",
+				Issuer:                  "https://oauth.telegram.org",
+				AuthURL:                 "https://oauth.telegram.org/auth",
+				TokenURL:                "https://oauth.telegram.org/token",
+				JWKSURL:                 "https://oauth.telegram.org/.well-known/jwks.json",
+				RedirectURL:             "https://auth.example.com/oauth/telegram/callback",
+				Scopes:                  []string{"openid", "profile"},
+				OIDC:                    true,
+				SubjectAsSub:            true,
+				AllowSignupWithoutEmail: true,
 			},
 		},
 		{
@@ -1044,17 +1045,18 @@ func TestLoadConfigOAuthPresets(t *testing.T) {
 				"OAUTH_TG_CLIENT_SECRET": "tg-secret",
 			},
 			want: OAuthProviderConfig{
-				ID:           "tg",
-				Kind:         "telegram",
-				ClientID:     "tg-bot-id",
-				ClientSecret: "tg-secret",
-				Issuer:       "https://oauth.telegram.org",
-				AuthURL:      "https://oauth.telegram.org/auth",
-				TokenURL:     "https://oauth.telegram.org/token",
-				JWKSURL:      "https://oauth.telegram.org/.well-known/jwks.json",
-				RedirectURL:  "https://auth.example.com/oauth/tg/callback",
-				Scopes:       []string{"openid", "profile"},
-				OIDC:         true,
+				ID:                      "tg",
+				Kind:                    "telegram",
+				ClientID:                "tg-bot-id",
+				ClientSecret:            "tg-secret",
+				Issuer:                  "https://oauth.telegram.org",
+				AuthURL:                 "https://oauth.telegram.org/auth",
+				TokenURL:                "https://oauth.telegram.org/token",
+				JWKSURL:                 "https://oauth.telegram.org/.well-known/jwks.json",
+				RedirectURL:             "https://auth.example.com/oauth/tg/callback",
+				Scopes:                  []string{"openid", "profile"},
+				OIDC:                    true,
+				AllowSignupWithoutEmail: true,
 			},
 		},
 	}
@@ -1715,4 +1717,129 @@ func TestLoadConfigDBPoolOverridesAndValidation(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestLoadConfigAuthProvidersAndLoginLayout(t *testing.T) {
+	t.Run("default without env enables email provider and stack layout", func(t *testing.T) {
+		cfg, err := loadConfig(envMap(validEnv()))
+		if err != nil {
+			t.Fatalf("unexpected err: %v", err)
+		}
+		if !reflect.DeepEqual(cfg.AuthProviders, []string{"email"}) {
+			t.Fatalf("AuthProviders = %v, want [email]", cfg.AuthProviders)
+		}
+		if cfg.LoginLayout != "stack" {
+			t.Fatalf("LoginLayout = %q, want stack", cfg.LoginLayout)
+		}
+	})
+
+	t.Run("AUTH_PROVIDERS with email and oauth preserves order", func(t *testing.T) {
+		env := validEnv()
+		env["AUTH_PROVIDERS"] = "google,email,telegram"
+		env["OAUTH_GOOGLE_CLIENT_ID"] = "g-id"
+		env["OAUTH_TELEGRAM_CLIENT_ID"] = "t-id"
+		env["OAUTH_TELEGRAM_ALLOW_SIGNUP_WITHOUT_EMAIL"] = "false"
+		env["LOGIN_LAYOUT"] = "providers-first"
+		cfg, err := loadConfig(envMap(env))
+		if err != nil {
+			t.Fatalf("unexpected err: %v", err)
+		}
+		if !reflect.DeepEqual(cfg.AuthProviders, []string{"google", "email", "telegram"}) {
+			t.Fatalf("AuthProviders = %v", cfg.AuthProviders)
+		}
+		if len(cfg.OAuthProviders) != 2 || cfg.OAuthProviders[0].ID != "google" || cfg.OAuthProviders[1].ID != "telegram" {
+			t.Fatalf("OAuthProviders = %+v", cfg.OAuthProviders)
+		}
+		if cfg.OAuthProviders[1].AllowSignupWithoutEmail {
+			t.Fatal("expected OAUTH_TELEGRAM_ALLOW_SIGNUP_WITHOUT_EMAIL=false override")
+		}
+		if cfg.LoginLayout != "providers-first" {
+			t.Fatalf("LoginLayout = %q", cfg.LoginLayout)
+		}
+	})
+
+	t.Run("legacy OAUTH_PROVIDER_IDS keeps email provider enabled", func(t *testing.T) {
+		env := validEnv()
+		env["OAUTH_PROVIDER_IDS"] = "google,github"
+		env["OAUTH_GOOGLE_CLIENT_ID"] = "g-id"
+		env["OAUTH_GITHUB_CLIENT_ID"] = "gh-id"
+		cfg, err := loadConfig(envMap(env))
+		if err != nil {
+			t.Fatalf("unexpected err: %v", err)
+		}
+		if !reflect.DeepEqual(cfg.AuthProviders, []string{"email", "google", "github"}) {
+			t.Fatalf("AuthProviders = %v, want [email google github]", cfg.AuthProviders)
+		}
+		if len(cfg.OAuthProviders) != 2 || cfg.OAuthProviders[0].ID != "google" || cfg.OAuthProviders[1].ID != "github" {
+			t.Fatalf("OAuthProviders = %+v", cfg.OAuthProviders)
+		}
+	})
+
+	t.Run("AUTH_PROVIDERS without email disables email provider", func(t *testing.T) {
+		env := validEnv()
+		env["AUTH_PROVIDERS"] = "google,telegram"
+		env["OAUTH_GOOGLE_CLIENT_ID"] = "g-id"
+		env["OAUTH_TELEGRAM_CLIENT_ID"] = "t-id"
+		env["LOGIN_LAYOUT"] = "compact"
+		cfg, err := loadConfig(envMap(env))
+		if err != nil {
+			t.Fatalf("unexpected err: %v", err)
+		}
+		if !reflect.DeepEqual(cfg.AuthProviders, []string{"google", "telegram"}) {
+			t.Fatalf("AuthProviders = %v", cfg.AuthProviders)
+		}
+		if !cfg.OAuthProviders[1].AllowSignupWithoutEmail {
+			t.Fatal("telegram default AllowSignupWithoutEmail must be true")
+		}
+	})
+
+	t.Run("fail-fast on conflict, duplicate email, email in trust list, invalid layout", func(t *testing.T) {
+		badCases := []struct {
+			name string
+			mod  func(map[string]string)
+			want string
+		}{
+			{
+				name: "both AUTH_PROVIDERS and OAUTH_PROVIDER_IDS set",
+				mod: func(e map[string]string) {
+					e["AUTH_PROVIDERS"] = "email"
+					e["OAUTH_PROVIDER_IDS"] = "google"
+					e["OAUTH_GOOGLE_CLIENT_ID"] = "g"
+				},
+				want: "cannot both be set",
+			},
+			{
+				name: "duplicate email",
+				mod: func(e map[string]string) {
+					e["AUTH_PROVIDERS"] = "email,Email"
+				},
+				want: "duplicate provider",
+			},
+			{
+				name: "email in OAUTH_TRUST_EMAIL_PROVIDER_IDS",
+				mod: func(e map[string]string) {
+					e["AUTH_PROVIDERS"] = "email"
+					e["OAUTH_TRUST_EMAIL_PROVIDER_IDS"] = "email"
+				},
+				want: "unknown provider id",
+			},
+			{
+				name: "invalid LOGIN_LAYOUT",
+				mod: func(e map[string]string) {
+					e["LOGIN_LAYOUT"] = "grid"
+				},
+				want: "LOGIN_LAYOUT",
+			},
+		}
+		for _, tc := range badCases {
+			t.Run(tc.name, func(t *testing.T) {
+				env := validEnv()
+				tc.mod(env)
+				_, err := loadConfig(envMap(env))
+				if err == nil || !strings.Contains(err.Error(), tc.want) {
+					t.Fatalf("err = %v, want %q", err, tc.want)
+				}
+			})
+		}
+	})
 }

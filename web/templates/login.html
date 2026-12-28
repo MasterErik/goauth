@@ -1,18 +1,23 @@
 {{template "head" .}}
+<div class="login-layout layout-{{.LoginLayout}}">
+{{range $i, $block := .LoginBlocks}}
+{{if gt $i 0}}<div class="sep"><span>или</span></div>{{end}}
+{{if $block.IsEmail}}
 <form method="post" action="/login">
-<input type="hidden" name="request_id" value="{{.RequestID}}">
+<input type="hidden" name="request_id" value="{{$.RequestID}}">
 <label>Email <input type="email" name="email" required maxlength="254" autocomplete="username"></label>
 <label>Пароль <input type="password" name="password" required maxlength="1024" autocomplete="current-password"></label>
 <button type="submit">Войти</button>
 </form>
-{{if .RequestID}}<p class="hint">Вход выполняется по запросу приложения {{.ClientID}} (области: {{.Scopes}}).</p>{{end}}
-{{if .OAuthProviders}}
-<div class="sep"><span>или</span></div>
-<div class="oauth">
-{{range .OAuthProviders}}<a class="btn {{providerClass .}}" href="/oauth/{{pathEscape .}}/begin{{if $.RequestID}}?request_id={{queryEscape $.RequestID}}{{end}}">{{template "provider-icon" .}}<span>Войти через {{providerLabel .}}</span></a>{{end}}
+{{else}}
+<div class="oauth{{if eq $.LoginLayout "compact"}} compact{{end}}">
+{{range $block.OAuthIDs}}<a class="btn {{providerClass .}}" href="/oauth/{{pathEscape .}}/begin{{if $.RequestID}}?request_id={{queryEscape $.RequestID}}{{end}}">{{template "provider-icon" .}}<span>Войти через {{providerLabel .}}</span></a>{{end}}
 </div>
 {{end}}
-<p class="links"><a href="/register">Регистрация</a> · <a href="/password-reset">Забыли пароль?</a> · <a href="/resend-confirmation">Подтвердить email</a></p>
+{{end}}
+</div>
+{{if .RequestID}}<p class="hint">Вход выполняется по запросу приложения {{.ClientID}} (области: {{.Scopes}}).</p>{{end}}
+{{if .EmailEnabled}}<p class="links"><a href="/register">Регистрация</a> · <a href="/password-reset">Забыли пароль?</a> · <a href="/resend-confirmation">Подтвердить email</a></p>{{end}}
 {{template "foot"}}
 {{define "provider-icon"}}
 {{- if eq . "google" -}}

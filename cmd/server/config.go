@@ -53,7 +53,9 @@ type Config struct {
 	IdleTimeout       time.Duration
 	ShutdownTimeout   time.Duration
 
-	OAuthProviders []OAuthProviderConfig // порядок из OAUTH_PROVIDER_IDS
+	AuthProviders  []string // упорядоченный список провайдеров входа (включая встроенный "email")
+	OAuthProviders []OAuthProviderConfig
+	LoginLayout    string // stack (default) | providers-first | compact
 	Mailer         MailerConfig
 }
 
@@ -71,21 +73,22 @@ type MailerConfig struct {
 // OAuthProviderConfig — провайдер внешнего входа из env-переменных с
 // префиксом OAUTH_<ID>_ (например OAUTH_GOOGLE_CLIENT_ID для id google).
 type OAuthProviderConfig struct {
-	ID                   string
-	Kind                 string // google, github, telegram, oidc, oauth2
-	ClientID             string
-	ClientSecret         string // опционально: публичный клиент, PKCE S256
-	Issuer               string // непустой => OIDC
-	AuthURL              string
-	TokenURL             string
-	JWKSURL              string // пусто => discovery или Issuer+"/.well-known/jwks.json"
-	UserInfoURL          string
-	EmailsURL            string
-	RedirectURL          string // всегда вычисляется из BaseURL + /oauth/<id>/callback
-	Scopes               []string
-	OIDC                 bool
-	TrustEmailForLinking bool
-	SubjectAsSub         bool
+	ID                      string
+	Kind                    string // google, github, telegram, oidc, oauth2
+	ClientID                string
+	ClientSecret            string // опционально: публичный клиент, PKCE S256
+	Issuer                  string // непустой => OIDC
+	AuthURL                 string
+	TokenURL                string
+	JWKSURL                 string // пусто => discovery или Issuer+"/.well-known/jwks.json"
+	UserInfoURL             string
+	EmailsURL               string
+	RedirectURL             string // всегда вычисляется из BaseURL + /oauth/<id>/callback
+	Scopes                  []string
+	OIDC                    bool
+	TrustEmailForLinking    bool
+	SubjectAsSub            bool
+	AllowSignupWithoutEmail bool
 }
 
 // Дефолты (prelude): access 15м, refresh 30д, grace 10с, сессия
@@ -238,10 +241,25 @@ func loadConfig(getenv func(string) string) (Config, error) {
 	cfg.IdleTimeout = durationEnv(ec, getenv, "HTTP_IDLE_TIMEOUT", 2*time.Minute)
 	cfg.ShutdownTimeout = durationEnv(ec, getenv, "HTTP_SHUTDOWN_TIMEOUT", 10*time.Second)
 
-	cfg.OAuthProviders = oauthProvidersEnv(ec, getenv, cfg.BaseURL)
+	cfg.AuthProviders, cfg.OAuthProviders = authProvidersEnv(ec, getenv, cfg.BaseURL)
+	cfg.LoginLayout = loginLayoutEnv(ec, getenv)
 	cfg.Mailer = mailerEnv(ec, getenv)
 
 	return cfg, ec.orNil()
+}
+
+func loginLayoutEnv(ec *errConfig, getenv func(string) string) string {
+	layout := strings.ToLower(strings.TrimSpace(getenv("LOGIN_LAYOUT")))
+	if layout == "" {
+		return "stack"
+	}
+	switch layout {
+	case "stack", "providers-first", "compact":
+		return layout
+	default:
+		ec.addf("LOGIN_LAYOUT: must be one of stack, providers-first, compact (got %q)", layout)
+		return "stack"
+	}
 }
 
 // mailerEnv читает MAILER (log по умолчанию, или smtp) и fail-fast проверяет
@@ -330,39 +348,70 @@ func providerIDPrefix(id string) string {
 	}, id)
 }
 
-// oauthProvidersEnv читает OAUTH_PROVIDER_IDS, prefixed-переменные
-// OAUTH_<PREFIX>_<SUFFIX> и политики уровня goauth (OAUTH_TRUST_EMAIL_PROVIDER_IDS,
-// OAUTH_SUBJECT_AS_SUB_PROVIDER_IDS); все ошибки собираются в errConfig.
-func oauthProvidersEnv(ec *errConfig, getenv func(string) string, baseURL string) []OAuthProviderConfig {
-	raw := strings.TrimSpace(getenv("OAUTH_PROVIDER_IDS"))
+// authProvidersEnv читает AUTH_PROVIDERS (или обратный алиас OAUTH_PROVIDER_IDS):
+// встроенный id "email" включает парольный вход/регистрацию/сброс/смену пароля;
+// остальные id читаются как внешние OAuth2/OIDC-провайдеры (OAUTH_<PREFIX>_*).
+// Если обе переменные пусты, по умолчанию включается только "email".
+func authProvidersEnv(ec *errConfig, getenv func(string) string, baseURL string) ([]string, []OAuthProviderConfig) {
+	rawAuth := strings.TrimSpace(getenv("AUTH_PROVIDERS"))
+	rawOAuth := strings.TrimSpace(getenv("OAUTH_PROVIDER_IDS"))
+	envName := "AUTH_PROVIDERS"
+	raw := rawAuth
+	if rawAuth != "" && rawOAuth != "" {
+		ec.addf("AUTH_PROVIDERS and OAUTH_PROVIDER_IDS cannot both be set; use AUTH_PROVIDERS")
+	} else if rawAuth == "" && rawOAuth != "" {
+		envName = "OAUTH_PROVIDER_IDS"
+		raw = rawOAuth
+	}
+
 	var seenPrefix map[string]bool
-	knownIDs := map[string]bool{}
+	knownOAuthIDs := map[string]bool{}
+	var authProviders []string
 	var providers []OAuthProviderConfig
-	if raw != "" {
+	emailSeen := false
+
+	if raw == "" {
+		authProviders = []string{"email"}
+	} else {
 		for _, id := range strings.Split(raw, ",") {
 			id = strings.TrimSpace(id)
 			if id == "" {
-				ec.addf("OAUTH_PROVIDER_IDS: empty provider id in list")
+				ec.addf("%s: empty provider id in list", envName)
+				continue
+			}
+			if strings.EqualFold(id, "email") {
+				if emailSeen {
+					ec.addf("%s: duplicate provider %q", envName, "email")
+					continue
+				}
+				emailSeen = true
+				authProviders = append(authProviders, "email")
 				continue
 			}
 			// Коллизия по env-префиксу: разные id с одинаковым префиксом
 			// (Google+google) читали бы одни и те же переменные.
 			prefix := providerIDPrefix(id)
 			if seenPrefix[prefix] {
-				ec.addf("OAUTH_PROVIDER_IDS: duplicate provider prefix %q", prefix)
+				ec.addf("%s: duplicate provider prefix %q", envName, prefix)
 				continue
 			}
 			if seenPrefix == nil {
 				seenPrefix = map[string]bool{}
 			}
 			seenPrefix[prefix] = true
-			knownIDs[id] = true
+			knownOAuthIDs[id] = true
+			authProviders = append(authProviders, id)
 			providers = append(providers, oauthProviderEnv(ec, getenv, baseURL, id))
+		}
+		// Обратная совместимость: legacy OAUTH_PROVIDER_IDS задавал только
+		// внешние провайдеры и оставлял парольный вход ("email") включённым.
+		if envName == "OAUTH_PROVIDER_IDS" && !emailSeen {
+			authProviders = append([]string{"email"}, authProviders...)
 		}
 	}
 
-	trustEmailIDs := parseProviderIDPolicy(ec, getenv, "OAUTH_TRUST_EMAIL_PROVIDER_IDS", knownIDs)
-	subjectAsSubIDs := parseProviderIDPolicy(ec, getenv, "OAUTH_SUBJECT_AS_SUB_PROVIDER_IDS", knownIDs)
+	trustEmailIDs := parseProviderIDPolicy(ec, getenv, "OAUTH_TRUST_EMAIL_PROVIDER_IDS", knownOAuthIDs)
+	subjectAsSubIDs := parseProviderIDPolicy(ec, getenv, "OAUTH_SUBJECT_AS_SUB_PROVIDER_IDS", knownOAuthIDs)
 	for i := range providers {
 		if trustEmailIDs[providers[i].ID] {
 			if strings.EqualFold(providers[i].ID, "telegram") || providers[i].Kind == "telegram" {
@@ -373,11 +422,11 @@ func oauthProvidersEnv(ec *errConfig, getenv func(string) string, baseURL string
 		}
 		providers[i].SubjectAsSub = subjectAsSubIDs[providers[i].ID]
 	}
-	return providers
+	return authProviders, providers
 }
 
 // parseProviderIDPolicy читает список id провайдеров политики goauth и
-// проверяет fail-fast, что каждый id присутствует в OAUTH_PROVIDER_IDS.
+// проверяет fail-fast, что каждый id присутствует в AUTH_PROVIDERS.
 func parseProviderIDPolicy(ec *errConfig, getenv func(string) string, name string, knownIDs map[string]bool) map[string]bool {
 	raw := strings.TrimSpace(getenv(name))
 	if raw == "" {
@@ -395,7 +444,7 @@ func parseProviderIDPolicy(ec *errConfig, getenv func(string) string, name strin
 			continue
 		}
 		if !knownIDs[id] {
-			ec.addf("%s: unknown provider id %q (not in OAUTH_PROVIDER_IDS)", name, id)
+			ec.addf("%s: unknown provider id %q (not in AUTH_PROVIDERS)", name, id)
 			continue
 		}
 		set[id] = true
@@ -533,6 +582,7 @@ func oauthProviderEnv(ec *errConfig, getenv func(string) string, baseURL, id str
 		p.Scopes = defaultScopes
 	}
 	p.OIDC = boolEnv(ec, getenv, prefix+"OIDC", defaultOIDC)
+	p.AllowSignupWithoutEmail = boolEnv(ec, getenv, prefix+"ALLOW_SIGNUP_WITHOUT_EMAIL", p.Kind == "telegram")
 
 	if p.ClientID == "" {
 		ec.addf("%sCLIENT_ID is required", prefix)

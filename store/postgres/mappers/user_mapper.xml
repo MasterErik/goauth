@@ -48,10 +48,32 @@
         WHERE id = #{ID} AND deleted_at IS NULL
     </update>
 
+    <update id="setUserVerifiedEmail">
+        UPDATE auth.users
+        SET email_normalized = #{Email}, email_verified = TRUE, updated_at = now()
+        WHERE id = #{ID} AND deleted_at IS NULL AND email_normalized IS NULL
+    </update>
+
     <update id="updatePasswordHash">
         UPDATE auth.users
         SET password_hash = #{PasswordHash}, updated_at = now()
         WHERE id = #{ID} AND deleted_at IS NULL
+    </update>
+
+    <!-- Атомарный захват неподтверждённого аккаунта: обновляет password_hash,
+         сбрасывает TOTP и выставляет email_verified = TRUE только пока
+         email_verified = FALSE (защита от TOCTOU-гонки с подтверждением email). -->
+    <update id="claimUnverifiedUser">
+        UPDATE auth.users
+        SET password_hash = #{PasswordHash},
+            totp_enabled = FALSE,
+            totp_secret_enc = NULL,
+            totp_last_timestep = 0,
+            totp_failed_attempts = 0,
+            totp_locked_until = NULL,
+            email_verified = TRUE,
+            updated_at = now()
+        WHERE id = #{ID} AND deleted_at IS NULL AND email_verified = FALSE
     </update>
 
     <!-- Soft delete пользователя; сессии/семьи/токены гасит вызывающий код
@@ -112,6 +134,17 @@
         UPDATE auth.users
         SET totp_enabled = TRUE, updated_at = now()
         WHERE id = #{UserID}
+    </update>
+
+    <update id="totpDisable">
+        UPDATE auth.users
+        SET totp_enabled = FALSE,
+            totp_secret_enc = NULL,
+            totp_last_timestep = 0,
+            totp_failed_attempts = 0,
+            totp_locked_until = NULL,
+            updated_at = now()
+        WHERE id = #{UserID} AND deleted_at IS NULL
     </update>
 
     <!-- Резервный код: одноразовое погашение только у неиспользованной строки. -->

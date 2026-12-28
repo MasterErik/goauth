@@ -26,6 +26,11 @@ type linkedIdentityView struct {
 	Label    string
 }
 
+type loginBlock struct {
+	IsEmail  bool
+	OAuthIDs []string
+}
+
 type pageData struct {
 	Title      string
 	Flash      string
@@ -36,6 +41,9 @@ type pageData struct {
 	ClientID       string
 	Scopes         string
 	OAuthProviders []string
+	LoginBlocks    []loginBlock
+	LoginLayout    string
+	EmailEnabled   bool
 
 	// 2FA
 	Challenge string
@@ -49,7 +57,9 @@ type pageData struct {
 
 	// profile
 	Email            string
+	HasEmail         bool
 	EmailVerified    bool
+	CanLinkOAuth     bool
 	TotpEnabled      bool
 	LinkedIdentities []linkedIdentityView
 	LinkedMap        map[string]bool
@@ -102,6 +112,56 @@ func parseTemplates() (*templates, error) {
 // render пишет страницу шаблоном name.
 func (t *templates) render(w io.Writer, name string, data pageData) error {
 	return t.tpl.ExecuteTemplate(w, name, data)
+}
+
+func (s *Server) newLoginPageData() pageData {
+	return pageData{
+		Title:          "Вход",
+		OAuthProviders: s.cfg.oauthProviders,
+		LoginBlocks:    buildLoginBlocks(s.cfg.authProviders, s.cfg.loginLayout),
+		LoginLayout:    s.cfg.loginLayout,
+		EmailEnabled:   s.cfg.emailEnabled,
+	}
+}
+
+func buildLoginBlocks(authProviders []string, layout string) []loginBlock {
+	if layout == LayoutProvidersFirst {
+		var oauth []string
+		hasEmail := false
+		for _, id := range authProviders {
+			if id == ProviderEmail {
+				hasEmail = true
+			} else {
+				oauth = append(oauth, id)
+			}
+		}
+		var blocks []loginBlock
+		if len(oauth) > 0 {
+			blocks = append(blocks, loginBlock{OAuthIDs: oauth})
+		}
+		if hasEmail {
+			blocks = append(blocks, loginBlock{IsEmail: true})
+		}
+		return blocks
+	}
+	var blocks []loginBlock
+	var curOAuth []string
+	flushOAuth := func() {
+		if len(curOAuth) > 0 {
+			blocks = append(blocks, loginBlock{OAuthIDs: curOAuth})
+			curOAuth = nil
+		}
+	}
+	for _, id := range authProviders {
+		if id == ProviderEmail {
+			flushOAuth()
+			blocks = append(blocks, loginBlock{IsEmail: true})
+		} else {
+			curOAuth = append(curOAuth, id)
+		}
+	}
+	flushOAuth()
+	return blocks
 }
 
 func (s *Server) renderPage(w http.ResponseWriter, status int, name string, data pageData) {

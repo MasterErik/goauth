@@ -2932,6 +2932,117 @@ func TestAuthorizeRateLimitPerIP(t *testing.T) {
 	})
 }
 
+func newAuthProvidersEnv(t *testing.T, up *fakeUpstream, nowFn func() time.Time, webOpt func(*Config)) *webEnv {
+	t.Helper()
+	return newWebEnvWebOpt(t, func(cfg *broker.Config) {
+		if nowFn != nil {
+			cfg.Now = nowFn
+		}
+		cfg.Providers = map[string]broker.OAuthProvider{
+			"google": {
+				ClientID: "upstream-client", ClientSecret: "upstream-secret",
+				RedirectURL: "https://auth.example.com/oauth/google/callback",
+				AuthURL:     up.srv.URL + "/authorize", TokenURL: up.srv.URL + "/token",
+				Issuer: up.srv.URL, JWKSURL: up.srv.URL + "/jwks",
+				Scopes: []string{"openid", "profile", "email"}, OIDC: true, TrustEmailForLinking: true,
+			},
+			"github": {
+				ClientID: "upstream-client", ClientSecret: "upstream-secret",
+				RedirectURL: "https://auth.example.com/oauth/github/callback",
+				AuthURL:     up.srv.URL + "/authorize", TokenURL: up.srv.URL + "/token",
+				UserInfoURL: up.srv.URL + "/userinfo",
+				Scopes:      []string{"read:user", "user:email"}, TrustEmailForLinking: true,
+			},
+			"telegram": {
+				ClientID: "upstream-client", ClientSecret: "upstream-secret",
+				RedirectURL: "https://auth.example.com/oauth/telegram/callback",
+				AuthURL:     up.srv.URL + "/authorize", TokenURL: up.srv.URL + "/token",
+				Issuer: up.srv.URL, JWKSURL: up.srv.URL + "/jwks",
+				Scopes: []string{"openid", "profile"}, OIDC: true, AllowSignupWithoutEmail: true,
+			},
+		}
+	}, func(cfg *Config) {
+		if nowFn != nil {
+			cfg.Now = nowFn
+		}
+		if webOpt != nil {
+			webOpt(cfg)
+		}
+	})
+}
+
+func TestAuthProvidersWithoutEmailDisablesPasswordRoutes(t *testing.T) {
+	up := newFakeUpstream(t)
+	env := newAuthProvidersEnv(t, up, nil, func(c *Config) {
+		c.AuthProviders = []string{"google", "github"}
+		c.OAuthProviders = nil
+	})
+
+	// Страница входа: форма пароля и ссылки register/reset скрыты, no-store задан.
+	rLogin := env.get(t, "/login")
+	body := bodyOf(t, rLogin)
+	mustStatus(t, rLogin, http.StatusOK, "GET /login")
+	if cc := rLogin.Header.Get("Cache-Control"); !strings.Contains(cc, "no-store") {
+		t.Fatalf("GET /login Cache-Control = %q, want no-store", cc)
+	}
+	if strings.Contains(body, `name="password"`) || strings.Contains(body, "/register") || strings.Contains(body, "/password-reset") {
+		t.Fatalf("password form/links must be hidden when email provider is absent")
+	}
+	if !strings.Contains(body, "/oauth/google/begin") || !strings.Contains(body, "/oauth/github/begin") {
+		t.Fatalf("OAuth buttons missing: %s", body)
+	}
+
+	// Все парольные маршруты, включая POST /login, отдают 404.
+	for _, path := range []string{"/register", "/confirm-email?token=x", "/password-reset", "/password-reset/confirm?token=x"} {
+		resp := env.get(t, path)
+		_ = bodyOf(t, resp)
+		mustStatus(t, resp, http.StatusNotFound, "GET "+path)
+	}
+	for _, path := range []string{"/login", "/register", "/password-reset", "/password-reset/confirm"} {
+		resp := env.postForm(t, path, url.Values{"email": {wEmail}, "password": {wPassword}})
+		_ = bodyOf(t, resp)
+		mustStatus(t, resp, http.StatusNotFound, "POST "+path)
+	}
+}
+
+func TestLoginSingleProviderAutoRedirectOnlyWhenEmailDisabled(t *testing.T) {
+	t.Run("email absent + single oauth provider redirects", func(t *testing.T) {
+		up := newFakeUpstream(t)
+		env := newAuthProvidersEnv(t, up, nil, func(c *Config) {
+			c.AuthProviders = []string{"google"}
+			c.OAuthProviders = nil
+		})
+		rid, resp := authorizeStartRequest(t, env, nil)
+		_ = bodyOf(t, resp)
+		rLogin := env.get(t, "/login?request_id="+url.QueryEscape(rid))
+		_ = bodyOf(t, rLogin)
+		mustStatus(t, rLogin, http.StatusSeeOther, "single provider auto redirect")
+		if got, want := rLogin.Header.Get("Location"), "/oauth/google/begin?request_id="+url.QueryEscape(rid); got != want {
+			t.Fatalf("Location = %q, want %q", got, want)
+		}
+		// Прямой /login без request_id рисует страницу.
+		rDirect := env.get(t, "/login")
+		_ = bodyOf(t, rDirect)
+		mustStatus(t, rDirect, http.StatusOK, "direct /login")
+	})
+
+	t.Run("email enabled + single oauth provider renders choice page", func(t *testing.T) {
+		up := newFakeUpstream(t)
+		env := newAuthProvidersEnv(t, up, nil, func(c *Config) {
+			c.AuthProviders = []string{"email", "google"}
+			c.OAuthProviders = nil
+		})
+		rid, resp := authorizeStartRequest(t, env, nil)
+		_ = bodyOf(t, resp)
+		rLogin := env.get(t, "/login?request_id="+url.QueryEscape(rid))
+		body := bodyOf(t, rLogin)
+		mustStatus(t, rLogin, http.StatusOK, "login page with email+google")
+		if !strings.Contains(body, `name="password"`) || !strings.Contains(body, "/oauth/google/begin") {
+			t.Fatalf("expected both password form and google button")
+		}
+	})
+}
+
 func TestRegisterAntiEnumerationAndResendConfirmation(t *testing.T) {
 	t.Run("duplicate register returns identical 200 OK without sending second mail", func(t *testing.T) {
 		env := newWebEnv(t)
@@ -3260,5 +3371,213 @@ func TestTrustedProxiesPreparsedCIDRInRateLimit(t *testing.T) {
 	// Другой XFF-клиент через тот же прокси получает собственный бакет.
 	if st := sendFrom("10.20.30.40:5558", "198.51.100.2", "u4@example.com"); st == http.StatusTooManyRequests {
 		t.Fatalf("distinct XFF client unexpectedly throttled")
+	}
+}
+
+func TestLoginLayoutsAndProviderOrder(t *testing.T) {
+	up := newFakeUpstream(t)
+
+	// stack: строго сохраняет порядок AuthProviders (google -> email -> github).
+	envStack := newAuthProvidersEnv(t, up, nil, func(c *Config) {
+		c.AuthProviders = []string{"google", "email", "github"}
+		c.OAuthProviders = nil
+		c.LoginLayout = LayoutStack
+	})
+	bodyStack := bodyOf(t, envStack.get(t, "/login"))
+	iGoogle := strings.Index(bodyStack, "/oauth/google/begin")
+	iEmail := strings.Index(bodyStack, `action="/login"`)
+	iGithub := strings.Index(bodyStack, "/oauth/github/begin")
+	if !(iGoogle > 0 && iEmail > iGoogle && iGithub > iEmail) {
+		t.Fatalf("stack order wrong: google=%d email=%d github=%d", iGoogle, iEmail, iGithub)
+	}
+
+	// providers-first: внешние провайдеры выше формы email.
+	envPF := newAuthProvidersEnv(t, up, nil, func(c *Config) {
+		c.AuthProviders = []string{"email", "google", "github"}
+		c.OAuthProviders = nil
+		c.LoginLayout = LayoutProvidersFirst
+	})
+	bodyPF := bodyOf(t, envPF.get(t, "/login"))
+	if strings.Index(bodyPF, "/oauth/google/begin") > strings.Index(bodyPF, `action="/login"`) {
+		t.Fatalf("providers-first must render OAuth before email form")
+	}
+
+	// compact: класс oauth compact.
+	envCompact := newAuthProvidersEnv(t, up, nil, func(c *Config) {
+		c.AuthProviders = []string{"google", "github"}
+		c.OAuthProviders = nil
+		c.LoginLayout = LayoutCompact
+	})
+	bodyCompact := bodyOf(t, envCompact.get(t, "/login"))
+	if !strings.Contains(bodyCompact, `class="oauth compact"`) {
+		t.Fatalf("compact layout missing compact class: %s", bodyCompact)
+	}
+
+	// Невалидный layout: fail-fast в New.
+	cfgBad := envCompact.server.cfg.cfg
+	cfgBad.LoginLayout = "bogus"
+	if _, err := New(cfgBad); !errors.Is(err, ErrInvalidConfig) {
+		t.Fatalf("invalid layout err = %v, want ErrInvalidConfig", err)
+	}
+}
+
+func TestProfileEmailLessUserAndTOTPManagement(t *testing.T) {
+	up := newFakeUpstream(t)
+	curTime := time.Now().UTC()
+	var timeMu sync.Mutex
+	nowFn := func() time.Time {
+		timeMu.Lock()
+		defer timeMu.Unlock()
+		return curTime
+	}
+	advance := func(d time.Duration) {
+		timeMu.Lock()
+		curTime = curTime.Add(d)
+		timeMu.Unlock()
+	}
+
+	env := newAuthProvidersEnv(t, up, nowFn, func(c *Config) {
+		c.AuthProviders = []string{"email", "google", "telegram"}
+		c.OAuthProviders = nil
+	})
+	// Создаём email-less пользователя напрямую (как после входа через Telegram) и логиним его сессией.
+	u, err := env.fake.CreateUser(context.Background(), store.NewUser{PasswordHash: "x"})
+	if err != nil {
+		t.Fatalf("create email-less user: %v", err)
+	}
+	res, err := env.broker.FinalizeLogin(context.Background(), broker.AuthenticatedUser{
+		UserID: u.ID, Sub: u.Sub,
+	})
+	if err != nil {
+		t.Fatalf("finalize login: %v", err)
+	}
+	uParsed, _ := url.Parse(env.srv.URL)
+	env.client.Jar.SetCookies(uParsed, []*http.Cookie{{Name: SessionCookieName, Value: res.SessionToken, Path: "/"}})
+
+	rProf := env.get(t, "/profile")
+	body := bodyOf(t, rProf)
+	mustStatus(t, rProf, http.StatusOK, "GET /profile email-less")
+	if !strings.Contains(body, "Без email") {
+		t.Fatalf("email-less profile must show 'Без email': %s", body)
+	}
+	if !strings.Contains(body, "/profile/oauth/google/link") {
+		t.Fatalf("email-less profile must allow linking google: %s", body)
+	}
+	if strings.Contains(body, "/profile/change-password") {
+		t.Fatalf("email-less profile must not show change-password form")
+	}
+
+	// Включаем 2FA, перевыпускаем backup-коды по TOTP и отключаем 2FA.
+	enroll, err := env.broker.BeginTOTPEnrollment(context.Background(), u.Sub)
+	if err != nil {
+		t.Fatalf("BeginTOTPEnrollment: %v", err)
+	}
+	code0, _ := totp.CodeAt(enroll.Secret, totp.Timestep(nowFn()))
+	oldCodes, err := env.broker.ConfirmTOTPEnrollment(context.Background(), u.Sub, code0)
+	if err != nil || len(oldCodes) == 0 {
+		t.Fatalf("ConfirmTOTPEnrollment: err=%v", err)
+	}
+
+	rProf2 := env.get(t, "/profile")
+	body2 := bodyOf(t, rProf2)
+	if !strings.Contains(body2, "/profile/totp/backup-codes/regenerate") || !strings.Contains(body2, "/profile/totp/disable") {
+		t.Fatalf("profile with TOTP must render regenerate and disable forms")
+	}
+
+	advance(60 * time.Second)
+	// Backup-код не подходит для перевыпуска.
+	rRegenBad := env.postForm(t, "/profile/totp/backup-codes/regenerate", url.Values{"code": {oldCodes[0]}})
+	_ = bodyOf(t, rRegenBad)
+	mustStatus(t, rRegenBad, http.StatusBadRequest, "regenerate rejects backup code")
+
+	// Валидный TOTP-код перевыпускает коды (с no-store).
+	code1, _ := totp.CodeAt(enroll.Secret, totp.Timestep(nowFn()))
+	rRegenOK := env.postForm(t, "/profile/totp/backup-codes/regenerate", url.Values{"code": {code1}})
+	regenBody := bodyOf(t, rRegenOK)
+	mustStatus(t, rRegenOK, http.StatusOK, "regenerate backup codes")
+	if !strings.Contains(rRegenOK.Header.Get("Cache-Control"), "no-store") {
+		t.Fatalf("regenerate must set Cache-Control: no-store")
+	}
+	if !strings.Contains(regenBody, "Новые резервные коды") {
+		t.Fatalf("unexpected regenerate page: %s", regenBody)
+	}
+
+	// Отключение 2FA по следующему TOTP-коду.
+	advance(60 * time.Second)
+	code2, _ := totp.CodeAt(enroll.Secret, totp.Timestep(nowFn()))
+	rDisable := env.postForm(t, "/profile/totp/disable", url.Values{"code": {code2}})
+	_ = bodyOf(t, rDisable)
+	mustStatus(t, rDisable, http.StatusSeeOther, "disable totp")
+	if got := rDisable.Header.Get("Location"); got != "/profile?totp=disabled" {
+		t.Fatalf("disable redirect = %q, want /profile?totp=disabled", got)
+	}
+	after, _ := env.fake.UserBySub(context.Background(), u.Sub)
+	if after.TotpEnabled {
+		t.Fatal("TOTP must be disabled")
+	}
+}
+
+func TestOAuthCallbackLogsLinkingDeniedFlags(t *testing.T) {
+	up := newFakeUpstream(t)
+	up.email = wEmail
+	up.emailVerified = false
+	env := newAuthProvidersEnv(t, up, nil, func(c *Config) {
+		c.AuthProviders = []string{"email", "google"}
+		c.OAuthProviders = nil
+	})
+	env.registerAndConfirm(t)
+
+	var logBuf bytes.Buffer
+	prev := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&logBuf, nil)))
+	defer slog.SetDefault(prev)
+
+	rBegin := env.get(t, "/oauth/google/begin")
+	_ = bodyOf(t, rBegin)
+	mustStatus(t, rBegin, http.StatusSeeOther, "oauth begin")
+	authU, _ := url.Parse(rBegin.Header.Get("Location"))
+	up.mu.Lock()
+	up.nonce = authU.Query().Get("nonce")
+	up.mu.Unlock()
+	state := authU.Query().Get("state")
+
+	rCB := env.get(t, "/oauth/google/callback?code=good-code&state="+url.QueryEscape(state))
+	_ = bodyOf(t, rCB)
+	mustStatus(t, rCB, http.StatusForbidden, "linking denied callback")
+	logged := logBuf.String()
+	for _, want := range []string{"reason=linking_denied", "local_verified=true", "provider_verified=false", "trusted=true"} {
+		if !strings.Contains(logged, want) {
+			t.Fatalf("slog missing %q in %q", want, logged)
+		}
+	}
+	if strings.Contains(logged, wEmail) {
+		t.Fatalf("slog must not leak PII email: %q", logged)
+	}
+}
+
+func TestLogin2FAExpiredCookieRendersLoginBlocksWithNoStore(t *testing.T) {
+	up := newFakeUpstream(t)
+	env := newAuthProvidersEnv(t, up, nil, func(c *Config) {
+		c.AuthProviders = []string{"Email", "email", "google"}
+		c.OAuthProviders = nil
+	})
+	// Проверяем нормализацию регистра "Email" и дедупликацию в normalizeConfig.
+	if !env.server.cfg.emailEnabled {
+		t.Fatal("expected emailEnabled=true for mixed-case Email in AuthProviders")
+	}
+	if len(env.server.cfg.oauthProviders) != 1 || env.server.cfg.oauthProviders[0] != "google" {
+		t.Fatalf("oauthProviders = %v, want [google]", env.server.cfg.oauthProviders)
+	}
+
+	// POST /login/2fa без cookie challenge должен отрендерить полноценную login.html
+	// (форма входа + кнопки OAuth) и выставить Cache-Control: no-store.
+	resp := env.postForm(t, "/login/2fa", url.Values{"code": {"123456"}})
+	body := bodyOf(t, resp)
+	mustStatus(t, resp, http.StatusBadRequest, "login2fa expired cookie")
+	if cc := resp.Header.Get("Cache-Control"); !strings.Contains(cc, "no-store") {
+		t.Fatalf("login2fa expired Cache-Control = %q, want no-store", cc)
+	}
+	if !strings.Contains(body, `action="/login"`) || !strings.Contains(body, "/oauth/google/begin") {
+		t.Fatalf("login2fa expired page missing login blocks: %s", body)
 	}
 }

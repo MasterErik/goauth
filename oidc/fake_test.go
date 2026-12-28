@@ -90,16 +90,20 @@ func (f *fakeStore) CreateUser(_ context.Context, u store.NewUser) (store.User, 
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	for _, ex := range f.users {
-		if ex.DeletedAt == nil && ex.EmailNormalized != nil && *ex.EmailNormalized == u.EmailNormalized {
+		if u.EmailNormalized != "" && ex.DeletedAt == nil && ex.EmailNormalized != nil && *ex.EmailNormalized == u.EmailNormalized {
 			return store.User{}, store.ErrEmailExists
 		}
 	}
 	f.nextID++
-	email := u.EmailNormalized
+	var emailPtr *string
+	if u.EmailNormalized != "" {
+		email := u.EmailNormalized
+		emailPtr = &email
+	}
 	phc := u.PasswordHash
 	user := store.User{
 		ID: f.nextID, Sub: fmt.Sprintf("sub-%d-%s", f.nextID, fakeRandToken("")),
-		EmailNormalized: &email, PasswordHash: &phc,
+		EmailNormalized: emailPtr, PasswordHash: &phc,
 		CreatedAt: time.Now(), UpdatedAt: time.Now(),
 	}
 	f.users[user.ID] = user

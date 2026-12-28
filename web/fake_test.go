@@ -120,12 +120,16 @@ func (f *fakeStore) CreateUser(_ context.Context, u store.NewUser) (store.User, 
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	for _, ex := range f.users {
-		if ex.DeletedAt == nil && ex.EmailNormalized != nil && *ex.EmailNormalized == u.EmailNormalized {
+		if u.EmailNormalized != "" && ex.DeletedAt == nil && ex.EmailNormalized != nil && *ex.EmailNormalized == u.EmailNormalized {
 			return store.User{}, store.ErrEmailExists
 		}
 	}
 	f.nextID++
-	email := u.EmailNormalized
+	var emailPtr *string
+	if u.EmailNormalized != "" {
+		email := u.EmailNormalized
+		emailPtr = &email
+	}
 	var phc *string
 	if u.PasswordHash != "" {
 		h := u.PasswordHash
@@ -133,7 +137,7 @@ func (f *fakeStore) CreateUser(_ context.Context, u store.NewUser) (store.User, 
 	}
 	user := store.User{
 		ID: f.nextID, Sub: fmt.Sprintf("sub-%d-%s", f.nextID, fakeRandToken("")),
-		EmailNormalized: &email, PasswordHash: phc,
+		EmailNormalized: emailPtr, PasswordHash: phc,
 		CreatedAt: time.Now(), UpdatedAt: time.Now(),
 	}
 	f.users[user.ID] = user
@@ -612,6 +616,44 @@ func (f *fakeStore) EnableTOTP(_ context.Context, userID int64) error {
 		return store.ErrNotFound
 	}
 	u.TotpEnabled = true
+	f.users[userID] = u
+	return nil
+}
+
+func (f *fakeStore) DisableTOTP(_ context.Context, userID int64) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	u, ok := f.users[userID]
+	if !ok || u.DeletedAt != nil {
+		return store.ErrNotFound
+	}
+	u.TotpEnabled = false
+	u.TotpSecretEnc = nil
+	u.TotpLastTimestep = 0
+	u.TotpFailedAttempts = 0
+	u.TotpLockedUntil = nil
+	f.users[userID] = u
+	delete(f.backup, userID)
+	delete(f.totpFail, userID)
+	delete(f.totpLock, userID)
+	return nil
+}
+
+func (f *fakeStore) SetUserVerifiedEmail(_ context.Context, userID int64, emailNormalized string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	u, ok := f.users[userID]
+	if !ok || u.DeletedAt != nil || (u.EmailNormalized != nil && *u.EmailNormalized != "") {
+		return store.ErrNotFound
+	}
+	for _, other := range f.users {
+		if other.ID != userID && other.DeletedAt == nil && other.EmailNormalized != nil && *other.EmailNormalized == emailNormalized {
+			return store.ErrEmailExists
+		}
+	}
+	e := emailNormalized
+	u.EmailNormalized = &e
+	u.EmailVerified = true
 	f.users[userID] = u
 	return nil
 }

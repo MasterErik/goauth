@@ -221,3 +221,77 @@ func (s *AuthService) ConfirmTOTPEnrollment(ctx context.Context, sub, code strin
 	}
 	return plain, nil
 }
+
+func (s *AuthService) totpDisabler() (store.TOTPDisabler, bool) {
+	if d, ok := s.cfg.Totp.(store.TOTPDisabler); ok {
+		return d, true
+	}
+	if d, ok := s.cfg.Users.(store.TOTPDisabler); ok {
+		return d, true
+	}
+	return nil, false
+}
+
+// DisableTOTP отключает TOTP пользователя после подтверждения текущим
+// TOTP-кодом или резервным кодом, удаляет резервные коды и чистит pending-2FA.
+func (s *AuthService) DisableTOTP(ctx context.Context, sub, code string) error {
+	if strings.TrimSpace(sub) == "" {
+		return ErrInvalidCredentials
+	}
+	u, err := s.cfg.Users.UserBySub(ctx, sub)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			return ErrInvalidCredentials
+		}
+		return fmt.Errorf("broker: disable totp: %w", err)
+	}
+	if !u.TotpEnabled {
+		return ErrTOTPNotEnabled
+	}
+	disabler, ok := s.totpDisabler()
+	if !ok {
+		return fmt.Errorf("broker: disable totp: store does not support TOTP disable")
+	}
+	if _, err := s.verifySecondFactor(ctx, sub, code); err != nil {
+		return err
+	}
+	if err := disabler.DisableTOTP(ctx, u.ID); err != nil {
+		return fmt.Errorf("broker: disable totp: %w", err)
+	}
+	s.purgeUserPending(u.ID)
+	return nil
+}
+
+// RegenerateBackupCodes перевыпускает набор резервных кодов 2FA после
+// подтверждения текущим TOTP-кодом (резервные коды для перевыпуска не
+// принимаются, чтобы одним старым кодом нельзя было выпустить новый набор).
+func (s *AuthService) RegenerateBackupCodes(ctx context.Context, sub, totpCode string) ([]string, error) {
+	if strings.TrimSpace(sub) == "" {
+		return nil, ErrInvalidCredentials
+	}
+	u, err := s.cfg.Users.UserBySub(ctx, sub)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			return nil, ErrInvalidCredentials
+		}
+		return nil, fmt.Errorf("broker: regenerate backup codes: %w", err)
+	}
+	if !u.TotpEnabled {
+		return nil, ErrTOTPNotEnabled
+	}
+	secret, err := s.decryptTOTPSecret(u)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %w", ErrTOTPInvalid, err)
+	}
+	if err := s.totpSvc.VerifyCodeAt(ctx, u, secret, totpCode, s.now()); err != nil {
+		return nil, fmt.Errorf("%w: %w", ErrTOTPInvalid, err)
+	}
+	plain, hashes, err := totp.GenerateBackupCodes(totp.DefaultBackupCodeCount)
+	if err != nil {
+		return nil, fmt.Errorf("broker: regenerate backup codes: %w", err)
+	}
+	if err := s.cfg.Totp.SetBackupCodeHashes(ctx, u.ID, hashes); err != nil {
+		return nil, fmt.Errorf("broker: regenerate backup codes: %w", err)
+	}
+	return plain, nil
+}

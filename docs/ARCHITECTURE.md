@@ -75,25 +75,44 @@ restart-семантика — `docs/SECURITY.md` §5.
 
 ## Провайдеры идентичности
 
-- Локальный (пароль + TOTP) — `broker`.
+- Единый список провайдеров входа `AUTH_PROVIDERS` (обратная совместимость:
+  `OAUTH_PROVIDER_IDS`; при пустом значении по умолчанию `email`):
+  - встроенный провайдер `email` (пароль + TOTP) — `broker`; если `email` не
+    указан в списке, парольные маршруты (`/register`, `/confirm-email`,
+    `/password-reset*`, `/profile/change-password`, `POST /login`) отвечают `404`,
+    а при единственном внешнем OAuth-провайдере `/login?request_id=...`
+    автоматически редиректит на его `/oauth/<id>/begin`.
+  - раскладка страницы входа управляется `LOGIN_LAYOUT` (`stack` |
+    `providers-first` | `compact`) в чистом CSS без inline-скриптов.
 - Федеративный OAuth2/OIDC (Google / GitHub / generic OIDC / OAuth2):
   `broker.BeginOAuthFlow` (state+verifier+nonce шифруются в
   `__Host-goauth-oauth-state` cookie, не в БД) → upstream →
-  `HandleOAuthCallback` → линковка только при локально подтверждённом
-  email и доверии провайдеру.
+  `HandleOAuthCallback` → линковка при подтверждённом провайдером email и
+  доверии провайдеру (для неподтверждённого локального аккаунта — атомарный
+  сброс пароля, TOTP, backup-кодов, email-токенов, сессий и refresh в
+  `ClaimUnverifiedAccount`).
 - Telegram OIDC (`KIND=telegram`, `https://oauth.telegram.org`, `PKCE S256`,
   `RS256` из смешанного JWKS с выбором RSA-ключей, `scopes=openid,profile`):
-  не создаёт аккаунты без email (`ErrOAuthEmailRequired`) и входит только
-  в уже привязанные активные аккаунты (`AND u.deleted_at IS NULL` в
+  email не отдаёт; по умолчанию `AllowSignupWithoutEmail=true`
+  (`OAUTH_<ID>_ALLOW_SIGNUP_WITHOUT_EMAIL`), при первом входе создаётся
+  аккаунт с `email_normalized = NULL` и ключом `(provider, subject)`; повторный
+  вход возвращает тот же активный аккаунт (`AND u.deleted_at IS NULL` в
   `runtime_mapper.xml`). Отдельно в `broker/telegram.go` сохраняется
   HMAC-верификация Telegram Login Widget (HTTP-endpoint не смонтирован).
 - Self-service привязка в `/profile`: `POST /profile/oauth/{provider}/link`
   (через опциональный потребительский интерфейс `web.OAuthLinker`) →
-  `BeginOAuthLinkFlow` (проверяет активного пользователя и `email_verified=true`)
+  `BeginOAuthLinkFlow` (аккаунты с email — только при `email_verified=true`;
+  уже зарегистрированные email-less аккаунты — разрешено с автоматическим
+  закреплением подтверждённого email доверенного провайдера через
+  `SetUserVerifiedEmail` при отсутствии конфликта)
   → `__Host-goauth-oauth-state` (`LinkSub`) + маршрутный marker-cookie
   `goauth-oauth-link` (`Path=/oauth`) → `HandleOAuthLinkCallback`. Список
   привязанных способов читается через `store.FederatedIdentityLister`
   (`FederatedIdentitiesByUser`).
+- Управление 2FA в `/profile`: `POST /profile/totp/backup-codes/regenerate`
+  (подтверждение текущим TOTP-кодом) и `POST /profile/totp/disable`
+  (подтверждение TOTP или резервным кодом, атомарный сброс TOTP и удаление
+  резервных кодов).
 - Прямой проброс `idp_hint` и SSO reuse: обёртка `authorizeEndpoint`
   пробрасывает активный `sub` в контекст (`oidc.WithSessionSubject`),
   проверяет `?idp_hint=` по allowlist `OAuthProviders`, удаляет его перед

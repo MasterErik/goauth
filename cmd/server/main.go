@@ -33,6 +33,9 @@ const (
 	maxHTTPHeaderBytes = 32 << 10
 )
 
+// buildCommit задаётся при сборке через -ldflags "-X main.buildCommit=<sha>".
+var buildCommit = "dev"
+
 // logMailer — Mailer без SMTP: письма не отправляются, факт регистрации/
 // сброса фиксируется в лог. Ссылки писем (содержат токен) в лог не
 // пишутся. Для продакшена используйте MAILER=smtp (mailer_smtp.go);
@@ -170,9 +173,12 @@ func run() error {
 		return fmt.Errorf("config: %w", err)
 	}
 	slog.Info("config loaded",
+		"commit", buildCommit,
 		"issuer", cfg.Issuer, "base_url", cfg.BaseURL,
 		"access_ttl", cfg.AccessTTL.String(), "session_idle_ttl", cfg.SessionIdleTTL.String(),
 		"trusted_proxies", len(cfg.TrustedProxies),
+		"auth_providers", cfg.AuthProviders,
+		"login_layout", cfg.LoginLayout,
 		"mailer", cfg.Mailer.Kind)
 
 	// Ключи и хэширование.
@@ -233,19 +239,20 @@ func run() error {
 		bcfg.Providers = make(map[string]broker.OAuthProvider, len(cfg.OAuthProviders))
 		for _, p := range cfg.OAuthProviders {
 			bcfg.Providers[p.ID] = broker.OAuthProvider{
-				ClientID:             p.ClientID,
-				ClientSecret:         p.ClientSecret,
-				RedirectURL:          p.RedirectURL,
-				AuthURL:              p.AuthURL,
-				TokenURL:             p.TokenURL,
-				Issuer:               p.Issuer,
-				UserInfoURL:          p.UserInfoURL,
-				EmailsURL:            p.EmailsURL,
-				JWKSURL:              p.JWKSURL,
-				Scopes:               p.Scopes,
-				OIDC:                 p.OIDC,
-				TrustEmailForLinking: p.TrustEmailForLinking,
-				SubjectAsLocalSub:    p.SubjectAsSub,
+				ClientID:                p.ClientID,
+				ClientSecret:            p.ClientSecret,
+				RedirectURL:             p.RedirectURL,
+				AuthURL:                 p.AuthURL,
+				TokenURL:                p.TokenURL,
+				Issuer:                  p.Issuer,
+				UserInfoURL:             p.UserInfoURL,
+				EmailsURL:               p.EmailsURL,
+				JWKSURL:                 p.JWKSURL,
+				Scopes:                  p.Scopes,
+				OIDC:                    p.OIDC,
+				TrustEmailForLinking:    p.TrustEmailForLinking,
+				SubjectAsLocalSub:       p.SubjectAsSub,
+				AllowSignupWithoutEmail: p.AllowSignupWithoutEmail,
 			}
 			oauthIDs = append(oauthIDs, p.ID)
 		}
@@ -286,7 +293,9 @@ func run() error {
 		SessionIdleTTL: cfg.SessionIdleTTL,
 		StateCookieTTL: bcfg.StateCookieTTL,
 		TrustedProxies: cfg.TrustedProxies,
+		AuthProviders:  cfg.AuthProviders,
 		OAuthProviders: oauthIDs,
+		LoginLayout:    cfg.LoginLayout,
 		HealthCheck:    db.Ping,
 	})
 	if err != nil {

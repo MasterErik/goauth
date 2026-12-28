@@ -546,27 +546,66 @@ func TestOAuthLinkHappyPath(t *testing.T) {
 	}
 }
 
-func TestOAuthPreHijackUnverifiedLocalDenied(t *testing.T) {
+func TestOAuthLinkUnverifiedLocalResetsCredentialsAndTOTP(t *testing.T) {
 	key := testRSAKey(t)
 	clock := &testClock{t: time.Unix(1_700_000_000, 0).UTC()}
 	prov := newFakeProvider(t, key, clock.Now)
 	prov.email = "hijack@example.com"
 	e := oauthEnv(t, prov, clock)
 	ctx := context.Background()
-	// Атакующий зарегистрировал (не подтвердил) email жертвы.
+	// Атакующий зарегистрировал (не подтвердил) email жертвы, залогинился,
+	// получил сессию/refresh и включил свой TOTP + резервные коды.
 	if err := e.svc.Register(ctx, "hijack@example.com", "attacker-password"); err != nil {
 		t.Fatalf("register: %v", err)
 	}
+	attLogin, err := e.svc.Login(ctx, "hijack@example.com", "attacker-password")
+	if err != nil {
+		t.Fatalf("attacker login: %v", err)
+	}
+	enroll, err := e.svc.BeginTOTPEnrollment(ctx, attLogin.User.Sub)
+	if err != nil {
+		t.Fatalf("attacker begin totp: %v", err)
+	}
+	attCode, err := totp.CodeAt(enroll.Secret, totp.Timestep(clock.Now()))
+	if err != nil {
+		t.Fatalf("attacker totp code: %v", err)
+	}
+	backups, err := e.svc.ConfirmTOTPEnrollment(ctx, attLogin.User.Sub, attCode)
+	if err != nil || len(backups) == 0 {
+		t.Fatalf("attacker confirm totp: err=%v backups=%d", err, len(backups))
+	}
 
+	// Владелец ящика входит через доверенного провайдера (email_verified=true):
+	// привязка разрешена, но пароль, TOTP, резервные коды, email-токены,
+	// сессии и refresh атакующего атомарно аннулированы — 2FA атакующего не
+	// блокирует вход владельца.
 	res, _, _, err := beginAndCallback(t, e, prov, "google")
-	if !errors.Is(err, ErrOAuthLinkingDenied) {
-		t.Fatalf("callback: res=%+v err=%v, want ErrOAuthLinkingDenied", res, err)
+	if err != nil {
+		t.Fatalf("callback: %v", err)
 	}
-	if len(e.fake.links) != 0 {
-		t.Fatalf("no link may be written: %v", e.fake.links)
+	if res.Status != LoginSuccess {
+		t.Fatalf("status = %v, want LoginSuccess (attacker TOTP must be cleared)", res.Status)
 	}
-	if e.fake.sessionCount() != 0 {
-		t.Fatal("no session may be created on denied linking")
+	if !res.User.EmailVerified || res.User.TotpEnabled {
+		t.Fatalf("after claim: email_verified=%v totp_enabled=%v", res.User.EmailVerified, res.User.TotpEnabled)
+	}
+	if len(e.fake.links) != 1 {
+		t.Fatalf("link must be written: %v", e.fake.links)
+	}
+	if len(e.fake.revokedSessions) == 0 || len(e.fake.revokedRefresh) == 0 {
+		t.Fatal("pre-existing sessions and refresh families must be revoked")
+	}
+	if _, err := e.svc.Login(ctx, "hijack@example.com", "attacker-password"); err == nil {
+		t.Fatal("attacker password must no longer work")
+	}
+	if err := e.fake.ConsumeBackupCode(ctx, attLogin.User.UserID, totp.BackupCodeHash(backups[0])); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("attacker backup code must be deleted, got %v", err)
+	}
+	if confirms := e.mail.find("confirm"); len(confirms) > 0 {
+		tok := tokenFromActionURL(t, confirms[0].url)
+		if err := e.svc.ConfirmEmail(ctx, tok); !errors.Is(err, ErrInvalidToken) {
+			t.Fatalf("attacker email confirm token must be revoked, got %v", err)
+		}
 	}
 }
 
@@ -1423,14 +1462,16 @@ func TestOAuthEmailsURL(t *testing.T) {
 			expectLinkedOnly: true,
 		},
 		{
-			name:            "github refuses linking unconfirmed local account",
-			providerID:      "github",
-			userinfoBody:    `{"id":110}`,
-			emailsBody:      `[{"email":"unconfirmed@example.com","primary":true,"verified":true}]`,
-			preCreateLocal:  "unconfirmed@example.com",
-			localConfirmed:  false,
-			wantEmailsCalls: 1,
-			wantErr:         ErrOAuthLinkingDenied,
+			name:             "github links unconfirmed local account when provider confirms email",
+			providerID:       "github",
+			userinfoBody:     `{"id":110}`,
+			emailsBody:       `[{"email":"unconfirmed@example.com","primary":true,"verified":true}]`,
+			preCreateLocal:   "unconfirmed@example.com",
+			localConfirmed:   false,
+			wantEmail:        "unconfirmed@example.com",
+			wantVerified:     true,
+			wantEmailsCalls:  1,
+			expectLinkedOnly: true,
 		},
 		{
 			name:            "facebook guard denies linking even with emails url",
@@ -2340,5 +2381,244 @@ func TestOAuthNewUserSkipsArgon2AndStoresNilPasswordHash(t *testing.T) {
 	}
 	if _, err := e.svc.Login(context.Background(), "oauth-nopw@example.com", "any-password-123"); !errors.Is(err, ErrInvalidCredentials) {
 		t.Fatalf("password login for oauth-only user = %v, want ErrInvalidCredentials", err)
+	}
+}
+
+func TestOAuthLinkingDeniedErrorFields(t *testing.T) {
+	key := testRSAKey(t)
+	clock := &testClock{t: time.Unix(1_700_000_000, 0).UTC()}
+	prov := newFakeProvider(t, key, clock.Now)
+	prov.email = "diag@example.com"
+	prov.emailVerified = false
+	e := oauthEnv(t, prov, clock)
+	e.registerConfirmed(t, "diag@example.com", "password-123")
+
+	_, _, _, err := beginAndCallback(t, e, prov, "google")
+	var linkErr *LinkingDeniedError
+	if !errors.As(err, &linkErr) {
+		t.Fatalf("expected *LinkingDeniedError, got %T (%v)", err, err)
+	}
+	if !linkErr.LocalVerified || linkErr.ProviderVerified || !linkErr.Trusted {
+		t.Fatalf("flags = %+v, want LocalVerified=true ProviderVerified=false Trusted=true", linkErr)
+	}
+}
+
+func TestOAuthSignupWithoutEmailMultipleUsers(t *testing.T) {
+	key := testRSAKey(t)
+	clock := &testClock{t: time.Unix(1_700_000_000, 0).UTC()}
+	prov := newFakeProvider(t, key, clock.Now)
+	prov.email = ""
+	prov.subject = "tg-user-1"
+	e := oauthEnv(t, prov, clock)
+	g := e.svc.cfg.Providers["google"]
+	g.AllowSignupWithoutEmail = true
+	e.svc.cfg.Providers["google"] = g
+
+	res1, _, _, err := beginAndCallback(t, e, prov, "google")
+	if err != nil || res1.Status != LoginSuccess || res1.User.EmailNormalized != "" {
+		t.Fatalf("first email-less login: res=%+v err=%v", res1, err)
+	}
+	// Повторный вход того же subject возвращает того же пользователя.
+	res1Again, _, _, err := beginAndCallback(t, e, prov, "google")
+	if err != nil || res1Again.User.UserID != res1.User.UserID {
+		t.Fatalf("returning login: res=%+v err=%v, want user %d", res1Again, err, res1.User.UserID)
+	}
+	// Второй пользователь без email не должен конфликтовать на пустом email.
+	prov.subject = "tg-user-2"
+	res2, _, _, err := beginAndCallback(t, e, prov, "google")
+	if err != nil || res2.User.UserID == res1.User.UserID {
+		t.Fatalf("second email-less login: res=%+v err=%v", res2, err)
+	}
+}
+
+func TestOAuthSelfServiceLinkFromEmailLessAccount(t *testing.T) {
+	key := testRSAKey(t)
+	clock := &testClock{t: time.Unix(1_700_000_000, 0).UTC()}
+	prov := newFakeProvider(t, key, clock.Now)
+	e := oauthEnv(t, prov, clock)
+	ctx := context.Background()
+
+	tgProv := e.svc.cfg.Providers["google"]
+	tgProv.AllowSignupWithoutEmail = true
+	tgProv.TrustEmailForLinking = false
+	e.svc.cfg.Providers["telegram"] = tgProv
+
+	// 1. Первый вход через Telegram создаёт email-less аккаунт.
+	prov.email = ""
+	prov.emailVerified = false
+	prov.subject = "tg-42"
+	tgRes, _, _, err := beginAndCallback(t, e, prov, "telegram")
+	if err != nil || tgRes.User.EmailNormalized != "" {
+		t.Fatalf("telegram signup: res=%+v err=%v", tgRes, err)
+	}
+
+	// 2. Из /profile email-less аккаунта привязываем доверенный Google:
+	// привязка сохраняется, а подтверждённый email закрепляется за аккаунтом.
+	prov.email = "tg-owner@example.com"
+	prov.emailVerified = true
+	prov.subject = "google-42"
+	_, cookieVal, err := e.svc.BeginOAuthLinkFlow(ctx, "google", tgRes.User.Sub)
+	if err != nil {
+		t.Fatalf("BeginOAuthLinkFlow from email-less: %v", err)
+	}
+	pl, _ := e.svc.decryptState(cookieVal)
+	prov.setExpectedNonce(pl.Nonce)
+	if err := e.svc.HandleOAuthLinkCallback(ctx, "google", "good-code", pl.State, cookieVal, tgRes.User.Sub); err != nil {
+		t.Fatalf("HandleOAuthLinkCallback from email-less: %v", err)
+	}
+	updated, err := e.fake.UserBySub(ctx, tgRes.User.Sub)
+	if err != nil || updated.EmailNormalized == nil || *updated.EmailNormalized != "tg-owner@example.com" || !updated.EmailVerified {
+		t.Fatalf("updated user = %+v err=%v, want verified email tg-owner@example.com", updated, err)
+	}
+
+	// 3. Конфликт: другой email-less аккаунт пытается привязать Google с уже занятым email.
+	prov.email = ""
+	prov.emailVerified = false
+	prov.subject = "tg-99"
+	tgRes2, _, _, err := beginAndCallback(t, e, prov, "telegram")
+	if err != nil {
+		t.Fatalf("second telegram signup: %v", err)
+	}
+	prov.email = "tg-owner@example.com"
+	prov.emailVerified = true
+	prov.subject = "google-99"
+	_, cookieVal2, err := e.svc.BeginOAuthLinkFlow(ctx, "google", tgRes2.User.Sub)
+	if err != nil {
+		t.Fatalf("BeginOAuthLinkFlow 2: %v", err)
+	}
+	pl2, _ := e.svc.decryptState(cookieVal2)
+	prov.setExpectedNonce(pl2.Nonce)
+	if err := e.svc.HandleOAuthLinkCallback(ctx, "google", "good-code", pl2.State, cookieVal2, tgRes2.User.Sub); !errors.Is(err, store.ErrConflict) {
+		t.Fatalf("email conflict link = %v, want store.ErrConflict", err)
+	}
+}
+
+func TestDisableTOTPAndRegenerateBackupCodes(t *testing.T) {
+	e := newTestEnv(t)
+	clock := e.clock
+	ctx := context.Background()
+	u := e.registerConfirmed(t, "totp-mgr@example.com", "password-123")
+
+	// До включения TOTP операции возвращают ErrTOTPNotEnabled.
+	if err := e.svc.DisableTOTP(ctx, u.Sub, "000000"); !errors.Is(err, ErrTOTPNotEnabled) {
+		t.Fatalf("DisableTOTP before enable = %v, want ErrTOTPNotEnabled", err)
+	}
+	if _, err := e.svc.RegenerateBackupCodes(ctx, u.Sub, "000000"); !errors.Is(err, ErrTOTPNotEnabled) {
+		t.Fatalf("RegenerateBackupCodes before enable = %v, want ErrTOTPNotEnabled", err)
+	}
+
+	// Включаем 2FA.
+	enroll, err := e.svc.BeginTOTPEnrollment(ctx, u.Sub)
+	if err != nil {
+		t.Fatalf("BeginTOTPEnrollment: %v", err)
+	}
+	code0, _ := totp.CodeAt(enroll.Secret, totp.Timestep(clock.Now()))
+	oldBackups, err := e.svc.ConfirmTOTPEnrollment(ctx, u.Sub, code0)
+	if err != nil || len(oldBackups) == 0 {
+		t.Fatalf("ConfirmTOTPEnrollment: err=%v len=%d", err, len(oldBackups))
+	}
+
+	// Перевыпуск резервных кодов отклоняет старый backup-код (нужен именно TOTP).
+	clock.Advance(60 * time.Second)
+	if _, err := e.svc.RegenerateBackupCodes(ctx, u.Sub, oldBackups[0]); !errors.Is(err, ErrTOTPInvalid) {
+		t.Fatalf("RegenerateBackupCodes with backup code = %v, want ErrTOTPInvalid", err)
+	}
+	// С валидным TOTP-кодом перевыпуск выдаёт новый набор, старый перестаёт работать.
+	code1, _ := totp.CodeAt(enroll.Secret, totp.Timestep(clock.Now()))
+	newBackups, err := e.svc.RegenerateBackupCodes(ctx, u.Sub, code1)
+	if err != nil || len(newBackups) != totp.DefaultBackupCodeCount {
+		t.Fatalf("RegenerateBackupCodes: err=%v len=%d", err, len(newBackups))
+	}
+	if err := e.fake.ConsumeBackupCode(ctx, u.ID, totp.BackupCodeHash(oldBackups[0])); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("old backup code must be replaced, got %v", err)
+	}
+
+	// Отключение 2FA принимает резервный код, сбрасывает TOTP и удаляет коды.
+	if err := e.svc.DisableTOTP(ctx, u.Sub, newBackups[0]); err != nil {
+		t.Fatalf("DisableTOTP with backup code: %v", err)
+	}
+	after, _ := e.fake.UserBySub(ctx, u.Sub)
+	if after.TotpEnabled || len(after.TotpSecretEnc) != 0 {
+		t.Fatalf("after DisableTOTP: enabled=%v secret=%d", after.TotpEnabled, len(after.TotpSecretEnc))
+	}
+	if err := e.fake.ConsumeBackupCode(ctx, u.ID, totp.BackupCodeHash(newBackups[1])); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("remaining backup codes must be deleted after DisableTOTP, got %v", err)
+	}
+}
+
+type verifyingOnHashHasher struct {
+	PasswordHasher
+	onHash func()
+}
+
+func (h *verifyingOnHashHasher) Hash(ctx context.Context, password string) (string, error) {
+	if h.onHash != nil {
+		h.onHash()
+	}
+	return h.PasswordHasher.Hash(ctx, password)
+}
+
+func TestClaimUnverifiedAccountTOCTOUPreservesVerifiedAccount(t *testing.T) {
+	key := testRSAKey(t)
+	clock := &testClock{t: time.Unix(1_700_000_000, 0).UTC()}
+	prov := newFakeProvider(t, key, clock.Now)
+	prov.email = "toctou@example.com"
+	prov.emailVerified = true
+	prov.subject = "google-toctou-1"
+
+	e := oauthEnv(t, prov, clock)
+	ctx := context.Background()
+	if err := e.svc.Register(ctx, "toctou@example.com", "original-password-123"); err != nil {
+		t.Fatalf("register: %v", err)
+	}
+	u, err := e.fake.UserByEmail(ctx, "toctou@example.com")
+	if err != nil {
+		t.Fatalf("user by email: %v", err)
+	}
+	origHash := *u.PasswordHash
+	// Включаем TOTP до подтверждения email, чтобы проверить, что он не сбросится
+	// после того, как email будет подтверждён в окне гонки.
+	enroll, err := e.svc.BeginTOTPEnrollment(ctx, u.Sub)
+	if err != nil {
+		t.Fatalf("BeginTOTPEnrollment: %v", err)
+	}
+	code0, _ := totp.CodeAt(enroll.Secret, totp.Timestep(clock.Now()))
+	if _, err := e.svc.ConfirmTOTPEnrollment(ctx, u.Sub, code0); err != nil {
+		t.Fatalf("ConfirmTOTPEnrollment: %v", err)
+	}
+
+	// Имитируем TOCTOU-гонку: пользователь подтверждает email ровно в момент
+	// вычисления Argon2id-хэша в linkLocalAccount (до ClaimUnverifiedAccount).
+	var verifiedOnce sync.Once
+	e.svc.hasher = &verifyingOnHashHasher{
+		PasswordHasher: e.svc.hasher,
+		onHash: func() {
+			verifiedOnce.Do(func() {
+				_ = e.fake.SetEmailVerified(ctx, u.ID)
+			})
+		},
+	}
+
+	res, _, _, err := beginAndCallback(t, e, prov, "google")
+	if err != nil {
+		t.Fatalf("oauth callback during TOCTOU race: %v", err)
+	}
+	// TOTP аккаунта должен сохраниться и потребовать 2FA.
+	if res.Status != LoginTOTPRequired {
+		t.Fatalf("status = %v, want LoginTOTPRequired (TOTP must not be wiped)", res.Status)
+	}
+	after, err := e.fake.UserByID(ctx, u.ID)
+	if err != nil {
+		t.Fatalf("UserByID: %v", err)
+	}
+	if !after.EmailVerified || !after.TotpEnabled {
+		t.Fatalf("after TOCTOU: email_verified=%v totp_enabled=%v, want both true", after.EmailVerified, after.TotpEnabled)
+	}
+	if after.PasswordHash == nil || *after.PasswordHash != origHash {
+		t.Fatal("password hash must not be overwritten when account was verified before claim")
+	}
+	linked, err := e.fake.UserByFederatedIdentity(ctx, "google", "google-toctou-1")
+	if err != nil || linked.ID != u.ID {
+		t.Fatalf("federated link missing after TOCTOU recovery: user=%+v err=%v", linked, err)
 	}
 }

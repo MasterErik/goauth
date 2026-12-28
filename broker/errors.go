@@ -1,6 +1,9 @@
 package broker
 
-import "errors"
+import (
+	"errors"
+	"fmt"
+)
 
 // Доменные sentinel-ошибки брокера. Наружу (HTTP) отдаются generic-тексты;
 // детали (причины) — только в лог вызывающей стороны. errors.Is работает
@@ -31,6 +34,8 @@ var (
 	ErrTOTPInvalid = errors.New("broker: invalid totp code")
 	// ErrTOTPAlreadyEnabled — TOTP уже включён для пользователя.
 	ErrTOTPAlreadyEnabled = errors.New("broker: totp already enabled")
+	// ErrTOTPNotEnabled — TOTP не включён для пользователя.
+	ErrTOTPNotEnabled = errors.New("broker: totp not enabled")
 	// ErrOAuthFailed — внешний OAuth2/OIDC флоу завершился неудачей
 	// (обмен кода, userinfo, проверка id_token); причина — в цепочке.
 	ErrOAuthFailed = errors.New("broker: oauth2 flow failed")
@@ -38,11 +43,10 @@ var (
 	// или state в callback не совпал (login-CSRF защита).
 	ErrOAuthStateInvalid = errors.New("broker: oauth2 state invalid")
 	// ErrOAuthLinkingDenied — строгая линковка запрещена: нельзя доверять
-	// паре (локальный email_verified, провайдер email_verified).
+	// провайдеру или локальному аккаунту для привязки.
 	ErrOAuthLinkingDenied = errors.New("broker: oauth2 linking denied")
-	// ErrOAuthEmailRequired — провайдер не отдал email, а без него нельзя
-	// ни привязать, ни создать локальный аккаунт (store.CreateUser
-	// требует email_normalized).
+	// ErrOAuthEmailRequired — провайдер не отдал email, а создание аккаунта
+	// без email для него запрещено (AllowSignupWithoutEmail == false).
 	ErrOAuthEmailRequired = errors.New("broker: oauth2 email required")
 	// ErrFederatedStoreUnavailable — в конфиг не задан
 	// FederatedIdentityStore: проверять/записывать линки негде.
@@ -51,3 +55,18 @@ var (
 	// в NewAuthService).
 	ErrInvalidConfig = errors.New("broker: invalid config")
 )
+
+// LinkingDeniedError — структурированная ошибка отказа в федеративной
+// линковке (без ПДн: только булевы флаги причины для диагностики в slog).
+type LinkingDeniedError struct {
+	LocalVerified    bool
+	ProviderVerified bool
+	Trusted          bool
+}
+
+func (e *LinkingDeniedError) Error() string {
+	return fmt.Sprintf("%s: local_verified=%v provider_verified=%v trusted=%v",
+		ErrOAuthLinkingDenied.Error(), e.LocalVerified, e.ProviderVerified, e.Trusted)
+}
+
+func (e *LinkingDeniedError) Unwrap() error { return ErrOAuthLinkingDenied }

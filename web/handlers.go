@@ -77,7 +77,8 @@ func redirectSeeOther(w http.ResponseWriter, r *http.Request, path string) {
 // (с ротацией cookie сессии), если OIDC prompt/max_age/subject не требуют
 // повторного входа.
 func (s *Server) loginPage(w http.ResponseWriter, r *http.Request) {
-	data := pageData{Title: "Вход", OAuthProviders: s.cfg.cfg.OAuthProviders}
+	noStore(w)
+	data := s.newLoginPageData()
 	if rid := r.URL.Query().Get("request_id"); rid != "" {
 		p, err := s.cfg.cfg.Storage.PendingRequest(r.Context(), rid)
 		if err != nil {
@@ -91,6 +92,12 @@ func (s *Server) loginPage(w http.ResponseWriter, r *http.Request) {
 		}
 		if idpHint, ok := s.allowedOAuthProvider(r.URL.Query().Get("idp_hint")); ok && !slices.Contains(p.Prompt, zitoidc.PromptNone) {
 			redirectSeeOther(w, r, "/oauth/"+url.PathEscape(idpHint)+"/begin?request_id="+url.QueryEscape(rid))
+			return
+		}
+		// Один внешний провайдер и провайдер email отключён: страница выбора
+		// не нужна — сразу перенаправляем на begin.
+		if !s.cfg.emailEnabled && len(s.cfg.oauthProviders) == 1 && !slices.Contains(p.Prompt, zitoidc.PromptNone) {
+			redirectSeeOther(w, r, "/oauth/"+url.PathEscape(s.cfg.oauthProviders[0])+"/begin?request_id="+url.QueryEscape(rid))
 			return
 		}
 		data.RequestID = rid
@@ -226,12 +233,10 @@ func (s *Server) loginSubmit(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) loginFailed(w http.ResponseWriter, r *http.Request, requestID, email string) {
 	slog.Warn("login failed", "email_present", email != "")
-	data := pageData{
-		Title:          "Вход",
-		Flash:          "Неверный email или пароль.",
-		FlashClass:     "error",
-		OAuthProviders: s.cfg.cfg.OAuthProviders,
-	}
+	noStore(w)
+	data := s.newLoginPageData()
+	data.Flash = "Неверный email или пароль."
+	data.FlashClass = "error"
 	if requestID != "" {
 		data.RequestID = requestID
 		if p, err := s.cfg.cfg.Storage.PendingRequest(r.Context(), requestID); err == nil {
@@ -294,9 +299,11 @@ func (s *Server) login2FA(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if cookieErr != nil || c.Value == "" {
-		s.renderPage(w, http.StatusBadRequest, "login.html", pageData{
-			Title: "Вход", Flash: "Сессия входа истекла. Начните заново.", FlashClass: "error",
-		})
+		noStore(w)
+		data := s.newLoginPageData()
+		data.Flash = "Сессия входа истекла. Начните заново."
+		data.FlashClass = "error"
+		s.renderPage(w, http.StatusBadRequest, "login.html", data)
 		return
 	}
 	res, err := s.cfg.cfg.Broker.CompleteTOTPLogin(r.Context(), c.Value, code)
@@ -602,15 +609,21 @@ func (s *Server) profilePage(w http.ResponseWriter, r *http.Request) {
 	flash := ""
 	if linkedProv, ok := s.allowedOAuthProvider(r.URL.Query().Get("linked")); ok {
 		flash = "Способ входа " + providerLabel(linkedProv) + " привязан."
+	} else if r.URL.Query().Get("totp") == "disabled" {
+		flash = "Двухфакторная аутентификация отключена."
 	}
+	hasEmail := email != ""
 	noStore(w)
 	s.renderPage(w, http.StatusOK, "profile.html", pageData{
 		Title:            "Профиль",
 		Flash:            flash,
 		Email:            email,
+		HasEmail:         hasEmail,
 		EmailVerified:    user.EmailVerified,
+		EmailEnabled:     s.cfg.emailEnabled,
+		CanLinkOAuth:     user.EmailVerified || !hasEmail,
 		TotpEnabled:      user.TotpEnabled,
-		OAuthProviders:   s.cfg.cfg.OAuthProviders,
+		OAuthProviders:   s.cfg.oauthProviders,
 		LinkedIdentities: linkedViews,
 		LinkedMap:        linkedMap,
 	})
@@ -681,6 +694,63 @@ func (s *Server) totpConfirmSubmit(w http.ResponseWriter, r *http.Request) {
 	noStore(w)
 	s.renderPage(w, http.StatusOK, "totp_confirm.html", pageData{
 		Title: "2FA включена", BackupCodes: codes,
+	})
+}
+
+// totpDisableSubmit отключает 2FA после подтверждения кодом TOTP или резервным кодом.
+func (s *Server) totpDisableSubmit(w http.ResponseWriter, r *http.Request) {
+	noStore(w)
+	if !parsePost(w, r) {
+		return
+	}
+	mgr, ok := s.cfg.cfg.Broker.(TOTPManager)
+	if !ok {
+		s.renderPage(w, http.StatusNotImplemented, "message.html", pageData{
+			Title: "TOTP", Flash: "Управление 2FA не поддерживается.", FlashClass: "error",
+			Next: "/profile",
+		})
+		return
+	}
+	sc := sessionOf(r)
+	code := formString(r, "code", 32)
+	if err := mgr.DisableTOTP(r.Context(), sc.Session.Sub, code); err != nil {
+		slog.Warn("totp disable failed")
+		s.renderPage(w, http.StatusBadRequest, "message.html", pageData{
+			Title: "Отключение 2FA", Flash: "Не удалось отключить 2FA: проверьте код подтверждения.", FlashClass: "error",
+			Next: "/profile",
+		})
+		return
+	}
+	redirectSeeOther(w, r, "/profile?totp=disabled")
+}
+
+// totpRegenerateBackupCodesSubmit перевыпускает резервные коды 2FA по текущему TOTP-коду.
+func (s *Server) totpRegenerateBackupCodesSubmit(w http.ResponseWriter, r *http.Request) {
+	noStore(w)
+	if !parsePost(w, r) {
+		return
+	}
+	mgr, ok := s.cfg.cfg.Broker.(TOTPManager)
+	if !ok {
+		s.renderPage(w, http.StatusNotImplemented, "message.html", pageData{
+			Title: "TOTP", Flash: "Управление 2FA не поддерживается.", FlashClass: "error",
+			Next: "/profile",
+		})
+		return
+	}
+	sc := sessionOf(r)
+	code := formString(r, "code", 16)
+	codes, err := mgr.RegenerateBackupCodes(r.Context(), sc.Session.Sub, code)
+	if err != nil {
+		slog.Warn("totp backup codes regenerate failed")
+		s.renderPage(w, http.StatusBadRequest, "message.html", pageData{
+			Title: "Резервные коды", Flash: "Не удалось перевыпустить коды: введите актуальный 6-значный код TOTP.", FlashClass: "error",
+			Next: "/profile",
+		})
+		return
+	}
+	s.renderPage(w, http.StatusOK, "totp_confirm.html", pageData{
+		Title: "Новые резервные коды", BackupCodes: codes,
 	})
 }
 
@@ -806,7 +876,16 @@ func (s *Server) oauthCallback(w http.ResponseWriter, r *http.Request) {
 
 	res, err := s.cfg.cfg.Broker.HandleOAuthCallback(r.Context(), providerID, code, state, stateCookie)
 	if err != nil {
-		slog.Warn("oauth callback failed", "provider", providerID, "reason", oauthErrorReason(err))
+		logArgs := []any{"provider", providerID, "reason", oauthErrorReason(err)}
+		var linkErr *broker.LinkingDeniedError
+		if errors.As(err, &linkErr) {
+			logArgs = append(logArgs,
+				"local_verified", linkErr.LocalVerified,
+				"provider_verified", linkErr.ProviderVerified,
+				"trusted", linkErr.Trusted,
+			)
+		}
+		slog.Warn("oauth callback failed", logArgs...)
 		flash := "Вход через провайдера не выполнен. Начните заново."
 		if errors.Is(err, broker.ErrOAuthEmailRequired) {
 			if providerID == "telegram" {
@@ -875,7 +954,7 @@ func (s *Server) oauthLinkCallback(w http.ResponseWriter, r *http.Request, provi
 		switch {
 		case errors.Is(err, store.ErrConflict):
 			status = http.StatusConflict
-			flash = "Этот внешний аккаунт уже привязан к другому пользователю."
+			flash = "Этот внешний аккаунт (или его email) уже привязан к другому пользователю."
 		case errors.Is(err, broker.ErrOAuthLinkingDenied):
 			flash = "Привязка отклонена: подтвердите email и используйте активную сессию."
 		}

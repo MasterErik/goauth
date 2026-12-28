@@ -80,12 +80,16 @@ func (f *fakeStore) CreateUser(_ context.Context, u store.NewUser) (store.User, 
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	for _, existing := range f.users {
-		if existing.DeletedAt == nil && existing.EmailNormalized != nil && *existing.EmailNormalized == u.EmailNormalized {
+		if u.EmailNormalized != "" && existing.DeletedAt == nil && existing.EmailNormalized != nil && *existing.EmailNormalized == u.EmailNormalized {
 			return store.User{}, store.ErrEmailExists
 		}
 	}
 	f.nextID++
-	email := u.EmailNormalized
+	var emailPtr *string
+	if u.EmailNormalized != "" {
+		email := u.EmailNormalized
+		emailPtr = &email
+	}
 	var passwordHash *string
 	if u.PasswordHash != "" {
 		ph := u.PasswordHash
@@ -100,7 +104,7 @@ func (f *fakeStore) CreateUser(_ context.Context, u store.NewUser) (store.User, 
 	user := store.User{
 		ID:              f.nextID,
 		Sub:             sub,
-		EmailNormalized: &email,
+		EmailNormalized: emailPtr,
 		PasswordHash:    passwordHash,
 		CreatedAt:       time.Now(),
 		UpdatedAt:       time.Now(),
@@ -374,6 +378,85 @@ func (f *fakeStore) EnableTOTP(_ context.Context, userID int64) error {
 	}
 	u.TotpEnabled = true
 	f.users[userID] = u
+	return nil
+}
+
+func (f *fakeStore) DisableTOTP(_ context.Context, userID int64) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	u, ok := f.users[userID]
+	if !ok || u.DeletedAt != nil {
+		return store.ErrNotFound
+	}
+	u.TotpEnabled = false
+	u.TotpSecretEnc = nil
+	u.TotpLastTimestep = 0
+	u.TotpFailedAttempts = 0
+	u.TotpLockedUntil = nil
+	f.users[userID] = u
+	delete(f.backup, userID)
+	return nil
+}
+
+func (f *fakeStore) SetUserVerifiedEmail(_ context.Context, userID int64, emailNormalized string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	u, ok := f.users[userID]
+	if !ok || u.DeletedAt != nil || (u.EmailNormalized != nil && *u.EmailNormalized != "") {
+		return store.ErrNotFound
+	}
+	for _, other := range f.users {
+		if other.ID != userID && other.DeletedAt == nil && other.EmailNormalized != nil && *other.EmailNormalized == emailNormalized {
+			return store.ErrEmailExists
+		}
+	}
+	e := emailNormalized
+	u.EmailNormalized = &e
+	u.EmailVerified = true
+	f.users[userID] = u
+	return nil
+}
+
+func (f *fakeStore) ClaimUnverifiedAccount(_ context.Context, userID int64, passwordHash, provider, subject string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	u, ok := f.users[userID]
+	if !ok || u.DeletedAt != nil || u.EmailVerified {
+		return store.ErrNotFound
+	}
+	key := provider + "\x00" + subject
+	if existing, exists := f.fed[key]; exists && existing != userID {
+		return store.ErrConflict
+	}
+	ph := passwordHash
+	u.PasswordHash = &ph
+	u.TotpEnabled = false
+	u.TotpSecretEnc = nil
+	u.TotpLastTimestep = 0
+	u.TotpFailedAttempts = 0
+	u.TotpLockedUntil = nil
+	u.EmailVerified = true
+	f.users[userID] = u
+	delete(f.backup, userID)
+	for _, et := range f.emailToks {
+		if et.userID == userID {
+			et.used = true
+		}
+	}
+	f.revokedSessions = append(f.revokedSessions, userID)
+	for k, s := range f.sessions {
+		if s.Sub == u.Sub {
+			delete(f.sessions, k)
+		}
+	}
+	f.revokedRefresh = append(f.revokedRefresh, userID)
+	for _, rt := range f.refresh {
+		if rt.userID == userID {
+			rt.revoked = true
+		}
+	}
+	f.fed[key] = userID
+	f.links = append(f.links, fmt.Sprintf("%d:%s:%s", userID, provider, subject))
 	return nil
 }
 

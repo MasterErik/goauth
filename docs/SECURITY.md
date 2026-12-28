@@ -23,19 +23,33 @@
 ## 2. Модель угроз (ключевые векторы)
 
 ### Pre-hijacking / линковка федеративных аккаунтов
-Атака: противник заранее регистрирует локальный аккаунт на email жертвы
-(или наоборот), рассчитывая на автолинку. Защита: линковка федеративной
-идентичности разрешена только при `email_verified = true` ЛОКАЛЬНО у
-существующего пользователя и провайдер входит в доверенный список
-(`TrustEmailForLinking`); провайдеры без верифицированного email
-(Facebook-класс) не используются для линковки вообще. Существование
-аккаунта наружу не раскрывается: `POST /register` при дублирующемся email
+Атака: противник заранее регистрирует локальный аккаунт на email жертвы,
+рассчитывая на автолинку или блокировку аккаунта чужим 2FA. Защита:
+автоматическая линковка федеративной идентичности разрешена только при
+`email_verified = true` у ПРОВАЙДЕРА и если провайдер входит в доверенный
+список (`TrustEmailForLinking`); провайдеры класса Facebook исключены всегда.
+Если у существующего локального аккаунта `email_verified = false`,
+`broker.linkLocalAccount` атомарно в одной транзакции (`ClaimUnverifiedAccount`)
+заменяет `password_hash` случайным значением, сбрасывает TOTP и резервные коды,
+отзывает все `email_tokens`, сессии, refresh-семьи и in-memory pending-2FA,
+после чего привязывает `(provider, subject)` и выставляет `email_verified = true` —
+доступ остаётся исключительно у владельца ящика. Существование аккаунта наружу
+не раскрывается: `POST /register` при дублирующемся email
 (`broker.ErrEmailExists`) возвращает точно такой же `200 OK` с `message.html`,
 что и при новой регистрации (без повторного письма); `POST /password-reset`
-и `POST /resend-confirmation` (`broker.ResendEmailConfirmation`) также
-всегда отвечают одинаково и отправляют письмо только для подходящего
-активного аккаунта. При создании нового OAuth-пользователя
-`password_hash` хранится как `NULL` без фиктивного хэширования Argon2id.
+и `POST /resend-confirmation` (`broker.ResendEmailConfirmation`) также всегда
+отвечают одинаково и отправляют письмо только для подходящего активного
+аккаунта. При создании нового OAuth-пользователя `password_hash` хранится как
+`NULL` без фиктивного хэширования Argon2id.
+
+### Провайдер `email` в `AUTH_PROVIDERS`
+Email/пароль — обычный провайдер `"email"` в общем списке `AUTH_PROVIDERS`
+(без отдельных флагов выключения). Если `"email"` отсутствует в списке
+провайдеров, все парольные маршруты (`/register`, `/confirm-email`,
+`/resend-confirmation`, `/password-reset*`, `/profile/change-password` и
+`POST /login`) отвечают `404`, форма и ссылки скрыты; внешний вход, 2FA и
+управление профилем работают без изменений. Существование аккаунта наружу не
+раскрывается (generic-ответы).
 
 ### Login CSRF / session fixation
 Защита от межсайтовых POST-запросов построена на стандартном
@@ -144,10 +158,11 @@ Rate limiting (см. ниже), dummy-verify при отсутствии пол�
   границе (длины, типы, допустимые значения) до бизнес-логики.
 - CSP `default-src 'none'` без inline-скриптов, `frame-ancestors 'none'`,
   `Referrer-Policy: no-referrer`, `X-Content-Type-Options: nosniff`,
-  `Cache-Control: no-store` на ответах `/oauth/token`, странице
-  `/profile` и страницах токенов/секретов TOTP. Явный кэширующий
-  `Cache-Control` выставляется исключительно на публичных нечувствительных
-  ответах — JWKS (публичные ключи, короткий TTL) и статическом `style.css`.
+  `Cache-Control: no-store` на ответах `/oauth/token`, `/login`, странице
+  `/profile` и страницах токенов/секретов/резервных кодов TOTP. Явный
+  кэширующий `Cache-Control` выставляется исключительно на публичных
+  нечувствительных ответах — JWKS (публичные ключи, короткий TTL) и
+  статическом `style.css`.
 - Секреты — только из env (`DATABASE_URL`, `APP_MASTER_KEY` и т.д.);
   в репозитории лишь `.env.example` без значений.
 
@@ -170,17 +185,29 @@ Rate limiting (см. ниже), dummy-verify при отсутствии пол�
 - Self-service привязка `/profile/oauth/{provider}/link`: доступна только
   через `POST` под `http.CrossOriginProtection`, `requireSession` и
   `profileLimiter`. `BeginOAuthLinkFlow` и `HandleOAuthLinkCallback`
-  (`broker/oauth2.go`) требуют `FederatedIdentityStore`, активного
-  пользователя (`DeletedAt == nil`) и **`EmailVerified == true`**
-  (`ErrOAuthLinkingDenied` иначе). На callback `LinkSub` из AES-GCM
-  state-cookie сравнивается constant-time с `currentUserSub` активной
-  сессии; смешивание login- и link-cookie отклоняется до обмена кода
-  (`HandleOAuthCallback` отклоняет `LinkSub != ""` с `ErrOAuthFailed`,
-  `HandleOAuthLinkCallback` отклоняет пустой `LinkSub` с
+  (`broker/oauth2.go`) требуют `FederatedIdentityStore` и активного
+  пользователя (`DeletedAt == nil`) по гибридному правилу:
+  - для аккаунтов с заданным `email_normalized` обязателен **`EmailVerified == true`**
+    (`ErrOAuthLinkingDenied` иначе);
+  - для уже зарегистрированных email-less аккаунтов (`email_normalized IS NULL`,
+    например Telegram) привязка внешнего провайдера (Google/GitHub и др.)
+    разрешена; если доверенный провайдер возвращает подтверждённый `email` и он
+    не занят другим активным пользователем, `SetUserVerifiedEmail` закрепляет
+    `email_normalized` и `email_verified = true` за текущим аккаунтом (при
+    конфликте `(provider, subject)` или `email` возвращается `store.ErrConflict` / `409 Conflict`).
+  На callback `LinkSub` из AES-GCM state-cookie сравнивается constant-time с
+  `currentUserSub` активной сессии; смешивание login- и link-cookie отклоняется
+  до обмена кода (`HandleOAuthCallback` отклоняет `LinkSub != ""` с
+  `ErrOAuthFailed`, `HandleOAuthLinkCallback` отклоняет пустой `LinkSub` с
   `ErrOAuthStateInvalid`). Cookie `goauth-oauth-link` (`Path=/oauth`,
-  `HttpOnly`, `Secure`, `SameSite=Lax`) — только routing-hint, а не
-  граница доверия. Конфликт привязки к другому пользователю возвращает
-  `store.ErrConflict` (`409 Conflict`).
+  `HttpOnly`, `Secure`, `SameSite=Lax`) — только routing-hint, а не граница доверия.
+- Отключение 2FA (`POST /profile/totp/disable`) и перевыпуск резервных кодов
+  (`POST /profile/totp/backup-codes/regenerate`) защищены `requireSession`,
+  `http.CrossOriginProtection`, `profileLimiter`, `Cache-Control: no-store`:
+  отключение требует подтверждения TOTP или резервным кодом и атомарно очищает
+  секрет/счётчики/lockout и все резервные коды (`DisableTOTP`); перевыпуск
+  принимает строго актуальный 6-значный TOTP-код (не старый backup-код, с
+  сохранением anti-replay и lockout) и атомарно заменяет набор хэшей.
 - В `runtime_mapper.xml` (`federatedUser`, `federatedIdentitiesByUser`)
   действует `AND u.deleted_at IS NULL` — soft-deleted пользователь не
   может войти по старой федеративной привязке.
@@ -216,11 +243,15 @@ Rate limiting (см. ниже), dummy-verify при отсутствии пол�
   (защита от подмены метаданных) и валидация абсолютного `http(s)` URL
   для `authorization_endpoint`, `token_endpoint`, а также заполняемых
   из discovery `jwks_uri` и `userinfo_endpoint`.
-- Создание аккаунта без email запрещено для всех провайдеров:
-  `ErrOAuthEmailRequired`; Telegram OIDC (`KIND=telegram`) и другие
-  no-email идентичности входят только в уже привязанные активные
-  аккаунты (привязка — через операторский seed или self-service
-  `/profile/oauth/{provider}/link` при `email_verified = true`).
+- Создание аккаунта без email запрещено по умолчанию
+  (`ErrOAuthEmailRequired`) и разрешается только провайдеру с
+  `AllowSignupWithoutEmail = true` (для `KIND=telegram` по умолчанию `true`,
+  переопределяется через `OAUTH_<ID>_ALLOW_SIGNUP_WITHOUT_EMAIL`). Такой аккаунт
+  хранит `email_normalized = NULL` (partial unique index не конфликтует между
+  несколькими аккаунтами без email), случайный placeholder-пароль и единственный
+  ключ входа `(provider, subject)`; по email он не авто-линкуется.
+- В `oauthCallback` при `LinkingDeniedError` в `slog.Warn` пишутся только
+  булевы флаги причины (`local_verified`, `provider_verified`, `trusted`) без ПДн.
 - Скрипт сидирования `scripts/seed-sso.sql` не пишет password-хэшей
   (`password_hash NULL`) — парольного входа у сидированных
   идентичностей нет.
@@ -342,11 +373,13 @@ rsc.io/qr (BSD-Go, не MIT, ~52 КиБ), tuotoo/qrcode (~3 МиБ) — ни о�
   перезаписывается.
 - Граница траста: `email_verified` от провайдера само по себе НЕ даёт
   линковку. Линковка существующего локального аккаунта разрешена только при
-  `local.EmailVerified && providerVerified && trustedForLinking(providerID, p)`;
+  `providerVerified && trustedForLinking(providerID, p)` (если локально
+  `!local.EmailVerified`, атомарно сбрасываются пароль, TOTP, backup-коды,
+  email-токены, сессии и refresh — `ClaimUnverifiedAccount`);
   `trustedForLinking` = провайдер разрешён конфигом
   (`OAUTH_TRUST_EMAIL_PROVIDER_IDS`) И это не facebook (последний
   исключается всегда, нормализация регистра/пробелов — «Facebook» не
-  обходится). Несоответствие — `ErrOAuthLinkingDenied` (pre-hijacking).
+  обходится). Несоответствие — `*LinkingDeniedError` (wraps `ErrOAuthLinkingDenied`).
 
 ### pendingTOTP — memory-only для прямого входа (решение D2=i)
 

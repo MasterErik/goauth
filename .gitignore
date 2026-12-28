@@ -13,5 +13,12 @@
 coverage.out
 
 # Личные/рабочие планы (не коммитятся, см. AGENTS.md)
-.hermes/plans/
+.hermes/
 .worktrees/
+
+# JetBrains IntelliJ IDEA и macOS
+.idea/
+*.iml
+*.iws
+*.ipr
+.DS_Store

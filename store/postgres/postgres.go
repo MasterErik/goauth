@@ -138,18 +138,21 @@ type DB struct {
 }
 
 var (
-	_ store.UserStore              = (*DB)(nil)
-	_ store.ClientStore            = (*DB)(nil)
-	_ store.SessionStore           = (*DB)(nil)
-	_ store.EphemeralStore         = (*DB)(nil)
-	_ store.KeyStore               = (*DB)(nil)
-	_ store.EmailTokenStore        = (*DB)(nil)
-	_ store.RefreshStore           = (*DB)(nil)
-	_ store.TotpStore              = (*DB)(nil)
-	_ store.FederatedIdentityStore = (*DB)(nil)
-	_ store.SessionToucher         = (*DB)(nil)
-	_ store.RuntimeCleaner         = (*DB)(nil)
-	_ store.PasswordResetter       = (*DB)(nil)
+	_ store.UserStore                = (*DB)(nil)
+	_ store.ClientStore              = (*DB)(nil)
+	_ store.SessionStore             = (*DB)(nil)
+	_ store.EphemeralStore           = (*DB)(nil)
+	_ store.KeyStore                 = (*DB)(nil)
+	_ store.EmailTokenStore          = (*DB)(nil)
+	_ store.RefreshStore             = (*DB)(nil)
+	_ store.TotpStore                = (*DB)(nil)
+	_ store.FederatedIdentityStore   = (*DB)(nil)
+	_ store.SessionToucher           = (*DB)(nil)
+	_ store.RuntimeCleaner           = (*DB)(nil)
+	_ store.PasswordResetter         = (*DB)(nil)
+	_ store.UnverifiedAccountClaimer = (*DB)(nil)
+	_ store.VerifiedEmailSetter      = (*DB)(nil)
+	_ store.TOTPDisabler             = (*DB)(nil)
 )
 
 func applyPoolConfig(poolCfg *pgxpool.Config, cfg PoolConfig) {

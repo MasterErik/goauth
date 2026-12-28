@@ -1,4 +1,16 @@
 # AGENTS.md — goAuth Project Code Requirements
+## Antigravity & Gemini 4 Neon Guardrails
+- Default effort: Neon High. Never switch effort level mid-chat (resets KV cache).
+- Subagents for screenshots/video: use flash, never XHigh.
+- Avoid SSE unexpected EOF silence cliff:
+  - <= 4-5 KB (~80-100 lines) per write_file for Cyrillic / Russian Markdown / HTML (split with Append: true or skeleton + edit_file).
+  - <= 6-7 KB (~140-160 lines) per write_file for ASCII code.
+  - <= 3-4 KB for inline scripts in run_command (write longer scripts to a file first).
+  - Strictly one large write_file per turn.
+- Keep every rule file (AGENTS.md, rules/*.md) and every SKILL.md under 20 KB (hard silent truncation at 24,000 bytes; move large tables to references/).
+- Run /compact around 350K-420K on Neon High (120K on XHigh).
+- Windows 10/11 only: run_command uses Windows PowerShell 5.1 (no && or ??), verify python is not WindowsApps stub, check .git/config for worktreeConfig = true.
+- Never weaken or delete failing tests or working features just to make a check pass; prefer the smallest complete diff without speculative wrappers.
 
 Библиотека авторизации и OIDC-провайдера на Go: локальный вход, брокер
 внешних OAuth2-провайдеров, OIDC поверх zitadel, встроенный Web UI.
@@ -85,7 +97,7 @@ db/                # schema.sql + atlas.hcl (без docker-compose: локаль
 
 - Пароли: argon2id, PHC-строка с параметрами внутри (`$argon2id$v=19$m=…,t=…,p=…$…`), rehash при логине; длина входа ограничена (256 байт) ДО хеширования; параллельные вычисления ограничены канальным семафором (дефолт cap=2); несуществующий пользователь — dummy-verify теми же параметрами; наружу один generic-error.
 - Конверт шифрования: AES-256-GCM `version|key_id|nonce|ct`, AAD = таблица|колонка|id строки (для однофайловых секретов — purpose), субключи на назначения через HKDF из мастер-ключа; ротация мастер-ключа — новый `key_id`.
-- Account linking строгий: существующий аккаунт линкуется только при локальном `email_verified=true` И доверенном провайдере с `email_verified=true`; email от Facebook для линковки не доверяется никогда (только новый аккаунт) — защита от pre-hijacking.
+- Account linking строгий: существующий аккаунт линкуется только при доверенном провайдере с `email_verified=true`; если локально `email_verified=false`, атомарно сбрасываются пароль, TOTP, backup-коды, email-токены, сессии и refresh (`ClaimUnverifiedAccount`); email от Facebook для линковки не доверяется никогда (только новый аккаунт) — защита от pre-hijacking. Self-service привязка в `/profile`: аккаунты с email — только при `email_verified=true`; уже зарегистрированные email-less аккаунты (`email_normalized IS NULL`) — разрешено с автозаполнением подтверждённого email при отсутствии конфликта.
 - Upstream OAuth2: `state`/PKCE verifier/`nonce` — в зашифрованной `__Host-`-cookie (Secure, HttpOnly, SameSite=Lax, Path=/), не в БД; state сверяется constant-time ДО обмена кода; проверяются `nonce`, `iss`, `aud`, `exp`, подпись RS256/JWKS.
 - OIDC: issuer только из конфига, никогда из `Host`; `redirect_uri`/`post_logout_redirect_uri` — точные строки из зарегистрированных; auth code — только hash, TTL ≤ 60 с, одноразовое атомарное погашение, повторное предъявление отзывает выданную refresh-семью; PKCE S256 обязателен.
 - Токены: access JWT TTL 15 мин, `aud`/`iss` из конфига, `sub` — непрозрачный случайный (НЕ `id BIGINT`); denylist нет — отзыв действует по истечении ≤15 мин (зафиксировано в SECURITY.md). Известное отклонение: zitadel хардкодит `typ=JWT` вместо RFC 9068 `at+jwt` — не «чинить» ожиданием `at+jwt`, см. SECURITY.md.
@@ -93,7 +105,7 @@ db/                # schema.sql + atlas.hcl (без docker-compose: локаль
 - Сессии: cookie `__Host-`, в БД только hash id, ротация при логине и после 2FA, absolute 24 ч / idle 12 ч. Soft-delete (`deleted_at`) одной транзакцией отзывает сессии и refresh-семьи; уникальность активного email — partial unique `WHERE deleted_at IS NULL`.
 - 2FA (TOTP): секрет конвертом, `totp_enabled` только после подтверждающего кода; anti-replay по последнему time-step; счётчик неудач + блокировка на пользователя (дефолт 5 / 15 мин); backup-коды — только hash, погашение атомарное.
 - Rate limiting: `/login`, `/login/2fa`, `/register`, `/password-reset` — по IP И аккаунту/email; `/token` — по `client_id`, не по IP; IPv6 по /64; реальный IP только от доверенных прокси из конфига; без тикера, вытеснение только полностью восстановленных лимитеров.
-- HTTP: таймауты `http.Server` из конфига, `MaxBytesReader` на всех телах (oversized → 413 на своих страницах и `/oauth/token`), CSRF-origin проверка POST, CSP без inline-скриптов (`frame-ancestors 'none'`, `Referrer-Policy: no-referrer`), `Cache-Control: no-store` на `/token`, `/profile` и страницах с `otpauth://`.
+- HTTP: таймауты `http.Server` из конфига, `MaxBytesReader` на всех телах (oversized → 413 на своих страницах и `/oauth/token`), CSRF-origin проверка POST, CSP без inline-скриптов (`frame-ancestors 'none'`, `Referrer-Policy: no-referrer`), `Cache-Control: no-store` на `/token`, `/login`, `/profile` и страницах с `otpauth://`/резервными кодами.
 - Секреты (`APP_MASTER_KEY`, `DATABASE_URL`, `TELEGRAM_BOT_TOKEN`) — только из env/secret store; в репозиторий и логи не попадают. Каждая новая поверхность — запись в `docs/SECURITY.md` до мержа.
 
 ## База данных
@@ -127,3 +139,24 @@ db/                # schema.sql + atlas.hcl (без docker-compose: локаль
 - main — стабильная ветка; Conventional commits. Секреты не коммитятся (`.gitignore`: `.env*`, бинари, локальные планы).
 - Pre-commit: `make check` (или эквиваленты выше).
 
+<!-- pane-agent-context:start -->
+## Pane
+
+This repository is used with [Pane](https://runpane.com). Drive it with the CLI or the `pane` MCP server.
+
+Pane: one per feature (one worktree, one branch). Before creating one, find the feature's Pane (`runpane panes list --json`, match the branch) and create one only when none exists. Tab: reviews, review reruns, QA, fixes and follow-ups for a feature go in new tabs in its Pane (`runpane panels create --pane <id>`), never a new Pane or a plain `git worktree`. With the MCP tools, open a tab with `panels_create`, or `agents_start` with `pane`.
+
+When you need the person (a choice, an approval, a short answer), call the `notify` MCP tool (or `runpane notify`) instead of asking in the terminal. If it returns `waiting`, call it again with `resume`; if it returns `unavailable`, ask in the terminal. Claude's own card (AskUserQuestion) is only for a quick question in the chat the person is typing in, about their latest message, that steers only this turn; everything else is an approval card, and Codex and other agents always use one. A worker in a Pane Session (`PANE_SESSION_DIR` set, `PANE_ORCHESTRATION_SESSION_ID` unset) doesn't call `notify`: it reports blocked to its orchestrator with `runpane report --state blocked --question "<question>"`. Its orchestrator relays that card with `runpane notify --relays <item> ...`, the answer goes straight to the worker's tab, and the orchestrator records it with `runpane inbox ack <item> --decision <D-n>`. For an API key, token or password, call `secrets_request` (or `runpane secrets request`), never `ask`; if that returns `unavailable`, ask the person to save it in Pane under Settings > Secrets. For a secret from 1Password, call `secrets_lease` (or `runpane secrets lease`) and wait; on `SECRET_LEASE_ENDED`, run the next step it names.
+
+To free disk or memory, run `runpane machine health` and delete only with `runpane machine cleanup` (a dry run until `--yes`), never `rm`. Put QA roots and test instances in the Pane's scratch folder (`$PANE_SCRATCH_DIR`).
+
+Loops: before `runpane loops create` or `loops update`, read its `--help`. A loop runs while the person is away, so it reaches them only through cards that wait, keeps a ledger so it never repeats itself, and keeps its prompt in a file. To put a Session loop's Session away, pause it with `runpane sessions pause`: its loops keep running and each run starts its agent again; archiving it pauses its loops.
+
+CLI: `npm i -g runpane` (or `npx --yes runpane@latest`), then `runpane doctor --json`. Full command reference: `runpane agent-context --json`.
+
+Devices: the `device_*` MCP tools (or `runpane devices`) open an iOS simulator or Android emulator as a tab in the calling Pane, then drive it. `runpane docs read --doc docs/DEVICES.md` has the rest.
+
+Browser work in Pane: for any work in a web page (opening it, reading a signed-in page, clicking, typing, screenshots, checking your own change), use Pane's browser tools, browser_* or runpane browser. They drive Pane's browser, which is shared with the person and signed in as them. Use another browser tool (Claude in Chrome, Playwright MCP, a Playwright or Puppeteer script, curl on a page that needs sign-in) only when browser_* is unavailable, when it fails twice on the same step, or when the person names that tool. Public pages you only need to read may use web fetch.
+
+MCP: packaged Pane registers a stdio server named `pane` with Claude Code, Codex, and Cursor. Check the connection with `claude mcp list`, `codex mcp list`, or `agent mcp list`. Cursor may ask you to enable `pane` with `agent mcp enable pane`. If tools are missing, add it in the agent's MCP settings: Claude Code `claude mcp add --scope user pane -- npx --yes runpane@latest mcp`; Codex (`~/.codex/config.toml`) table `[mcp_servers.pane]` with `command = "npx"` and `args = ["--yes", "runpane@latest", "mcp"]`; Cursor (`~/.cursor/mcp.json`) uses `mcpServers.pane` with the same `npx` command and args; any other stdio client uses them too.
+<!-- pane-agent-context:end -->

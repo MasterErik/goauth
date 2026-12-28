@@ -55,6 +55,11 @@ type OAuthProvider struct {
 	// upstream-провайдера (вместо случайного). Конфликт subject'а с
 	// существующим sub всплывает как обычная ошибка CreateUser (wrapped).
 	SubjectAsLocalSub bool
+	// AllowSignupWithoutEmail разрешает создать новый аккаунт без email
+	// при первом входе, если провайдер email не отдаёт (например Telegram).
+	// Такой аккаунт хранит email_normalized=NULL и не участвует в
+	// авто-линковке по email; единственный ключ входа — (provider, subject).
+	AllowSignupWithoutEmail bool
 }
 
 // FederatedIdentityStore — алиас store.FederatedIdentityStore для обратной совместимости.
@@ -211,12 +216,13 @@ func (s *AuthService) BeginOAuthFlowForRequest(_ context.Context, providerID, re
 
 // BeginOAuthLinkFlow стартует authorize-флоу привязки внешнего провайдера
 // к текущему аутентифицированному пользователю (из /profile). Доступно
-// только активным пользователям с подтверждённым email.
+// активным пользователям с подтверждённым email, а также уже
+// зарегистрированным аккаунтам без email (email_normalized IS NULL).
 func (s *AuthService) BeginOAuthLinkFlow(ctx context.Context, providerID, userSub string) (authURL, cookieValue string, err error) {
 	if s.cfg.Federated == nil {
 		return "", "", ErrFederatedStoreUnavailable
 	}
-	if _, err := s.verifiedActiveUserBySub(ctx, userSub); err != nil {
+	if _, err := s.linkableActiveUserBySub(ctx, userSub); err != nil {
 		return "", "", err
 	}
 	return s.beginOAuthState(providerID, "", userSub)
@@ -370,7 +376,7 @@ func constantTimeStringEqual(a, b string) bool {
 	return subtle.ConstantTimeCompare([]byte(a), []byte(b)) == 1
 }
 
-func (s *AuthService) verifiedActiveUserBySub(ctx context.Context, userSub string) (store.User, error) {
+func (s *AuthService) linkableActiveUserBySub(ctx context.Context, userSub string) (store.User, error) {
 	if strings.TrimSpace(userSub) == "" {
 		return store.User{}, fmt.Errorf("%w: empty user sub", ErrOAuthLinkingDenied)
 	}
@@ -381,7 +387,14 @@ func (s *AuthService) verifiedActiveUserBySub(ctx context.Context, userSub strin
 		}
 		return store.User{}, fmt.Errorf("broker: oauth link user lookup: %w", err)
 	}
-	if u.DeletedAt != nil || !u.EmailVerified {
+	if u.DeletedAt != nil {
+		return store.User{}, fmt.Errorf("%w: user deleted", ErrOAuthLinkingDenied)
+	}
+	// Аккаунт с заданным email обязан иметь email_verified=true (защита от
+	// pre-hijacking); уже зарегистрированный email-less аккаунт (например
+	// Telegram с email_normalized IS NULL) может привязать Google/GitHub.
+	hasEmail := u.EmailNormalized != nil && *u.EmailNormalized != ""
+	if hasEmail && !u.EmailVerified {
 		return store.User{}, fmt.Errorf("%w: email verification required", ErrOAuthLinkingDenied)
 	}
 	return u, nil
@@ -449,9 +462,11 @@ func (s *AuthService) HandleOAuthCallback(ctx context.Context, providerID, code,
 
 // HandleOAuthLinkCallback завершает self-service привязку внешнего провайдера
 // к текущему аутентифицированному пользователю: сверяет LinkSub в state-cookie
-// с currentUserSub constant-time, подтверждает активность и email_verified
-// пользователя и сохраняет привязку (работает и для email-less провайдеров
-// вроде Telegram).
+// с currentUserSub constant-time, подтверждает активность пользователя
+// (email_verified=true для аккаунтов с email, либо email_normalized IS NULL
+// для уже зарегистрированных email-less аккаунтов) и сохраняет привязку.
+// Если email-less аккаунт привязывает доверенного провайдера с подтверждённым
+// email, свободный email автоматически закрепляется за этим аккаунтом.
 func (s *AuthService) HandleOAuthLinkCallback(ctx context.Context, providerID, code, state, stateCookie, currentUserSub string) error {
 	if s.cfg.Federated == nil {
 		return ErrFederatedStoreUnavailable
@@ -466,7 +481,7 @@ func (s *AuthService) HandleOAuthLinkCallback(ctx context.Context, providerID, c
 	if currentUserSub == "" || !constantTimeStringEqual(payload.LinkSub, currentUserSub) {
 		return fmt.Errorf("%w: link session mismatch", ErrOAuthLinkingDenied)
 	}
-	local, err := s.verifiedActiveUserBySub(ctx, currentUserSub)
+	local, err := s.linkableActiveUserBySub(ctx, currentUserSub)
 	if err != nil {
 		return err
 	}
@@ -481,6 +496,26 @@ func (s *AuthService) HandleOAuthLinkCallback(ctx context.Context, providerID, c
 	} else if !errors.Is(err, store.ErrNotFound) {
 		return fmt.Errorf("broker: federated lookup: %w", err)
 	}
+
+	hasEmail := local.EmailNormalized != nil && *local.EmailNormalized != ""
+	if !hasEmail && claims.Email != "" && claims.EmailVerified && trustedForLinking(providerID, p) {
+		if other, err := s.cfg.Users.UserByEmail(ctx, claims.Email); err == nil {
+			if other.ID != local.ID {
+				return fmt.Errorf("broker: email already linked to another user: %w", store.ErrConflict)
+			}
+		} else if !errors.Is(err, store.ErrNotFound) {
+			return fmt.Errorf("broker: email conflict lookup: %w", err)
+		}
+		if setter, ok := s.verifiedEmailSetter(); ok {
+			if err := setter.SetUserVerifiedEmail(ctx, local.ID, claims.Email); err != nil {
+				if errors.Is(err, store.ErrEmailExists) {
+					return fmt.Errorf("broker: email already linked to another user: %w", store.ErrConflict)
+				}
+				return fmt.Errorf("broker: set verified email: %w", err)
+			}
+		}
+	}
+
 	if err := s.cfg.Federated.LinkFederatedIdentity(ctx, local.ID, providerID, claims.Subject); err != nil {
 		return fmt.Errorf("broker: link federated identity: %w", err)
 	}
@@ -874,10 +909,13 @@ func trustedForLinking(providerID string, p OAuthProvider) bool {
 //
 //  1. привязка (provider,subject) уже есть -> тот пользователь (email не нужен);
 //  2. нет привязки, email есть и локальный пользователь существует:
-//     линковка только при local.EmailVerified && providerVerified &&
-//     trustedForLinking; иначе ErrOAuthLinkingDenied (pre-hijacking);
-//  3. нет привязки и нет локального: новый аккаунт (email обязателен),
-//     email_verified локально := providerVerified && trustedForLinking.
+//     линковка только при providerVerified && trustedForLinking
+//     (см. linkLocalAccount; если локальный email не подтверждён — атомарно
+//     сбрасываются пароль, TOTP, backup-коды, email-токены, сессии и refresh);
+//     иначе *LinkingDeniedError (wraps ErrOAuthLinkingDenied);
+//  3. нет привязки и нет локального: новый аккаунт (без email только при
+//     p.AllowSignupWithoutEmail), email_verified локально :=
+//     providerVerified && trustedForLinking.
 //
 // Во всех успешных ветках — finishLogin (2FA-прерывание при включённом TOTP).
 func (s *AuthService) resolveFederatedLogin(ctx context.Context, providerID string, p OAuthProvider, claims upstreamClaims, requestID string) (LoginResult, error) {
@@ -893,22 +931,15 @@ func (s *AuthService) resolveFederatedLogin(ctx context.Context, providerID stri
 	trusted := trustedForLinking(providerID, p)
 	if claims.Email != "" {
 		if local, err := s.cfg.Users.UserByEmail(ctx, claims.Email); err == nil {
-			if !local.EmailVerified || !claims.EmailVerified || !trusted {
-				return LoginResult{}, fmt.Errorf("%w: local_verified=%v provider_verified=%v trusted=%v",
-					ErrOAuthLinkingDenied, local.EmailVerified, claims.EmailVerified, trusted)
-			}
-			if err := s.cfg.Federated.LinkFederatedIdentity(ctx, local.ID, providerID, claims.Subject); err != nil {
-				return LoginResult{}, fmt.Errorf("broker: link federated identity: %w", err)
-			}
-			return s.finishLogin(ctx, authUserFromStore(local), requestID)
+			return s.linkLocalAccount(ctx, local, providerID, claims, trusted, requestID)
 		} else if !errors.Is(err, store.ErrNotFound) {
 			return LoginResult{}, fmt.Errorf("broker: lookup local user: %w", err)
 		}
 	}
 
-	// Новый аккаунт: email обязателен (CreateUser требует email_normalized;
-	// federated-only без email store на HEAD не умеет).
-	if claims.Email == "" {
+	// Новый аккаунт: без email разрешён только при AllowSignupWithoutEmail
+	// (например Telegram); email_normalized сохраняется как NULL.
+	if claims.Email == "" && !p.AllowSignupWithoutEmail {
 		return LoginResult{}, ErrOAuthEmailRequired
 	}
 	// Пароль не задаём (PasswordHash == "" сохраняется как NULL в БД):
@@ -921,16 +952,10 @@ func (s *AuthService) resolveFederatedLogin(ctx context.Context, providerID stri
 	}
 	user, err := s.cfg.Users.CreateUser(ctx, newUser)
 	if err != nil {
-		if errors.Is(err, store.ErrEmailExists) {
+		if claims.Email != "" && errors.Is(err, store.ErrEmailExists) {
 			// Гонка создания: перепроверяем линковку однократно.
 			if local, lerr := s.cfg.Users.UserByEmail(ctx, claims.Email); lerr == nil {
-				if !local.EmailVerified || !claims.EmailVerified || !trusted {
-					return LoginResult{}, fmt.Errorf("%w: race recheck denied", ErrOAuthLinkingDenied)
-				}
-				if lerr := s.cfg.Federated.LinkFederatedIdentity(ctx, local.ID, providerID, claims.Subject); lerr != nil {
-					return LoginResult{}, fmt.Errorf("broker: link federated identity: %w", lerr)
-				}
-				return s.finishLogin(ctx, authUserFromStore(local), requestID)
+				return s.linkLocalAccount(ctx, local, providerID, claims, trusted, requestID)
 			}
 		}
 		return LoginResult{}, fmt.Errorf("broker: create oauth user: %w", err)
@@ -940,13 +965,103 @@ func (s *AuthService) resolveFederatedLogin(ctx context.Context, providerID stri
 	if err := s.cfg.Federated.LinkFederatedIdentity(ctx, user.ID, providerID, claims.Subject); err != nil {
 		return LoginResult{}, fmt.Errorf("broker: link federated identity: %w", err)
 	}
-	if claims.EmailVerified && trusted {
+	if claims.Email != "" && claims.EmailVerified && trusted {
 		if err := s.cfg.Users.SetEmailVerified(ctx, user.ID); err != nil {
 			return LoginResult{}, fmt.Errorf("broker: mark oauth email verified: %w", err)
 		}
 		user.EmailVerified = true
 	}
 	return s.finishLogin(ctx, authUserFromStore(user), requestID)
+}
+
+func (s *AuthService) unverifiedClaimer() (store.UnverifiedAccountClaimer, bool) {
+	if c, ok := s.cfg.Users.(store.UnverifiedAccountClaimer); ok {
+		return c, true
+	}
+	if c, ok := s.cfg.Federated.(store.UnverifiedAccountClaimer); ok {
+		return c, true
+	}
+	return nil, false
+}
+
+func (s *AuthService) verifiedEmailSetter() (store.VerifiedEmailSetter, bool) {
+	if setter, ok := s.cfg.Users.(store.VerifiedEmailSetter); ok {
+		return setter, true
+	}
+	return nil, false
+}
+
+// linkLocalAccount привязывает внешнюю идентичность к существующему
+// локальному аккаунту с тем же email. Владение email доказывает доверенный
+// провайдер (email_verified=true). Если локальный email не подтверждён,
+// аккаунт мог быть заранее заведён атакующим (pre-hijacking): атомарно
+// заменяется пароль на случайный, сбрасывается TOTP и резервные коды,
+// отзываются email-токены, сессии, refresh-семьи и pending-2FA, затем
+// привязывается провайдер и выставляется email_verified=true.
+func (s *AuthService) linkLocalAccount(ctx context.Context, local store.User, providerID string, claims upstreamClaims, trusted bool, requestID string) (LoginResult, error) {
+	if !claims.EmailVerified || !trusted {
+		return LoginResult{}, &LinkingDeniedError{
+			LocalVerified:    local.EmailVerified,
+			ProviderVerified: claims.EmailVerified,
+			Trusted:          trusted,
+		}
+	}
+	if !local.EmailVerified {
+		placeholder, err := crypto.RandomToken(32)
+		if err != nil {
+			return LoginResult{}, fmt.Errorf("broker: reset unverified account password: %w", err)
+		}
+		phc, err := s.hasher.Hash(ctx, placeholder)
+		if err != nil {
+			return LoginResult{}, fmt.Errorf("broker: reset unverified account password: %w", err)
+		}
+		if claimer, ok := s.unverifiedClaimer(); ok {
+			if err := claimer.ClaimUnverifiedAccount(ctx, local.ID, phc, providerID, claims.Subject); err != nil {
+				if errors.Is(err, store.ErrNotFound) {
+					// TOCTOU: пользователь мог подтвердить email во время Argon2id-хэширования.
+					// Перечитываем актуальное состояние — если email уже подтверждён, линкуем без сброса.
+					reloaded, rerr := s.cfg.Users.UserByID(ctx, local.ID)
+					if rerr != nil {
+						return LoginResult{}, fmt.Errorf("broker: reload user after claim miss: %w", rerr)
+					}
+					if reloaded.EmailVerified {
+						if err := s.cfg.Federated.LinkFederatedIdentity(ctx, reloaded.ID, providerID, claims.Subject); err != nil {
+							return LoginResult{}, fmt.Errorf("broker: link federated identity: %w", err)
+						}
+						return s.finishLogin(ctx, authUserFromStore(reloaded), requestID)
+					}
+				}
+				return LoginResult{}, fmt.Errorf("broker: claim unverified account: %w", err)
+			}
+			s.purgeUserPending(local.ID)
+		} else {
+			if err := s.cfg.Users.UpdatePasswordHash(ctx, local.ID, phc); err != nil {
+				return LoginResult{}, fmt.Errorf("broker: reset unverified account password: %w", err)
+			}
+			if disabler, ok := s.totpDisabler(); ok {
+				if err := disabler.DisableTOTP(ctx, local.ID); err != nil {
+					return LoginResult{}, fmt.Errorf("broker: reset unverified account totp: %w", err)
+				}
+			}
+			if err := s.revokeAll(ctx, local.ID); err != nil {
+				return LoginResult{}, err
+			}
+			if err := s.cfg.Federated.LinkFederatedIdentity(ctx, local.ID, providerID, claims.Subject); err != nil {
+				return LoginResult{}, fmt.Errorf("broker: link federated identity: %w", err)
+			}
+			if err := s.cfg.Users.SetEmailVerified(ctx, local.ID); err != nil {
+				return LoginResult{}, fmt.Errorf("broker: mark linked email verified: %w", err)
+			}
+		}
+		local.EmailVerified = true
+		local.TotpEnabled = false
+		local.TotpSecretEnc = nil
+		return s.finishLogin(ctx, authUserFromStore(local), requestID)
+	}
+	if err := s.cfg.Federated.LinkFederatedIdentity(ctx, local.ID, providerID, claims.Subject); err != nil {
+		return LoginResult{}, fmt.Errorf("broker: link federated identity: %w", err)
+	}
+	return s.finishLogin(ctx, authUserFromStore(local), requestID)
 }
 
 // OAuthStateCookieFromRequest достаёт значение state-cookie из запроса

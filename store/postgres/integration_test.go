@@ -1560,3 +1560,138 @@ func TestCleanupExpiredSessions(t *testing.T) {
 		t.Errorf("live session must survive cleanup, rows = %d", n)
 	}
 }
+
+// TestCreateUserWithoutEmail: пустой email сохраняется как NULL, поэтому
+// несколько аккаунтов без email (Telegram) не конфликтуют по partial unique.
+func TestCreateUserWithoutEmail(t *testing.T) {
+	ctx := context.Background()
+	a, err := testDB.CreateUser(ctx, store.NewUser{PasswordHash: "x"})
+	if err != nil {
+		t.Fatalf("create user without email: %v", err)
+	}
+	b, err := testDB.CreateUser(ctx, store.NewUser{PasswordHash: "x"})
+	if err != nil {
+		t.Fatalf("second user without email must not conflict: %v", err)
+	}
+	if a.EmailNormalized != nil || b.EmailNormalized != nil {
+		t.Fatalf("email must be NULL, got %v %v", a.EmailNormalized, b.EmailNormalized)
+	}
+}
+
+// TestClaimUnverifiedAccountTx проверяет атомарный сброс пароля, TOTP,
+// резервных кодов, email-токенов, сессий, refresh-семей, привязку провайдера
+// и подтверждение email.
+func TestClaimUnverifiedAccountTx(t *testing.T) {
+	ctx := context.Background()
+	u := mustCreateUser(t, uniqueEmail("claim-unverified"))
+	if err := testDB.SetTOTPSecret(ctx, u.ID, []byte("enc-secret")); err != nil {
+		t.Fatalf("set totp secret: %v", err)
+	}
+	if err := testDB.EnableTOTP(ctx, u.ID); err != nil {
+		t.Fatalf("enable totp: %v", err)
+	}
+	backupHash := store.HashToken("BACKUP-1")
+	if err := testDB.SetBackupCodeHashes(ctx, u.ID, [][]byte{backupHash}); err != nil {
+		t.Fatalf("set backup codes: %v", err)
+	}
+	emailTok, err := testDB.Issue(ctx, u.ID, store.KindConfirmEmail)
+	if err != nil {
+		t.Fatalf("issue email token: %v", err)
+	}
+	sessTok := "claim-sess-" + u.Sub
+	if _, err := testDB.CreateSession(ctx, store.NewSession{
+		TokenHash: store.HashToken(sessTok), Sub: u.Sub,
+		AuthTime: time.Now(), ExpiresAt: time.Now().Add(time.Hour),
+	}); err != nil {
+		t.Fatalf("create session: %v", err)
+	}
+	_, refTok, err := testDB.CreateRefreshFamily(ctx, u.ID, time.Hour)
+	if err != nil {
+		t.Fatalf("create refresh: %v", err)
+	}
+
+	if err := testDB.ClaimUnverifiedAccount(ctx, u.ID, "$argon2id$replaced", "google", "sub-claim-"+u.Sub); err != nil {
+		t.Fatalf("ClaimUnverifiedAccount: %v", err)
+	}
+	got, err := testDB.UserByID(ctx, u.ID)
+	if err != nil {
+		t.Fatalf("UserByID: %v", err)
+	}
+	if !got.EmailVerified || got.TotpEnabled || len(got.TotpSecretEnc) != 0 {
+		t.Fatalf("after claim: email_verified=%v totp_enabled=%v secret_len=%d",
+			got.EmailVerified, got.TotpEnabled, len(got.TotpSecretEnc))
+	}
+	if got.PasswordHash == nil || *got.PasswordHash != "$argon2id$replaced" {
+		t.Fatalf("password_hash = %v, want replaced", got.PasswordHash)
+	}
+	if err := testDB.ConsumeBackupCode(ctx, u.ID, backupHash); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("backup code must be deleted, got %v", err)
+	}
+	if _, err := testDB.Consume(ctx, store.KindConfirmEmail, emailTok); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("email token must be revoked, got %v", err)
+	}
+	if _, err := testDB.SessionByTokenHash(ctx, store.HashToken(sessTok)); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("session must be revoked, got %v", err)
+	}
+	if _, _, err := testDB.RotateRefreshToken(ctx, refTok, time.Hour, 0); err == nil {
+		t.Fatal("refresh token must be revoked")
+	}
+	linked, err := testDB.UserByFederatedIdentity(ctx, "google", "sub-claim-"+u.Sub)
+	if err != nil || linked.ID != u.ID {
+		t.Fatalf("UserByFederatedIdentity: user=%+v err=%v", linked, err)
+	}
+
+	// Повторный claim на уже подтверждённом аккаунте (TOCTOU-защита) возвращает
+	// ErrNotFound и не трогает пароль.
+	if err := testDB.ClaimUnverifiedAccount(ctx, u.ID, "$argon2id$should-not-overwrite", "github", "sub-gh-"+u.Sub); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("ClaimUnverifiedAccount on verified user = %v, want ErrNotFound", err)
+	}
+	afterSecond, err := testDB.UserByID(ctx, u.ID)
+	if err != nil || afterSecond.PasswordHash == nil || *afterSecond.PasswordHash != "$argon2id$replaced" {
+		t.Fatalf("verified user password must stay intact, got %+v err=%v", afterSecond.PasswordHash, err)
+	}
+}
+
+// TestSetUserVerifiedEmailAndDisableTOTP проверяет заполнение email у
+// email-less пользователя, конфликт дублирующего email и отключение TOTP.
+func TestSetUserVerifiedEmailAndDisableTOTP(t *testing.T) {
+	ctx := context.Background()
+	u, err := testDB.CreateUser(ctx, store.NewUser{PasswordHash: "x"})
+	if err != nil {
+		t.Fatalf("create email-less user: %v", err)
+	}
+	otherEmail := uniqueEmail("taken")
+	_ = mustCreateUser(t, otherEmail)
+	if err := testDB.SetUserVerifiedEmail(ctx, u.ID, otherEmail); !errors.Is(err, store.ErrEmailExists) {
+		t.Fatalf("expected ErrEmailExists on duplicate email, got %v", err)
+	}
+	freshEmail := uniqueEmail("claimed")
+	if err := testDB.SetUserVerifiedEmail(ctx, u.ID, freshEmail); err != nil {
+		t.Fatalf("SetUserVerifiedEmail: %v", err)
+	}
+	got, err := testDB.UserByID(ctx, u.ID)
+	if err != nil || got.EmailNormalized == nil || *got.EmailNormalized != freshEmail || !got.EmailVerified {
+		t.Fatalf("user after SetUserVerifiedEmail: %+v err=%v", got, err)
+	}
+
+	if err := testDB.SetTOTPSecret(ctx, u.ID, []byte("enc")); err != nil {
+		t.Fatalf("SetTOTPSecret: %v", err)
+	}
+	if err := testDB.EnableTOTP(ctx, u.ID); err != nil {
+		t.Fatalf("EnableTOTP: %v", err)
+	}
+	bHash := store.HashToken("BACKUP-DISABLE")
+	if err := testDB.SetBackupCodeHashes(ctx, u.ID, [][]byte{bHash}); err != nil {
+		t.Fatalf("SetBackupCodeHashes: %v", err)
+	}
+	if err := testDB.DisableTOTP(ctx, u.ID); err != nil {
+		t.Fatalf("DisableTOTP: %v", err)
+	}
+	got, err = testDB.UserByID(ctx, u.ID)
+	if err != nil || got.TotpEnabled || len(got.TotpSecretEnc) != 0 {
+		t.Fatalf("after DisableTOTP: %+v err=%v", got, err)
+	}
+	if err := testDB.ConsumeBackupCode(ctx, u.ID, bHash); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("backup code must be cleared after DisableTOTP, got %v", err)
+	}
+}

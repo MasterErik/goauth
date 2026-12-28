@@ -38,6 +38,18 @@ const (
 	oauthLinkMarkerCookieName = "goauth-oauth-link"
 )
 
+// Константы встроенного провайдера email и раскладок страницы входа.
+const (
+	// ProviderEmail — идентификатор встроенного провайдера входа по email и паролю
+	// в общем списке AuthProviders. Отсутствие ProviderEmail в AuthProviders
+	// отключает парольный вход и парольные маршруты (404).
+	ProviderEmail = "email"
+
+	LayoutStack          = "stack"
+	LayoutProvidersFirst = "providers-first"
+	LayoutCompact        = "compact"
+)
+
 // Дефолты.
 const (
 	defaultSessionIdleTTL      = 12 * time.Hour // prelude: idle 12ч
@@ -95,8 +107,19 @@ type Config struct {
 	AuthorizeRatePerMinute int
 	AuthorizeRateBurst     int
 
-	// OAuthProviders — id провайдеров для кнопок входа (ключи broker.Config.Providers).
+	// AuthProviders — упорядоченный общий список провайдеров входа
+	// (например []string{"email", "google", "github", "telegram"}).
+	// Встроенный идентификатор "email" включает вход/регистрацию/сброс/смену
+	// пароля; если "email" отсутствует в явно заданном AuthProviders, все
+	// парольные маршруты отвечают 404. Если AuthProviders пуст, для обратной
+	// совместимости строится ["email", OAuthProviders...].
+	AuthProviders []string
+	// OAuthProviders — устаревший способ задания только внешних OAuth-провайдеров
+	// (используется как fallback, если AuthProviders пуст).
 	OAuthProviders []string
+	// LoginLayout — раскладка страницы входа: "stack" (дефолт),
+	// "providers-first" или "compact".
+	LoginLayout string
 
 	// SessionToucher — опциональный расширенный SessionStore с touch и
 	// одиночным отзывом (реализация store/postgres). nil => idle-таймаут
@@ -155,6 +178,13 @@ type EmailConfirmationResender interface {
 	ResendEmailConfirmation(ctx context.Context, email string) error
 }
 
+// TOTPManager — опциональный потребительский интерфейс управления 2FA из
+// профиля (отключение TOTP и перевыпуск резервных кодов). Реализуется *broker.AuthService.
+type TOTPManager interface {
+	DisableTOTP(ctx context.Context, sub, code string) error
+	RegenerateBackupCodes(ctx context.Context, sub, totpCode string) ([]string, error)
+}
+
 // LoginSeam — потребительский интерфейс web над login-seam OP:
 // методы по фактическим вызовам handlers.go. Реализуется *oidc.Storage.
 type LoginSeam interface {
@@ -171,6 +201,7 @@ var (
 	_ BrokerService             = (*broker.AuthService)(nil)
 	_ OAuthLinker               = (*broker.AuthService)(nil)
 	_ EmailConfirmationResender = (*broker.AuthService)(nil)
+	_ TOTPManager               = (*broker.AuthService)(nil)
 	_ LoginSeam                 = (*oidc.Storage)(nil)
 )
 
@@ -236,6 +267,10 @@ type normalizedConfig struct {
 	tokenRateBurst      int
 	authorizeRatePerMin int
 	authorizeRateBurst  int
+	authProviders       []string
+	oauthProviders      []string
+	emailEnabled        bool
+	loginLayout         string
 	now                 func() time.Time
 }
 
@@ -246,6 +281,42 @@ func normalizeConfig(cfg Config) (normalizedConfig, error) {
 	}
 	if cfg.BaseURL == "" {
 		return nc, fmt.Errorf("%w: base URL is required", ErrInvalidConfig)
+	}
+	layout := strings.ToLower(strings.TrimSpace(cfg.LoginLayout))
+	if layout == "" {
+		layout = LayoutStack
+	}
+	switch layout {
+	case LayoutStack, LayoutProvidersFirst, LayoutCompact:
+		nc.loginLayout = layout
+	default:
+		return nc, fmt.Errorf("%w: invalid login layout %q", ErrInvalidConfig, cfg.LoginLayout)
+	}
+	rawProviders := cfg.AuthProviders
+	if len(rawProviders) == 0 {
+		rawProviders = make([]string, 0, 1+len(cfg.OAuthProviders))
+		rawProviders = append(rawProviders, ProviderEmail)
+		rawProviders = append(rawProviders, cfg.OAuthProviders...)
+	}
+	seenProv := map[string]bool{}
+	for _, id := range rawProviders {
+		id = strings.TrimSpace(id)
+		if id == "" {
+			continue
+		}
+		if strings.EqualFold(id, ProviderEmail) {
+			id = ProviderEmail
+		}
+		if seenProv[id] {
+			continue
+		}
+		seenProv[id] = true
+		nc.authProviders = append(nc.authProviders, id)
+		if id == ProviderEmail {
+			nc.emailEnabled = true
+		} else {
+			nc.oauthProviders = append(nc.oauthProviders, id)
+		}
 	}
 	nc.sessionIdleTTL = cfg.SessionIdleTTL
 	if nc.sessionIdleTTL == 0 {
@@ -308,25 +379,27 @@ func (s *Server) Mount(mux *http.ServeMux) {
 
 	// Публичные страницы.
 	mux.Handle("GET /login", formLimiter(sec(http.HandlerFunc(s.loginPage))))
-	mux.Handle("POST /login", loginSubmitLimiter(sec(http.HandlerFunc(s.loginSubmit))))
+	mux.Handle("POST /login", s.emailOnly(loginSubmitLimiter(sec(http.HandlerFunc(s.loginSubmit)))))
 	mux.Handle("POST /login/2fa", totpSubmitLimiter(sec(http.HandlerFunc(s.login2FA))))
-	mux.Handle("GET /register", formLimiter(sec(http.HandlerFunc(s.registerPage))))
-	mux.Handle("POST /register", authLimiter(sec(http.HandlerFunc(s.registerSubmit))))
-	mux.Handle("GET /confirm-email", confirmLimiter(sec(http.HandlerFunc(s.confirmEmailPage))))
-	mux.Handle("POST /confirm-email", confirmLimiter(sec(http.HandlerFunc(s.confirmEmailPage))))
-	mux.Handle("GET /resend-confirmation", formLimiter(sec(http.HandlerFunc(s.resendConfirmationPage))))
-	mux.Handle("POST /resend-confirmation", authLimiter(sec(http.HandlerFunc(s.resendConfirmationSubmit))))
-	mux.Handle("GET /password-reset", formLimiter(sec(http.HandlerFunc(s.resetRequestPage))))
-	mux.Handle("POST /password-reset", authLimiter(sec(http.HandlerFunc(s.resetRequestSubmit))))
-	mux.Handle("GET /password-reset/confirm", sec(http.HandlerFunc(s.resetConfirmPage)))
-	mux.Handle("POST /password-reset/confirm", authLimiter(sec(http.HandlerFunc(s.resetConfirmSubmit))))
+	mux.Handle("GET /register", s.emailOnly(formLimiter(sec(http.HandlerFunc(s.registerPage)))))
+	mux.Handle("POST /register", s.emailOnly(authLimiter(sec(http.HandlerFunc(s.registerSubmit)))))
+	mux.Handle("GET /confirm-email", s.emailOnly(confirmLimiter(sec(http.HandlerFunc(s.confirmEmailPage)))))
+	mux.Handle("POST /confirm-email", s.emailOnly(confirmLimiter(sec(http.HandlerFunc(s.confirmEmailPage)))))
+	mux.Handle("GET /resend-confirmation", s.emailOnly(formLimiter(sec(http.HandlerFunc(s.resendConfirmationPage)))))
+	mux.Handle("POST /resend-confirmation", s.emailOnly(authLimiter(sec(http.HandlerFunc(s.resendConfirmationSubmit)))))
+	mux.Handle("GET /password-reset", s.emailOnly(formLimiter(sec(http.HandlerFunc(s.resetRequestPage)))))
+	mux.Handle("POST /password-reset", s.emailOnly(authLimiter(sec(http.HandlerFunc(s.resetRequestSubmit)))))
+	mux.Handle("GET /password-reset/confirm", s.emailOnly(sec(http.HandlerFunc(s.resetConfirmPage))))
+	mux.Handle("POST /password-reset/confirm", s.emailOnly(authLimiter(sec(http.HandlerFunc(s.resetConfirmSubmit)))))
 
 	// Авторизованные (cookie-сессия).
 	mux.Handle("GET /{$}", sec(s.requireSession(s.homeRedirect)))
 	mux.Handle("GET /profile", sec(s.requireSession(s.profilePage)))
-	mux.Handle("POST /profile/change-password", profileLimiter(sec(s.requireSession(s.changePasswordSubmit))))
+	mux.Handle("POST /profile/change-password", s.emailOnly(profileLimiter(sec(s.requireSession(s.changePasswordSubmit)))))
 	mux.Handle("GET /profile/totp/setup", profileLimiter(sec(s.requireSession(s.totpSetupPage))))
 	mux.Handle("POST /profile/totp/confirm", profileLimiter(sec(s.requireSession(s.totpConfirmSubmit))))
+	mux.Handle("POST /profile/totp/disable", profileLimiter(sec(s.requireSession(s.totpDisableSubmit))))
+	mux.Handle("POST /profile/totp/backup-codes/regenerate", profileLimiter(sec(s.requireSession(s.totpRegenerateBackupCodesSubmit))))
 	mux.Handle("POST /profile/oauth/{provider}/link", profileLimiter(sec(s.requireSession(s.profileOAuthLinkBegin))))
 	mux.Handle("POST /logout", profileLimiter(sec(s.requireSession(s.logoutSubmit))))
 
@@ -381,12 +454,19 @@ func (s *Server) favicon(w http.ResponseWriter, _ *http.Request) {
 	w.WriteHeader(http.StatusNoContent)
 }
 
+func (s *Server) emailOnly(h http.Handler) http.Handler {
+	if s.cfg.emailEnabled {
+		return h
+	}
+	return http.HandlerFunc(s.notFound)
+}
+
 func (s *Server) allowedOAuthProvider(id string) (string, bool) {
 	id = strings.TrimSpace(id)
-	if id == "" {
+	if id == "" || id == ProviderEmail {
 		return "", false
 	}
-	for _, p := range s.cfg.cfg.OAuthProviders {
+	for _, p := range s.cfg.oauthProviders {
 		if p == id {
 			return p, true
 		}

@@ -76,7 +76,12 @@ func (db *DB) CreateUser(ctx context.Context, u store.NewUser) (store.User, erro
 		Sub             string
 		EmailNormalized *string
 		PasswordHash    *string
-	}{Sub: sub, EmailNormalized: &u.EmailNormalized, PasswordHash: passwordHash}
+	}{Sub: sub, PasswordHash: passwordHash}
+	// Пустой email => NULL (аккаунт без email, например Telegram); пустая
+	// строка нарушила бы partial unique index для второго такого аккаунта.
+	if u.EmailNormalized != "" {
+		param.EmailNormalized = &u.EmailNormalized
+	}
 	user, err := query[store.User](ctx, db.engine, stCreateUser, param)
 	if err != nil {
 		return store.User{}, fmt.Errorf("postgres: create user: %w", err)
@@ -116,6 +121,71 @@ func (db *DB) UserByID(ctx context.Context, userID int64) (store.User, error) {
 func (db *DB) SetEmailVerified(ctx context.Context, userID int64) error {
 	if err := db.exec(ctx, db.engine, stSetEmailVerified, struct{ ID int64 }{userID}); err != nil {
 		return fmt.Errorf("postgres: set email verified: %w", err)
+	}
+	return nil
+}
+
+// SetUserVerifiedEmail задаёт подтверждённый email аккаунту без email
+// (email_normalized IS NULL).
+func (db *DB) SetUserVerifiedEmail(ctx context.Context, userID int64, emailNormalized string) error {
+	param := struct {
+		ID    int64
+		Email string
+	}{ID: userID, Email: emailNormalized}
+	if err := db.exec(ctx, db.engine, stSetUserVerifiedEmail, param); err != nil {
+		return fmt.Errorf("postgres: set user verified email: %w", err)
+	}
+	return nil
+}
+
+// ClaimUnverifiedAccount атомарно в одной транзакции забирает
+// неподтверждённый локальный аккаунт под контроль доверенного внешнего
+// провайдера: заменяет password_hash, сбрасывает TOTP и резервные коды,
+// отзывает email-токены, сессии и refresh-семьи, привязывает (provider, subject)
+// и помечает email подтверждённым. Если к моменту захвата email уже
+// подтверждён (email_verified=TRUE) или пользователь удалён, возвращает
+// store.ErrNotFound без изменения аккаунта.
+func (db *DB) ClaimUnverifiedAccount(ctx context.Context, userID int64, passwordHash, provider, subject string) error {
+	tx := db.engine.ContextTx(ctx, nil)
+	if err := tx.Begin(); err != nil {
+		return fmt.Errorf("postgres: begin claim unverified account: %w", mapErr(err))
+	}
+	defer func() { _ = tx.Rollback() }() // после Commit ошибка rollback игнорируется
+
+	if err := db.exec(ctx, tx, stClaimUnverifiedUser, struct {
+		ID           int64
+		PasswordHash *string
+	}{userID, &passwordHash}); err != nil {
+		return fmt.Errorf("postgres: claim unverified user: %w", err)
+	}
+	for _, step := range []string{
+		stBackupCodeDeleteByUser,
+		stEmailTokenRevokeByUser,
+		stSessionDeleteByUser,
+		stRefreshRevokeByUser,
+	} {
+		ctxStep, cancel := withTimeout(ctx)
+		_, err := juice.ExecContext(ctxStep, tx, step, struct{ UserID int64 }{userID})
+		cancel()
+		if err != nil {
+			return fmt.Errorf("postgres: claim unverified %s: %w", step, mapErr(err))
+		}
+	}
+	ctxLink, cancelLink := withTimeout(ctx)
+	res, err := juice.ExecContext(ctxLink, tx, stFederatedLink, struct {
+		UserID   int64
+		Provider string
+		Subject  string
+	}{userID, provider, subject})
+	cancelLink()
+	if err != nil {
+		return fmt.Errorf("postgres: claim unverified link: %w", mapErr(err))
+	}
+	if n, rerr := res.RowsAffected(); rerr == nil && n == 0 {
+		return fmt.Errorf("postgres: claim unverified link: %w", store.ErrConflict)
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("postgres: commit claim unverified account: %w", mapErr(err))
 	}
 	return nil
 }
@@ -814,6 +884,29 @@ func (db *DB) SetTOTPSecret(ctx context.Context, userID int64, secretEnc []byte)
 func (db *DB) EnableTOTP(ctx context.Context, userID int64) error {
 	if err := db.exec(ctx, db.engine, stTOTPEnable, struct{ UserID int64 }{userID}); err != nil {
 		return fmt.Errorf("postgres: totp enable: %w", err)
+	}
+	return nil
+}
+
+// DisableTOTP атомарно отключает TOTP пользователя и удаляет его резервные коды.
+func (db *DB) DisableTOTP(ctx context.Context, userID int64) error {
+	tx := db.engine.ContextTx(ctx, nil)
+	if err := tx.Begin(); err != nil {
+		return fmt.Errorf("postgres: begin disable totp: %w", mapErr(err))
+	}
+	defer func() { _ = tx.Rollback() }() // после Commit ошибка rollback игнорируется
+
+	if err := db.exec(ctx, tx, stTOTPDisable, struct{ UserID int64 }{userID}); err != nil {
+		return fmt.Errorf("postgres: disable totp: %w", err)
+	}
+	ctxDel, cancel := withTimeout(ctx)
+	_, err := juice.ExecContext(ctxDel, tx, stBackupCodeDeleteByUser, struct{ UserID int64 }{userID})
+	cancel()
+	if err != nil {
+		return fmt.Errorf("postgres: disable totp delete backup codes: %w", mapErr(err))
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("postgres: commit disable totp: %w", mapErr(err))
 	}
 	return nil
 }
